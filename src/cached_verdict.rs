@@ -1369,7 +1369,7 @@ fn toolchain(check: &crate::Check, environment: &Environment) -> Result<BTreeMap
                     add_tool(
                         &mut tools,
                         role,
-                        &find_program(&program, environment)?,
+                        &find_program(program_of(&program), environment)?,
                         environment,
                         &[],
                     )?;

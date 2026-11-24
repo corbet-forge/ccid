@@ -310,6 +310,45 @@ mod setup {
         }
     }
 
+    /// Who holds the lock, for the next job's log: the holder writes its pid, the time, the run
+    /// and the job beside the lock. The kernel releases the lock itself, so a dead holder pid with
+    /// a held lock means one thing: a process the job left running inherited the descriptor (the
+    /// lock is kept across exec) and still holds it after the job ended.
+    fn record_holder(state: &Path) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let run = std::env::var("GITHUB_RUN_ID").unwrap_or_default();
+        let job = std::env::var("GITHUB_JOB").unwrap_or_default();
+        let _ = fs::write(
+            state.join("lock.holder"),
+            format!("{} {} {} {}\n", std::process::id(), now, run, job),
+        );
+    }
+
+    fn describe_holder(state: &Path) -> String {
+        let Ok(text) = fs::read_to_string(state.join("lock.holder")) else {
+            return "holder unknown".into();
+        };
+        let mut fields = text.split_whitespace();
+        let pid: u32 = fields.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let since: u64 = fields.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let run = fields.next().unwrap_or("?");
+        let job = fields.next().unwrap_or("?");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let state_of = if Path::new(&format!("/proc/{pid}")).exists() {
+            "alive"
+        } else {
+            "EXITED: a process it left running still holds the lock"
+        };
+        format!(
+            "holder: run {run} job {job}, ccid pid {pid} {state_of}, held for {} s",
+            now.saturating_sub(since)
+        )
+    }
+
     /// The per-repository state lock, exclusive (`flock -w`): `None` when it did not come in time.
     pub(crate) fn lock_state(state: &Path, timeout: Duration) -> Result<Option<File>> {
         let path = state.join("lock");
@@ -320,9 +359,13 @@ mod setup {
             .open(&path)?;
         let deadline = Instant::now() + timeout;
         let mut told = false;
+        let mut last_told = Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Some(file)),
+                Ok(()) => {
+                    record_holder(state);
+                    return Ok(Some(file));
+                }
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(error)) => return Err(error.into()),
             }
@@ -332,10 +375,18 @@ mod setup {
             }
             if !told {
                 eprintln!(
-                    "ccid job-run: another job of this repository holds {}; waiting",
-                    path.display()
+                    "ccid job-run: another job of this repository holds {} ({}); waiting",
+                    path.display(),
+                    describe_holder(state)
                 );
                 told = true;
+            } else if last_told.elapsed() >= Duration::from_secs(300) {
+                eprintln!(
+                    "ccid job-run: still waiting for {} ({})",
+                    path.display(),
+                    describe_holder(state)
+                );
+                last_told = Instant::now();
             }
             thread::sleep(POLL.min(deadline - now));
         }

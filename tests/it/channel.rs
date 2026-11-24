@@ -64,21 +64,35 @@ fn channel_json_entries_are_published_with_the_named_digest() {
         if !checked.insert((revision.to_owned(), digest.to_owned(), file)) {
             continue;
         }
-        let output = std::process::Command::new("curl")
-            .args([
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--location",
-                "--max-time",
-                "300",
-            ])
-            .arg(format!("{base}/{revision}/{file}"))
-            .output()
-            .expect("curl runs");
+        // A reset or a 5xx from the registry under load is transient: retry with backoff. A 404 or a digest mismatch is a real fault and is never retried.
+        let url = format!("{base}/{revision}/{file}");
+        let mut attempt = 0u32;
+        let output = loop {
+            let output = std::process::Command::new("curl")
+                .args([
+                    "--fail",
+                    "--silent",
+                    "--show-error",
+                    "--location",
+                    "--max-time",
+                    "300",
+                ])
+                .arg(&url)
+                .output()
+                .expect("curl runs");
+            let transient = matches!(
+                output.status.code(),
+                Some(5 | 6 | 7 | 18 | 28 | 52 | 55 | 56)
+            ) || String::from_utf8_lossy(&output.stderr).contains("error: 5");
+            if output.status.success() || !transient || attempt >= 5 {
+                break output;
+            }
+            attempt += 1;
+            std::thread::sleep(std::time::Duration::from_secs(2u64 << attempt));
+        };
         assert!(
             output.status.success(),
-            "release {revision} ({file}, class {class}) cannot be fetched from the package registry: {}",
+            "release {revision} ({file}, class {class}) cannot be fetched from the package registry after {attempt} retries: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         let actual = format!("{:x}", Sha256::digest(&output.stdout));
