@@ -5,6 +5,11 @@
 //! (`minor`). A release of a level builds every platform of the product whose tier is built for that level:
 //! a patch builds `vip`, a minor `vip` and `major`, a major every supported platform.
 //!
+//! Where the catalog comes from: a release job reads the `release_platforms` member of the ccid release channel
+//! (`channel.json`, the file the runner names in `CCID_CHANNEL_FILE`, else the shim's last fetched copy). The member is
+//! the infrastructure catalog in JSON, generated from `catalog/release-platforms.toml`, never kept by hand.
+//! `CCID_RELEASE_PLATFORMS_FILE` names a catalog file (TOML) instead, for a local run.
+//!
 //! The catalog's platform ids (`linux-x64`, `macos-arm64`, `windows-x64`) are mapped to ccid's own vocabulary
 //! (`<os>-<arch>` with `x86_64` spelled out) in [`to_ccid`], the one place that knows both.
 
@@ -64,6 +69,23 @@ impl Tiers {
     pub fn parse(text: &str) -> Result<Tiers> {
         let file: File =
             toml::from_str(text).map_err(|error| failure(format!("release-platforms: {error}")))?;
+        Tiers::from_file(file)
+    }
+
+    /// The `release_platforms` member of a release channel document.
+    pub fn from_channel(bytes: &[u8]) -> Result<Tiers> {
+        let document: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|error| failure(format!("the release channel is not JSON: {error}")))?;
+        let member = document
+            .get("release_platforms")
+            .cloned()
+            .ok_or_else(|| failure("the release channel carries no release_platforms member"))?;
+        let file: File = serde_json::from_value(member)
+            .map_err(|error| failure(format!("release-platforms: {error}")))?;
+        Tiers::from_file(file)
+    }
+
+    fn from_file(file: File) -> Result<Tiers> {
         if file.schema != 1 {
             return Err(failure("release-platforms: schema must be 1"));
         }
@@ -100,21 +122,28 @@ impl Tiers {
         Ok(Tiers { tiers })
     }
 
-    /// The catalog `CCID_RELEASE_PLATFORMS_FILE` names.
+    /// The catalog of this run: the file `CCID_RELEASE_PLATFORMS_FILE` names, else the release channel's member.
     pub fn from_env() -> Result<Tiers> {
-        let path = std::env::var_os(FILE_ENV)
-            .filter(|path| !path.is_empty())
-            .ok_or_else(|| {
+        let environment: crate::Environment = std::env::vars_os().collect();
+        if let Some(path) = std::env::var_os(FILE_ENV).filter(|path| !path.is_empty()) {
+            let text = std::fs::read_to_string(&path).map_err(|error| {
                 failure(format!(
-                    "{FILE_ENV} names no release-platforms catalog: a product that declares `supported` needs it"
+                    "cannot read the release-platforms catalog {path:?}: {error}"
                 ))
             })?;
-        let text = std::fs::read_to_string(&path).map_err(|error| {
+            return Tiers::parse(&text);
+        }
+        let channel = std::env::var_os("CCID_CHANNEL_FILE")
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| crate::fleet::shim_channel_copy(&environment));
+        let bytes = crate::fleet::read_regular(&channel).map_err(|error| {
             failure(format!(
-                "cannot read the release-platforms catalog {path:?}: {error}"
+                "no release-platforms catalog: {FILE_ENV} is unset and the release channel copy {} is unreadable ({error}); a product that declares `supported` needs it",
+                channel.display()
             ))
         })?;
-        Tiers::parse(&text)
+        Tiers::from_channel(&bytes)
     }
 
     /// The platforms of `supported` (ccid vocabulary) that a release of `class` builds, in `supported`'s order.
@@ -205,6 +234,17 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn the_channel_member_carries_the_same_catalog() {
+        let channel = br#"{"default":{},"release_platforms":{"schema":1,"tier":{
+            "vip":{"releases":["patch","minor","major"],"platforms":["linux-x64"]},
+            "major":{"releases":["minor","major"],"platforms":["windows-x64"]},
+            "minor":{"releases":["major"],"platforms":[]}}}}"#;
+        let tiers = Tiers::from_channel(channel).unwrap();
+        assert_eq!(tiers.select(Class::Patch, &all()), vec!["linux-x86_64"]);
+        assert!(Tiers::from_channel(br#"{"default":{}}"#).is_err());
     }
 
     #[test]

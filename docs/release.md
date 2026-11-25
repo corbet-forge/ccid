@@ -53,8 +53,9 @@ declares `supported` instead lists every platform it can build, in the ids of th
 (`linux-x64`, `macos-arm64`, `windows-x64`, ...), and the catalog decides which of them a release builds: a platform's tier
 (`vip`, `major`, `minor`; the highest tier that lists it, an unlisted platform is `minor`) is built for the release levels the
 tier names. With the owner's catalog a patch builds `vip`, a minor `vip` and `major`, a major every supported platform. The
-catalog is the file `CCID_RELEASE_PLATFORMS_FILE` names (infrastructure `catalog/release-platforms.toml`; schema in
-`src/release/tiers.rs`); ccid maps the catalog's ids to its own platform vocabulary in one place (`tiers::to_ccid`). A
+catalog is the `release_platforms` member of the release channel (`channel.json`, generated from the infrastructure's
+`catalog/release-platforms.toml`, never edited by hand; schema in `src/release/tiers.rs`), or, for a local run, the file
+`CCID_RELEASE_PLATFORMS_FILE` names; ccid maps the catalog's ids to its own platform vocabulary in one place (`tiers::to_ccid`). A
 product with `supported` and no catalog is refused, never guessed. `platforms` and `supported` are not both declared.
 
 ## What a version releases
