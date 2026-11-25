@@ -131,7 +131,9 @@ pub fn read(repo: &Path, file: &str) -> Result<Version> {
     let text = std::fs::read_to_string(&path)
         .map_err(|error| failure(format!("cannot read the version file {file}: {error}")))?;
     let found = match path.file_name().and_then(|name| name.to_str()) {
-        Some("Cargo.toml") => cargo_version(&text),
+        Some("Cargo.toml") => {
+            cargo_version(&text).or_else(|| inherited_version(repo, &path, &text))
+        }
         Some("package.json") => serde_json::from_str::<serde_json::Value>(&text)
             .map_err(|error| failure(format!("{file} is not JSON: {error}")))?
             .get("version")
@@ -150,6 +152,41 @@ pub fn read(repo: &Path, file: &str) -> Result<Version> {
         ))
     })?;
     Version::parse(&found)
+}
+
+/// A crate whose `[package] version` is `version.workspace = true`: the `[workspace.package] version` of the nearest
+/// ancestor `Cargo.toml` inside the repository that declares one (a crate of a workspace is released at its resolved version).
+fn inherited_version(repo: &Path, path: &Path, text: &str) -> Option<String> {
+    let value: toml::Value = toml::from_str(text).ok()?;
+    let inherits = value
+        .get("package")
+        .and_then(|package| package.get("version"))
+        .and_then(|version| version.get("workspace"))
+        .and_then(|flag| flag.as_bool())
+        == Some(true);
+    if !inherits {
+        return None;
+    }
+    let mut directory = path.parent()?.parent();
+    while let Some(dir) = directory {
+        if !dir.starts_with(repo) {
+            break;
+        }
+        if let Ok(text) = std::fs::read_to_string(dir.join("Cargo.toml")) {
+            let found = toml::from_str::<toml::Value>(&text).ok().and_then(|v| {
+                v.get("workspace")?
+                    .get("package")?
+                    .get("version")?
+                    .as_str()
+                    .map(str::to_owned)
+            });
+            if found.is_some() {
+                return found;
+            }
+        }
+        directory = dir.parent();
+    }
+    None
 }
 
 /// `[package] version`, else `[workspace.package] version` (also when the package inherits it).
@@ -250,6 +287,19 @@ mod tests {
             "[workspace.package]\nversion='0.4.0'\n[package]\nname='a'\nversion.workspace=true\n",
         );
         assert_eq!(read(dir.path(), "Cargo.toml").unwrap().to_string(), "0.4.0");
+        std::fs::create_dir_all(dir.path().join("crates/m")).unwrap();
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers=['crates/m']\n[workspace.package]\nversion='0.7.0'\n",
+        );
+        write(
+            "crates/m/Cargo.toml",
+            "[package]\nname='m'\nversion.workspace=true\n",
+        );
+        assert_eq!(
+            read(dir.path(), "crates/m/Cargo.toml").unwrap().to_string(),
+            "0.7.0"
+        );
         write("package.json", "{\"name\":\"a\",\"version\":\"3.0.0\"}");
         assert_eq!(
             read(dir.path(), "package.json").unwrap().class(),

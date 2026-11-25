@@ -23,6 +23,7 @@
 pub mod draft;
 pub mod flow;
 pub mod forge;
+pub mod tiers;
 pub mod version;
 
 use crate::{failure, Result};
@@ -47,52 +48,102 @@ pub const BUILD_COMMAND: &str = "ccid:release-build";
 pub const LEG_COMMAND: &str = "ccid:release-leg";
 pub const PROMOTE_COMMAND: &str = "ccid:release-promote";
 
-/// The job that runs the leg of `os`.
+/// The job that runs the leg of `os` (the single `[release]` form; a product uses [`Config::leg_job`]).
 pub fn leg_job(os: &str) -> String {
     format!("release-{os}")
+}
+
+/// What a release job of the flow does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobKind {
+    Build,
+    Promote,
+    Leg(&'static str),
+}
+
+/// The product names that would make a job name ambiguous.
+const RESERVED_PRODUCTS: [&str; 3] = ["promote", "windows", "macos"];
+
+/// A product name: lowercase letters and digits, starting with a letter, and not a word of the job names.
+pub fn plain_product(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && name.len() <= 24
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && !RESERVED_PRODUCTS.contains(&name)
+}
+
+/// Which product and which step a release job name stands for: `release` and `release-promote` and
+/// `release-windows` (no product), `release-cli`, `release-cli-promote`, `release-cli-windows` (product `cli`).
+pub fn parse_job(name: &str) -> Option<(Option<String>, JobKind)> {
+    let rest = name.strip_prefix(JOB)?;
+    if rest.is_empty() {
+        return Some((None, JobKind::Build));
+    }
+    let rest = rest.strip_prefix('-')?;
+    let (product, step) = match rest.split_once('-') {
+        Some((product, step)) => (Some(product), step),
+        None => match rest {
+            "promote" | "windows" | "macos" => (None, rest),
+            product => {
+                return plain_product(product).then(|| (Some(product.to_owned()), JobKind::Build))
+            }
+        },
+    };
+    if product.is_some_and(|p| !plain_product(p)) {
+        return None;
+    }
+    let kind = match step {
+        "promote" => JobKind::Promote,
+        os => JobKind::Leg(LEGS.into_iter().find(|leg| *leg == os)?),
+    };
+    Some((product.map(str::to_owned), kind))
 }
 
 /// Which release command a job command stands for: `["release", "build"]`, `["release", "leg", "windows"]`, ...
 /// `job` is the job's name (a leg's name carries its operating system).
 pub fn command_arguments(command: &[String], job: &str) -> Option<Vec<String>> {
     let [only] = command else { return None };
-    let words: &[&str] = match only.as_str() {
-        BUILD_COMMAND => &["release", "build"],
-        PROMOTE_COMMAND => &["release", "promote"],
-        LEG_COMMAND => {
-            let os = job.strip_prefix("release-")?;
-            return LEGS
-                .contains(&os)
-                .then(|| vec!["release".to_owned(), "leg".to_owned(), os.to_owned()]);
-        }
+    let (_, kind) = parse_job(job)?;
+    let words: Vec<String> = match (only.as_str(), kind) {
+        (BUILD_COMMAND, JobKind::Build) => vec!["release".into(), "build".into()],
+        (PROMOTE_COMMAND, JobKind::Promote) => vec!["release".into(), "promote".into()],
+        (LEG_COMMAND, JobKind::Leg(os)) => vec!["release".into(), "leg".into(), os.into()],
         _ => return None,
     };
-    Some(words.iter().map(|word| (*word).to_owned()).collect())
+    Some(words)
 }
 
-/// The plan of a release job (`release`, `release-<os>`, `release-promote`) of a manifest with `[release]`.
+/// The product a release job belongs to (`None` for the single `[release]` form or a job that is not one).
+pub fn job_product(job: &str) -> Option<String> {
+    parse_job(job).and_then(|(product, _)| product)
+}
+
+/// The plan of a release job (`release`, `release-<os>`, `release-promote`, or the same with a product) of a
+/// manifest with `[release]`.
 pub(crate) fn job_plan(
     manifest: &crate::Manifest,
     name: &str,
 ) -> Result<Option<crate::jobs::Plan>> {
-    let Some(config) = &manifest.release else {
+    let Some((product, kind)) = parse_job(name) else {
         return Ok(None);
     };
-    let (label, command, checks) = if name == JOB {
-        ("linux", BUILD_COMMAND, config.build.clone())
-    } else if name == PROMOTE {
-        ("linux", PROMOTE_COMMAND, config.seal.clone())
-    } else if let Some(os) = name
-        .strip_prefix("release-")
-        .filter(|os| LEGS.contains(os) && config.legs.contains_key(*os))
-    {
-        (
-            LEGS.into_iter().find(|leg| leg == &os).unwrap_or("linux"),
-            LEG_COMMAND,
-            vec![config.legs[os].clone()],
-        )
-    } else {
+    let Some(config) = manifest
+        .release
+        .as_ref()
+        .and_then(|releases| releases.get(product.as_deref()))
+    else {
         return Ok(None);
+    };
+    let (label, command, checks) = match kind {
+        JobKind::Build => ("linux", BUILD_COMMAND, config.build.clone()),
+        JobKind::Promote => ("linux", PROMOTE_COMMAND, config.seal.clone()),
+        JobKind::Leg(os) if config.legs.contains_key(os) => {
+            (os, LEG_COMMAND, vec![config.legs[os].clone()])
+        }
+        JobKind::Leg(_) => return Ok(None),
     };
     // The linux jobs run in the persistent job environment the manifest declares, like every verdict job.
     let runtime = match &manifest.runtime {
@@ -110,7 +161,7 @@ pub(crate) fn job_plan(
         history: false,
         history_push_only: false,
         checks,
-        workflow: WORKFLOW.to_owned(),
+        workflow: config.workflow(),
         command: vec![command.to_owned()],
         push_branches: Vec::new(),
         refresh: None,
@@ -159,6 +210,14 @@ pub struct Config {
     /// Binary only: every platform a full release holds, `<os>-<arch>`; `linux-x86_64` is required.
     #[serde(default)]
     pub platforms: Vec<String>,
+    /// Binary only, the alternative to `platforms`: every platform the product supports, in the release-platforms
+    /// catalog's ids (`linux-x64`, `macos-arm64`, ...). Which of them a release builds follows from the version's
+    /// level and the catalog's tiers ([`tiers`]); `platforms` is then derived.
+    #[serde(default)]
+    pub supported: Vec<String>,
+    /// The product of `[release.<product>]` (set by the manifest parser; `None` for a plain `[release]`).
+    #[serde(skip)]
+    pub product: Option<String>,
     /// Checks the release job runs; they leave the release's files in `$CCID_RELEASE_DIR`.
     #[serde(default)]
     pub build: Vec<String>,
@@ -190,6 +249,66 @@ pub struct Config {
     /// A file of the repository whose text is the body of the release (default: one generated line).
     #[serde(default)]
     pub notes: Option<String>,
+}
+
+/// `[release]` (one release, tag `v<version>`) or `[release.<product>]` tables (one release per product, tag
+/// `<product>-v<version>`, jobs and workflow named after the product). A table with a `kind` key is the single form.
+#[derive(Debug, Clone)]
+pub struct Releases(Vec<Config>);
+
+impl Releases {
+    /// The release of `product` (`None`: the single `[release]` form).
+    pub fn get(&self, product: Option<&str>) -> Option<&Config> {
+        self.0
+            .iter()
+            .find(|config| config.product.as_deref() == product)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Config> {
+        self.0.iter()
+    }
+
+    /// The only release, when the manifest declares exactly one and it needs no product name.
+    pub fn only(&self) -> Option<&Config> {
+        match self.0.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Releases {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = toml::Value::deserialize(deserializer)?;
+        let table = value
+            .as_table()
+            .ok_or_else(|| D::Error::custom("[release] must be a table"))?;
+        if table.contains_key("kind") {
+            let config: Config = value.clone().try_into().map_err(D::Error::custom)?;
+            return Ok(Releases(vec![config]));
+        }
+        if table.is_empty() {
+            return Err(D::Error::custom("[release] declares no product"));
+        }
+        let mut products = Vec::new();
+        for (name, entry) in table {
+            if !plain_product(name) {
+                return Err(D::Error::custom(format!(
+                    "[release.{name}]: a product name is lowercase letters and digits, starting with a letter (not promote, windows or macos)"
+                )));
+            }
+            let mut config: Config = entry
+                .clone()
+                .try_into()
+                .map_err(|error| D::Error::custom(format!("[release.{name}]: {error}")))?;
+            config.product = Some(name.clone());
+            products.push(config);
+        }
+        Ok(Releases(products))
+    }
 }
 
 /// What one version of one repository releases.
@@ -228,18 +347,74 @@ pub fn plain_asset_name(name: &str) -> bool {
 }
 
 impl Config {
+    /// The job that builds the release (and the workflow that holds it).
+    pub fn job(&self) -> String {
+        match &self.product {
+            None => JOB.to_owned(),
+            Some(product) => format!("{JOB}-{product}"),
+        }
+    }
+
+    pub fn workflow(&self) -> String {
+        self.job()
+    }
+
+    /// The workflow file this release renders.
+    pub fn workflow_path(&self) -> String {
+        format!(".forgejo/workflows/{}.yml", self.workflow())
+    }
+
+    pub fn promote_job(&self) -> String {
+        format!("{}-promote", self.job())
+    }
+
+    pub fn leg_job(&self, os: &str) -> String {
+        match &self.product {
+            None => leg_job(os),
+            Some(product) => format!("{JOB}-{product}-{os}"),
+        }
+    }
+
+    /// The prefix of the draft tag: `build-<commit>` or `build-<product>-<commit>`.
+    pub fn draft_prefix(&self) -> String {
+        match &self.product {
+            None => DRAFT_PREFIX.to_owned(),
+            Some(product) => format!("{DRAFT_PREFIX}{product}-"),
+        }
+    }
+
+    /// The tag of the public release: `v<version>` or `<product>-v<version>`.
+    pub fn public_tag(&self, version: &dyn std::fmt::Display) -> String {
+        match &self.product {
+            None => format!("v{version}"),
+            Some(product) => format!("{product}-v{version}"),
+        }
+    }
+
+    /// Every platform a full release can hold, in ccid's vocabulary: `platforms`, or `supported` mapped.
+    pub fn declared_platforms(&self) -> Vec<String> {
+        if self.supported.is_empty() {
+            self.platforms.clone()
+        } else {
+            self.supported.iter().map(|id| tiers::to_ccid(id)).collect()
+        }
+    }
+
     /// The table's own rules, against the manifest's declared checks.
     pub(crate) fn validate(&self, manifest: &crate::Manifest) -> Result<()> {
         version::check_file(&self.version)?;
-        for (name, job) in &manifest.jobs {
-            let planned = name == JOB
-                || name == PROMOTE
-                || name
-                    .strip_prefix("release-")
-                    .is_some_and(|os| LEGS.contains(&os));
-            if planned || job.workflow() == WORKFLOW {
+        if let Some(product) = &self.product {
+            if !plain_product(product) {
                 return Err(failure(format!(
-                    "[release] plans the jobs release, release-windows, release-macos and release-promote and owns the workflow release: [jobs.{name}] cannot be declared (it goes into [release])"
+                    "[release.{product}] is not a product name"
+                )));
+            }
+        }
+        for (name, job) in &manifest.jobs {
+            let planned = parse_job(name).is_some();
+            if planned || job.workflow() == self.workflow() {
+                return Err(failure(format!(
+                    "[release] plans the jobs release, release-windows, release-macos and release-promote (with a product: release-<product>, release-<product>-promote, ...) and owns the workflow release: [jobs.{name}] cannot be declared (it goes into [release])"
                 )));
             }
         }
@@ -299,20 +474,32 @@ impl Config {
         }
         match self.kind {
             Kind::Library => {
-                if !self.platforms.is_empty() || !self.legs.is_empty() {
+                if !self.platforms.is_empty() || !self.supported.is_empty() || !self.legs.is_empty()
+                {
                     return Err(failure(
                         "[release] kind = \"library\" has no platforms and no legs: its release is the registry packages, built once",
                     ));
                 }
             }
             Kind::Binary => {
-                if !self.platforms.iter().any(|p| p == BASE_PLATFORM) {
+                if !self.supported.is_empty() && !self.platforms.is_empty() {
+                    return Err(failure(
+                        "[release] declares platforms or supported, not both: supported is the tiered form",
+                    ));
+                }
+                let all = self.declared_platforms();
+                if all.is_empty() {
+                    return Err(failure(
+                        "[release] declares no platform (platforms or supported)",
+                    ));
+                }
+                if self.supported.is_empty() && !all.iter().any(|p| p == BASE_PLATFORM) {
                     return Err(failure(format!(
                         "[release] platforms must list {BASE_PLATFORM}: every release holds it"
                     )));
                 }
                 let mut seen = Vec::new();
-                for platform in &self.platforms {
+                for platform in &all {
                     if !plain_platform(platform) || seen.contains(&platform) {
                         return Err(failure(format!(
                             "[release] platforms: {platform:?} is not a platform (<linux|windows|macos>-<arch>) or is listed twice"
@@ -328,7 +515,7 @@ impl Config {
                     }
                 }
                 for os in LEGS {
-                    let platforms = self.platforms.iter().any(|p| os_of(p) == os);
+                    let platforms = all.iter().any(|p| os_of(p) == os);
                     match (platforms, self.legs.get(os)) {
                         (true, None) => {
                             return Err(failure(format!(
@@ -416,9 +603,27 @@ impl Config {
             .any(|glob| crate::render::surface::glob_match(glob, name))
     }
 
-    pub fn plan(&self, version: version::Version) -> Plan {
+    /// What `version` releases. A product with `supported` follows the release-platforms catalog (`tiers`); one with
+    /// `platforms` keeps the older rule (a patch is `linux-x86_64` alone, every other version all platforms).
+    pub fn plan(&self, version: version::Version, tiers: Option<&tiers::Tiers>) -> Result<Plan> {
         let platforms = match self.kind {
             Kind::Library => Vec::new(),
+            Kind::Binary if !self.supported.is_empty() => {
+                let tiers = tiers.ok_or_else(|| {
+                    failure(
+                        "a product that declares `supported` needs the release-platforms catalog",
+                    )
+                })?;
+                let chosen = tiers.select(version.class(), &self.declared_platforms());
+                if chosen.is_empty() {
+                    return Err(failure(format!(
+                        "a {} release of {} builds no platform of the catalog's tiers",
+                        version.class(),
+                        self.job()
+                    )));
+                }
+                chosen
+            }
             Kind::Binary if version.full_set() => self.platforms.clone(),
             Kind::Binary => vec![BASE_PLATFORM.to_owned()],
         };
@@ -426,12 +631,22 @@ impl Config {
             .into_iter()
             .filter(|os| platforms.iter().any(|p| os_of(p) == *os))
             .collect();
-        Plan {
+        Ok(Plan {
             class: version.class(),
             version,
             platforms,
             legs,
-        }
+        })
+    }
+
+    /// [`Config::plan`] with the catalog loaded when the product needs it.
+    pub fn plan_here(&self, version: version::Version) -> Result<Plan> {
+        let tiers = if self.supported.is_empty() {
+            None
+        } else {
+            Some(tiers::Tiers::from_env()?)
+        };
+        self.plan(version, tiers.as_ref())
     }
 
     /// The legs a full release can have, whatever the version.
@@ -562,7 +777,9 @@ mod tests {
     #[test]
     fn a_patch_holds_linux_alone_and_runs_no_leg() {
         let config = config(BINARY);
-        let plan = config.plan(version::Version::parse("0.1.1").unwrap());
+        let plan = config
+            .plan(version::Version::parse("0.1.1").unwrap(), None)
+            .unwrap();
         assert_eq!(plan.platforms, vec![BASE_PLATFORM]);
         assert!(plan.legs.is_empty());
         assert_eq!(plan.class, version::Class::Patch);
@@ -572,16 +789,109 @@ mod tests {
     fn a_minor_and_a_major_hold_every_platform_and_both_legs() {
         let config = config(BINARY);
         for text in ["0.1.0", "1.0.0", "3.2.0"] {
-            let plan = config.plan(version::Version::parse(text).unwrap());
+            let plan = config
+                .plan(version::Version::parse(text).unwrap(), None)
+                .unwrap();
             assert_eq!(plan.platforms.len(), 5, "{text}");
             assert_eq!(plan.legs, vec!["windows", "macos"], "{text}");
         }
     }
 
     #[test]
+    fn products_name_their_jobs_workflow_tags_and_drafts() {
+        let m = crate::parse_manifest(
+            "schema = 1\nproject = \"demo\"\n\n[render]\nrender_schema = 3\n\n[checks.b]\nkind = \"commands\"\ncommands = [[\"true\"]]\n\n[release.cli]\nkind = \"binary\"\nversion = \"cli/Cargo.toml\"\nsupported = [\"linux-x64\", \"macos-arm64\"]\nbuild = [\"b\"]\nlegs = { macos = \"b\" }\n\n[release.tui]\nkind = \"binary\"\nversion = \"tui/Cargo.toml\"\nsupported = [\"linux-x64\"]\nbuild = [\"b\"]\n"
+                .as_bytes(),
+        )
+        .unwrap();
+        let releases = m.release.as_ref().unwrap();
+        let cli = releases.get(Some("cli")).unwrap();
+        assert_eq!(cli.job(), "release-cli");
+        assert_eq!(cli.promote_job(), "release-cli-promote");
+        assert_eq!(cli.leg_job("macos"), "release-cli-macos");
+        assert_eq!(cli.workflow_path(), ".forgejo/workflows/release-cli.yml");
+        assert_eq!(cli.public_tag(&"0.3.0"), "cli-v0.3.0");
+        assert_eq!(cli.draft_prefix(), "build-cli-");
+        assert!(releases.get(None).is_none() && releases.only().is_none());
+        cli.validate(&m).unwrap();
+        releases.get(Some("tui")).unwrap().validate(&m).unwrap();
+        let plan = job_plan(&m, "release-cli-macos").unwrap().unwrap();
+        assert_eq!(plan.workflow, "release-cli");
+        assert!(job_plan(&m, "release-tui-macos").unwrap().is_none());
+    }
+
+    #[test]
+    fn job_names_parse_with_and_without_a_product() {
+        assert_eq!(parse_job("release"), Some((None, JobKind::Build)));
+        assert_eq!(parse_job("release-promote"), Some((None, JobKind::Promote)));
+        assert_eq!(
+            parse_job("release-windows"),
+            Some((None, JobKind::Leg("windows")))
+        );
+        assert_eq!(
+            parse_job("release-cli"),
+            Some((Some("cli".into()), JobKind::Build))
+        );
+        assert_eq!(
+            parse_job("release-cli-promote"),
+            Some((Some("cli".into()), JobKind::Promote))
+        );
+        assert_eq!(
+            parse_job("release-cli-macos"),
+            Some((Some("cli".into()), JobKind::Leg("macos")))
+        );
+        assert_eq!(parse_job("release-cli-bsd"), None);
+        assert_eq!(parse_job("verify"), None);
+        assert_eq!(job_product("release-tui-promote").as_deref(), Some("tui"));
+        assert!(!plain_product("windows") && !plain_product("Cli") && plain_product("cli2"));
+    }
+
+    #[test]
+    fn a_tiered_product_follows_the_catalog() {
+        let tiers = tiers::Tiers::parse(
+            "schema = 1\n[tier.vip]\nreleases = [\"patch\", \"minor\", \"major\"]\nplatforms = [\"linux-x64\", \"macos-arm64\"]\n[tier.major]\nreleases = [\"minor\", \"major\"]\nplatforms = [\"windows-x64\"]\n",
+        )
+        .unwrap();
+        let c = config("kind = \"binary\"\nversion = \"Cargo.toml\"\nsupported = [\"linux-x64\", \"macos-arm64\", \"windows-x64\"]\nbuild = [\"b\"]\nlegs = { windows = \"w\", macos = \"m\" }\n");
+        let patch = c
+            .plan(version::Version::parse("0.2.1").unwrap(), Some(&tiers))
+            .unwrap();
+        assert_eq!(patch.platforms, vec!["linux-x86_64", "macos-arm64"]);
+        assert_eq!(patch.legs, vec!["macos"]);
+        let minor = c
+            .plan(version::Version::parse("0.3.0").unwrap(), Some(&tiers))
+            .unwrap();
+        assert_eq!(minor.legs, vec!["windows", "macos"]);
+        assert!(c
+            .plan(version::Version::parse("0.3.0").unwrap(), None)
+            .is_err());
+    }
+
+    #[test]
+    fn library_products_each_pack_their_own_crate() {
+        let m = crate::parse_manifest(
+            "schema = 1\nproject = \"demo\"\n\n[render]\nrender_schema = 3\n\n[checks.pack-a]\nkind = \"pack\"\ncrates = \"crates/a\"\n\n[checks.pack-b]\nkind = \"pack\"\ncrates = \"crates/b\"\n\n[release.a]\nkind = \"library\"\nversion = \"crates/a/Cargo.toml\"\nbuild = [\"pack-a\"]\nregistries = [\"crates\"]\n\n[release.b]\nkind = \"library\"\nversion = \"crates/b/Cargo.toml\"\nbuild = [\"pack-b\"]\nregistries = [\"crates\"]\n"
+                .as_bytes(),
+        )
+        .unwrap();
+        let releases = m.release.as_ref().unwrap();
+        for config in releases.iter() {
+            config.validate(&m).unwrap();
+        }
+        assert_eq!(
+            releases.get(Some("b")).unwrap().public_tag(&"0.2.0"),
+            "b-v0.2.0"
+        );
+        assert!(job_plan(&m, "release-a").unwrap().is_some());
+        assert!(job_plan(&m, "release-a-promote").unwrap().is_some());
+    }
+
+    #[test]
     fn a_library_holds_no_platform_and_runs_no_leg() {
         let config = config("kind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"pack\"]\n");
-        let plan = config.plan(version::Version::parse("1.2.0").unwrap());
+        let plan = config
+            .plan(version::Version::parse("1.2.0").unwrap(), None)
+            .unwrap();
         assert!(plan.platforms.is_empty() && plan.legs.is_empty());
     }
 
@@ -639,7 +949,13 @@ mod tests {
     }
 
     fn validated(manifest: &crate::Manifest) -> Result<()> {
-        manifest.release.as_ref().unwrap().validate(manifest)
+        manifest
+            .release
+            .as_ref()
+            .unwrap()
+            .only()
+            .unwrap()
+            .validate(manifest)
     }
 
     #[test]

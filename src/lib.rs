@@ -247,7 +247,7 @@ struct Manifest {
     portable_paths: Option<portable_paths::Config>,
     /// The release flow (`render_schema = 3`): `ccid release` and the rendered `release.yml`.
     #[serde(default)]
-    release: Option<release::Config>,
+    release: Option<release::Releases>,
     /// First-party branch and revision rules checked by `ccid first-party`.
     #[serde(default)]
     #[allow(dead_code)]

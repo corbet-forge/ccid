@@ -66,14 +66,34 @@ fn git_head(repo: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// The environment variable that names the product of a manifest with `[release.<product>]` tables.
+/// `ccid job-run` sets it for the jobs of a product; a script of a leg inherits it.
+pub const PRODUCT_ENV: &str = "CCID_RELEASE_PRODUCT";
+
+/// The release the job works on: the one `[release]`, or the product `CCID_RELEASE_PRODUCT` names.
+fn select_config(manifest: &crate::Manifest) -> Result<Config> {
+    let releases = manifest
+        .release
+        .as_ref()
+        .ok_or_else(|| failure("the manifest declares no [release]"))?;
+    let product = std::env::var(PRODUCT_ENV).ok().filter(|v| !v.is_empty());
+    match (product, releases.only()) {
+        (Some(product), _) => releases
+            .get(Some(&product))
+            .cloned()
+            .ok_or_else(|| failure(format!("the manifest declares no [release.{product}]"))),
+        (None, Some(only)) if only.product.is_none() => Ok(only.clone()),
+        (None, _) => Err(failure(format!(
+            "the manifest declares release products: name one in {PRODUCT_ENV}"
+        ))),
+    }
+}
+
 impl Job {
     /// The release `repo`'s manifest declares, at `commit` (default `CI_COMMIT_SHA`, else the checkout's HEAD).
     pub fn load(repo: &Path, commit: Option<&str>) -> Result<Job> {
         let (manifest, _) = crate::load_manifest(repo, Path::new(".ci/ccid.toml"))?;
-        let config = manifest
-            .release
-            .clone()
-            .ok_or_else(|| failure("the manifest declares no [release]"))?;
+        let config = select_config(&manifest)?;
         config.validate(&manifest)?;
         let version = super::version::read(repo, &config.version)?;
         let sha = match commit {
@@ -92,7 +112,7 @@ impl Job {
         Ok(Job {
             repo: repo.to_owned(),
             project: manifest.project.clone(),
-            plan: config.plan(version),
+            plan: config.plan_here(version)?,
             security: crate::render::security_applies(&manifest),
             dependencies: manifest
                 .security
@@ -105,7 +125,12 @@ impl Job {
     }
 
     pub fn public_tag(&self) -> String {
-        format!("v{}", self.plan.version)
+        self.config.public_tag(&self.plan.version)
+    }
+
+    /// The tag of this release's draft.
+    pub fn draft_tag(&self) -> String {
+        draft::tag_of(&self.config.draft_prefix(), &self.sha)
     }
 
     fn title(&self) -> String {
@@ -299,7 +324,13 @@ pub fn build(repo: &Path) -> Result<ExitCode> {
         return Ok(ExitCode::from(1));
     }
     let files = collect(dir.path())?;
-    let mut draft = Draft::ensure(&forge, &job.sha, &job.title(), &job.notes()?)?;
+    let mut draft = Draft::ensure(
+        &forge,
+        &job.config.draft_prefix(),
+        &job.sha,
+        &job.title(),
+        &job.notes()?,
+    )?;
     draft.settle_existing(&files, &job.config)?;
     draft.upload_missing(&files)?;
     for (name, path) in &files {
@@ -351,16 +382,16 @@ pub fn leg(repo: &Path, os: &str) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let forge = Forge::from_env()?;
-    let Some(draft) = Draft::find(&forge, &job.sha)? else {
+    let Some(draft) = Draft::find(&forge, &job.config.draft_prefix(), &job.sha)? else {
         return Err(failure(format!(
-            "there is no draft build-{}: the release run has not left one",
-            job.sha
+            "there is no draft {}: the release run has not left one",
+            job.draft_tag()
         )));
     };
     if !draft.is_draft() {
         eprintln!(
-            "ccid release: build-{} is public already: nothing is left to run",
-            &job.sha[..12]
+            "ccid release: {} is public already: nothing is left to run",
+            job.draft_tag()
         );
         return Ok(ExitCode::SUCCESS);
     }
@@ -442,8 +473,13 @@ pub fn promote(repo: &Path) -> Result<ExitCode> {
         eprintln!("ccid release: {public} is public already");
         return Ok(ExitCode::SUCCESS);
     }
-    let mut draft = Draft::find(&forge, &job.sha)?
-        .ok_or_else(|| failure(format!("there is no release build-{} to promote", job.sha)))?;
+    let mut draft =
+        Draft::find(&forge, &job.config.draft_prefix(), &job.sha)?.ok_or_else(|| {
+            failure(format!(
+                "there is no release {} to promote",
+                job.draft_tag()
+            ))
+        })?;
     draft.require_draft()?;
     let work = tempfile::Builder::new()
         .prefix("ccid-release-seal-")
@@ -511,10 +547,7 @@ pub fn promote(repo: &Path) -> Result<ExitCode> {
         &job.notes()?,
     )?;
     check_public(&forge, &job, &public)?;
-    eprintln!(
-        "ccid release: promoted build-{} as {public}",
-        &job.sha[..12]
-    );
+    eprintln!("ccid release: promoted {} as {public}", job.draft_tag());
     Ok(ExitCode::SUCCESS)
 }
 
@@ -559,8 +592,8 @@ pub fn preflight_command(repo: &Path, commit: Option<&str>) -> Result<ExitCode> 
 pub fn put(repo: &Path, commit: Option<&str>, files: &[PathBuf]) -> Result<ExitCode> {
     let job = Job::load(repo, commit)?;
     let forge = Forge::from_env()?;
-    let mut draft = Draft::find(&forge, &job.sha)?
-        .ok_or_else(|| failure(format!("there is no draft build-{}", job.sha)))?;
+    let mut draft = Draft::find(&forge, &job.config.draft_prefix(), &job.sha)?
+        .ok_or_else(|| failure(format!("there is no draft {}", job.draft_tag())))?;
     for file in files {
         if file.file_name().and_then(|n| n.to_str()) == Some(SUMS) {
             return Err(failure(format!(
@@ -577,8 +610,8 @@ pub fn put(repo: &Path, commit: Option<&str>, files: &[PathBuf]) -> Result<ExitC
 pub fn fetch(repo: &Path, commit: Option<&str>, names: &[String], into: &Path) -> Result<ExitCode> {
     let job = Job::load(repo, commit)?;
     let forge = Forge::from_env()?;
-    let draft = Draft::find(&forge, &job.sha)?
-        .ok_or_else(|| failure(format!("there is no release build-{}", job.sha)))?;
+    let draft = Draft::find(&forge, &job.config.draft_prefix(), &job.sha)?
+        .ok_or_else(|| failure(format!("there is no release {}", job.draft_tag())))?;
     fs::create_dir_all(into)?;
     if names.is_empty() {
         draft.fetch_all(into)?;
@@ -596,12 +629,12 @@ pub fn fetch(repo: &Path, commit: Option<&str>, names: &[String], into: &Path) -
 pub fn discard(repo: &Path, commit: Option<&str>) -> Result<ExitCode> {
     let job = Job::load(repo, commit)?;
     let forge = Forge::from_env()?;
-    match Draft::find(&forge, &job.sha)? {
+    match Draft::find(&forge, &job.config.draft_prefix(), &job.sha)? {
         Some(draft) => {
             draft.discard()?;
-            println!("deleted the draft build-{}", job.sha);
+            println!("deleted the draft {}", job.draft_tag());
         }
-        None => println!("there is no draft build-{}", job.sha),
+        None => println!("there is no draft {}", job.draft_tag()),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -615,12 +648,9 @@ pub fn sums(dir: &Path) -> Result<ExitCode> {
 /// `ccid release version` and `ccid release platforms`.
 pub fn describe_version(repo: &Path, platforms: bool) -> Result<ExitCode> {
     let (manifest, _) = crate::load_manifest(repo, Path::new(".ci/ccid.toml"))?;
-    let config = manifest
-        .release
-        .clone()
-        .ok_or_else(|| failure("the manifest declares no [release]"))?;
+    let config = select_config(&manifest)?;
     config.validate(&manifest)?;
-    let plan = config.plan(super::version::read(repo, &config.version)?);
+    let plan = config.plan_here(super::version::read(repo, &config.version)?)?;
     if platforms {
         for platform in &plan.platforms {
             println!("{platform}");

@@ -10,7 +10,7 @@
 //!   (`put`) and only while the release is a draft; a public release is final.
 
 use super::forge::{Asset, Forge, Release};
-use super::{plain_asset_name, DRAFT_PREFIX, SUMS};
+use super::{plain_asset_name, SUMS};
 use crate::{failure, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -33,12 +33,14 @@ pub enum Put {
 
 pub struct Draft<'a> {
     forge: &'a Forge,
+    prefix: String,
     sha: String,
     release: Release,
 }
 
-pub fn tag_of(sha: &str) -> String {
-    format!("{DRAFT_PREFIX}{sha}")
+/// The tag of a draft: the product's prefix (`build-` or `build-<product>-`) and the commit.
+pub fn tag_of(prefix: &str, sha: &str) -> String {
+    format!("{prefix}{sha}")
 }
 
 pub fn valid_sha(sha: &str) -> bool {
@@ -99,8 +101,8 @@ pub fn sums_text(files: &BTreeMap<String, String>) -> String {
 impl<'a> Draft<'a> {
     /// The draft of `sha`, if there is one. A PUBLIC release under that tag is an error: the commit's
     /// draft was promoted or never existed.
-    pub fn find(forge: &'a Forge, sha: &str) -> Result<Option<Draft<'a>>> {
-        let tag = tag_of(sha);
+    pub fn find(forge: &'a Forge, prefix: &str, sha: &str) -> Result<Option<Draft<'a>>> {
+        let tag = tag_of(prefix, sha);
         match forge.release(&tag)? {
             None => Ok(None),
             Some(release) => {
@@ -112,6 +114,7 @@ impl<'a> Draft<'a> {
                 }
                 Ok(Some(Draft {
                     forge,
+                    prefix: prefix.to_owned(),
                     sha: sha.to_owned(),
                     release,
                 }))
@@ -120,12 +123,18 @@ impl<'a> Draft<'a> {
     }
 
     /// The draft of `sha`, created when missing.
-    pub fn ensure(forge: &'a Forge, sha: &str, title: &str, notes: &str) -> Result<Draft<'a>> {
-        if let Some(draft) = Draft::find(forge, sha)? {
+    pub fn ensure(
+        forge: &'a Forge,
+        prefix: &str,
+        sha: &str,
+        title: &str,
+        notes: &str,
+    ) -> Result<Draft<'a>> {
+        if let Some(draft) = Draft::find(forge, prefix, sha)? {
             draft.require_draft()?;
             return Ok(draft);
         }
-        let tag = tag_of(sha);
+        let tag = tag_of(prefix, sha);
         // The tag of a draft does not exist yet; one that does must be this commit's.
         match forge.tag_commit(&tag)? {
             None => {}
@@ -137,7 +146,7 @@ impl<'a> Draft<'a> {
             }
         }
         forge.create_draft(&tag, sha, title, notes)?;
-        Draft::find(forge, sha)?
+        Draft::find(forge, prefix, sha)?
             .ok_or_else(|| failure(format!("the forge did not keep the new draft {tag}")))
     }
 
@@ -161,7 +170,7 @@ impl<'a> Draft<'a> {
     }
 
     pub fn reload(&mut self) -> Result<()> {
-        let tag = tag_of(&self.sha);
+        let tag = tag_of(&self.prefix, &self.sha);
         self.release = self
             .forge
             .release(&tag)?
@@ -430,6 +439,13 @@ mod tests {
         assert!(valid_sha(&"a".repeat(40)));
         assert!(!valid_sha(&"A".repeat(40)));
         assert!(!valid_sha(&"a".repeat(39)));
-        assert_eq!(tag_of(&"b".repeat(40)), format!("build-{}", "b".repeat(40)));
+        assert_eq!(
+            tag_of("build-", &"b".repeat(40)),
+            format!("build-{}", "b".repeat(40))
+        );
+        assert_eq!(
+            tag_of("build-cli-", &"b".repeat(40)),
+            format!("build-cli-{}", "b".repeat(40))
+        );
     }
 }

@@ -711,6 +711,9 @@ fn command_environment(
         if !release {
             env.insert("CHECKS".into(), plan.checks.join(","));
         }
+        if let Some(product) = crate::release::job_product(&plan.job).filter(|_| release) {
+            env.insert(crate::release::flow::PRODUCT_ENV.into(), product);
+        }
     }
     env
 }

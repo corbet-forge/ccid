@@ -25,6 +25,38 @@ notes = "CHANGELOG.md"               # optional: the text of the release (defaul
 The jobs are not declared: `[jobs.release]`, `release-windows`, `release-macos`, `release-promote` and
 the workflow name `release` belong to the table (a declared job with one of those names is refused).
 
+## Several products in one repository (`[release.<product>]`)
+
+A repository that releases more than one thing (a monorepo: CLI, TUI, desktop) declares one table per product instead of
+`[release]`. A table with a `kind` key is the single form; otherwise every key is a product name (lowercase letters and
+digits, starting with a letter; not `promote`, `windows` or `macos`):
+
+```toml
+[release.cli]
+kind = "binary"
+version = "careervector-cli/Cargo.toml"     # each product reads its own version file
+supported = ["linux-x64", "linux-arm64", "macos-x64", "macos-arm64", "windows-x64", "windows-arm64"]
+build = ["cli-release-build"]
+legs = { windows = "cli-release-windows", macos = "cli-release-macos" }
+```
+
+Everything the single form names is named after the product: the jobs `release-<product>`, `release-<product>-windows`,
+`release-<product>-macos`, `release-<product>-promote`, the workflow `.forgejo/workflows/release-<product>.yml`, the draft
+`build-<product>-<commit>` and the public tag `<product>-v<version>`. A job of a product sets `CCID_RELEASE_PRODUCT`, so the
+scripts of a leg (`$CCID_BIN release fetch ...`) work on their own product's draft. Releases of two products at one
+commit do not meet.
+
+## Release levels (`supported`)
+
+`platforms` (above) keeps the older rule: a patch holds `linux-x86_64`, every other version all platforms. A product that
+declares `supported` instead lists every platform it can build, in the ids of the release-platforms catalog
+(`linux-x64`, `macos-arm64`, `windows-x64`, ...), and the catalog decides which of them a release builds: a platform's tier
+(`vip`, `major`, `minor`; the highest tier that lists it, an unlisted platform is `minor`) is built for the release levels the
+tier names. With the owner's catalog a patch builds `vip`, a minor `vip` and `major`, a major every supported platform. The
+catalog is the file `CCID_RELEASE_PLATFORMS_FILE` names (infrastructure `catalog/release-platforms.toml`; schema in
+`src/release/tiers.rs`); ccid maps the catalog's ids to its own platform vocabulary in one place (`tiers::to_ccid`). A
+product with `supported` and no catalog is refused, never guessed. `platforms` and `supported` are not both declared.
+
 ## What a version releases
 
 | version | class | platforms |
