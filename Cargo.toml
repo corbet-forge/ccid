@@ -12,7 +12,7 @@ windows-experimental = []
 
 [dependencies]
 cqlt = { git = "https://git.corbet.ch/corbet-libre/cqlt", rev = "bc6a5a8f64f1ed3dcc95bb082a3acb23f8f95735" }
-cmnp = { git = "https://git.corbet.ch/corbet-cid/cmnp.git", rev = "97c71a63fd10b1ada0652c11cc7e7657e0d67a96" }
+cmnp = { git = "https://git.corbet.ch/corbet-cid/cmnp.git", rev = "d626e3d2085d19bbb88c5a9e9944e57edea60e08" }
 clap = { version = "4.5", features = ["derive", "env"] }
 ctrlc = { version = "3.5", features = ["termination"] }
 process-wrap = { version = "10.0", default-features = false, features = ["std", "process-group", "job-object"] }
