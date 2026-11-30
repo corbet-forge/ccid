@@ -156,13 +156,18 @@ pub(crate) fn target_instance(base: &Path, instance: usize) -> PathBuf {
 /// exist yet is created, so there is always a free one: the number of instances is the largest
 /// number of checks of the repository that ever ran at once on this cache root. Nothing here removes
 /// an instance. Its compiled state is its own (Cargo locks a build directory for one build); the
-/// compile cache restores what another instance compiled, its keys name no target path.
+/// compile cache restores what another instance compiled, its keys name no target path. Taking an instance stamps its `.ccid/lock` mtime.
 pub(crate) fn lock_target_pool(base: &Path) -> Result<(PathBuf, File, usize)> {
     let mut instance = 0;
     loop {
         let (target, lock) = target_lock_file(&target_instance(base, instance))?;
         match lock.try_lock() {
-            Ok(()) => return Ok((target, lock, instance)),
+            Ok(()) => {
+                // The last-use stamp: the mtime of the lock file. A directory that was only read (everything cached) writes nothing else, and the
+                // host's sweep of unused target directories (infra tools/runner-dispatch/ci-target-gc) reads this to tell it from an abandoned one.
+                let _ = lock.set_modified(SystemTime::now());
+                return Ok((target, lock, instance));
+            }
             Err(TryLockError::WouldBlock) => instance += 1,
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
@@ -1690,6 +1695,26 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         drop((first_lock, third_lock));
+    }
+
+    #[test]
+    fn taking_a_target_instance_stamps_its_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("repo-1");
+        let (target, lock) = target_lock_file(&base).unwrap();
+        drop(lock);
+        let lock_path = target.join(".ccid/lock");
+        let old = SystemTime::now() - Duration::from_secs(20 * 86_400);
+        OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let (_, held, _) = lock_target_pool(&base).unwrap();
+        let stamp = fs::metadata(&lock_path).unwrap().modified().unwrap();
+        assert!(stamp > old + Duration::from_secs(86_400));
+        drop(held);
     }
 
     #[test]
