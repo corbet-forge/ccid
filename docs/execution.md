@@ -90,6 +90,38 @@ The supplied Linux Crow adapter defaults the reserve to 8192 MiB.
 Swap occupancy alone is never a gate. This is a point-in-time check, not a memory
 reservation or replacement for Crow's concurrent-job policy.
 
+### Pressure gates
+
+Two gates read the host's pressure stall information before a check's commands start, each
+only when its variable is set, and both independent of the reservation above:
+
+- **Memory** (`CI_MAX_MEMORY_PSI_AVG10`, greater than 0 and at most 100): `some avg10` of
+  `/proc/pressure/memory`, the share of the last ten seconds in which at least one task stalled
+  on memory (reclaim, refaults, swap-in). `some` and not `full`: on a many-core host `full`
+  (every task stalled at the same time) stays near zero until the host already thrashes. Swap
+  that is merely occupied stalls nobody and holds no check back. Below the limit the check
+  starts at once. At or above it, the check waits, reading again every 10 seconds, for up to
+  `CI_ADMISSION_WAIT_SECONDS` (default 0). Once a reading is below the limit, waiting checks are
+  released one at a time: each takes `.memory-gate` in the admission directory (`CI_ADMISSION_DIR`,
+  shared by every job of the host) without blocking, reads the pressure again inside it and keeps it
+  for 10 seconds (the window of the reading) after it starts, so the checks that waited do not all
+  start at the instant the pressure dips. When the wait runs out the check **starts anyway**: this
+  gate delays work, it never fails a check because the host is busy; the hard side under memory
+  pressure is the host's out-of-memory policy. It neither reserves memory nor lowers a check's
+  threads. Every check reports one `memory-pressure` event (`limit`, `some_avg10` at the first
+  reading, `last_some_avg10`, `waited_seconds`, `passage`: `clear`, `released` or `expired`, and
+  `paced`: whether the release gate was usable); a check that has to wait reports
+  `memory-pressure-wait` first. An unreadable or invalid pressure file fails the check (a configured
+  gate never passes on data it cannot read), and so does an invalid limit.
+- **I/O** (`CI_MAX_IO_PSI_AVG10`): `full avg10` of `/proc/pressure/io`. At or above the limit the
+  check waits as above and, when the wait runs out, fails (`I/O admission refused`).
+
+The memory gate comes first, then the I/O gate and the reservation share what is left of
+`CI_ADMISSION_WAIT_SECONDS`. The time a check waits counts against its `CI_TIMEOUT`. The gate is per
+check, not per tool: every command the check runs (cargo, Nix builds, node, tests) starts after it.
+A check that runs in a cached task (`ccid cached`) passes the gate there, so the task receives the
+variables as forwarded runner plumbing.
+
 ## Pinned source and bootstrap
 
 Crow adapters pin an exact ccid Git commit in a literal `CCID_REVISION` step

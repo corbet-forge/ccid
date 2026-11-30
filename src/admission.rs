@@ -212,7 +212,8 @@ fn admit_memory(env: &mut Environment, available: u64, reserve: u64, capacity: u
 
 /// Admit a job, holding it for up to `CI_ADMISSION_WAIT_SECONDS` (default 0)
 /// while I/O or memory pressure refuses it, so a busy host delays work
-/// instead of failing it.
+/// instead of failing it. The memory-pressure gate comes first and never
+/// refuses; the I/O gate and the reservation share the rest of the wait.
 pub(crate) fn admit(env: &mut Environment) -> Result<()> {
     let wait = value(env, "CI_ADMISSION_WAIT_SECONDS")
         .map(|v| {
@@ -222,6 +223,16 @@ pub(crate) fn admit(env: &mut Environment) -> Result<()> {
         .transpose()?
         .unwrap_or(0);
     let deadline = Instant::now() + Duration::from_secs(wait);
+    if let Some(limit) = value(env, MEMORY_PSI_ENV) {
+        let limit = pressure_limit_of(MEMORY_PSI_ENV, &limit)?;
+        let gate = memory_gate_file(env);
+        let outcome = memory_gate(limit, deadline, gate.as_deref(), &MEMORY_PACE, &mut || {
+            memory_pressure(&fs::read_to_string(MEMORY_PSI).map_err(|_| {
+                failure("Configured memory pressure admission requires readable Linux PSI")
+            })?)
+        })?;
+        event(outcome.event(limit, gate.is_some()));
+    }
     loop {
         match admit_once(env) {
             Err(error)
@@ -304,13 +315,179 @@ fn admit_once(env: &mut Environment) -> Result<()> {
 }
 
 fn pressure_limit(text: &str) -> Result<f64> {
+    pressure_limit_of("CI_MAX_IO_PSI_AVG10", text)
+}
+
+fn pressure_limit_of(name: &str, text: &str) -> Result<f64> {
     let maximum: f64 = text.parse()?;
     if !maximum.is_finite() || maximum <= 0.0 || maximum > 100.0 {
-        return Err(failure(
-            "CI_MAX_IO_PSI_AVG10 must be greater than zero and at most 100",
-        ));
+        return Err(failure(format!(
+            "{name} must be greater than zero and at most 100"
+        )));
     }
     Ok(maximum)
+}
+
+/// The memory-pressure gate (PROPOSAL: the variable's name). Before a check's commands start, the
+/// host's `some avg10` of `/proc/pressure/memory` (the share of the last ten seconds in which at
+/// least one task stalled on memory: reclaim, refaults, swap-in) must be below the limit. While it
+/// is not, the check waits, reading again every [`ADMISSION_POLL`], up to `CI_ADMISSION_WAIT_SECONDS`;
+/// then it starts anyway (the hard side under memory pressure is the host's OOM policy, not a red
+/// check). `some`, not `full`: on a many-core host `full` (every task stalled at once) stays near
+/// zero until the host already thrashes. Swap that is merely occupied stalls nobody, so it never
+/// holds a check back. Independent of the reservation (`CI_MIN_AVAILABLE_MB`): it neither reserves
+/// memory nor lowers a check's threads.
+const MEMORY_PSI_ENV: &str = "CI_MAX_MEMORY_PSI_AVG10";
+const MEMORY_PSI: &str = "/proc/pressure/memory";
+
+/// Waiting and releasing pace of the memory-pressure gate.
+struct Pace {
+    /// How often a waiting check reads the pressure again.
+    poll: Duration,
+    /// How long a check released after a wait keeps the release gate, so the next waiting check
+    /// is released on a reading that already contains this one's start: the averaging window of
+    /// the reading the decision is taken on (avg10).
+    settle: Duration,
+}
+
+const MEMORY_PACE: Pace = Pace {
+    poll: ADMISSION_POLL,
+    settle: Duration::from_secs(10),
+};
+
+/// `some avg10` of a `/proc/pressure/memory` text. Unreadable or invalid data fails at once (a
+/// configured gate never passes on data it cannot read).
+fn memory_pressure(text: &str) -> Result<f64> {
+    text.lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            (fields.next() == Some("some"))
+                .then(|| fields.find_map(|field| field.strip_prefix("avg10=")?.parse::<f64>().ok()))
+                .flatten()
+        })
+        .filter(|value| value.is_finite() && (0.0..=100.0).contains(value))
+        .ok_or_else(|| failure("Cannot establish some memory pressure for configured admission"))
+}
+
+/// The release gate of waiting checks: one file all jobs of the host share (beside the reservation
+/// ledger, in `CI_ADMISSION_DIR`). `None` when it cannot be created: then waiting checks are released
+/// without pacing.
+fn memory_gate_file(env: &Environment) -> Option<PathBuf> {
+    let dir = ledger_dir(env);
+    fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(".memory-gate");
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .ok()?;
+    Some(path)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Passage {
+    /// Below the limit at the first reading: started at once.
+    Clear,
+    /// Waited, then released one at a time once the pressure was below the limit.
+    Released,
+    /// The wait ran out above the limit (or the job was interrupted): started anyway.
+    Expired,
+}
+
+#[derive(Debug)]
+struct MemoryGate {
+    passage: Passage,
+    first: f64,
+    last: f64,
+    waited: Duration,
+}
+
+impl MemoryGate {
+    fn event(&self, limit: f64, paced: bool) -> serde_json::Value {
+        let passage = match self.passage {
+            Passage::Clear => "clear",
+            Passage::Released => "released",
+            Passage::Expired => "expired",
+        };
+        json!({"event":"memory-pressure","limit":limit,"some_avg10":self.first,"last_some_avg10":self.last,
+            "waited_seconds":(self.waited.as_secs_f64() * 10.0).round() / 10.0,"passage":passage,"paced":paced})
+    }
+}
+
+/// Pass the memory-pressure gate: start at once below the limit; otherwise wait, and once a reading
+/// is below the limit, take the release gate (non-blocking: while another released check holds it,
+/// wait another round), read again inside it and hold it for `settle` after starting. So checks that
+/// waited are released one at a time instead of all at the instant the pressure dips. Never refuses:
+/// when `until` passes, the check starts anyway.
+fn memory_gate(
+    limit: f64,
+    until: Instant,
+    gate: Option<&Path>,
+    pace: &Pace,
+    read: &mut dyn FnMut() -> Result<f64>,
+) -> Result<MemoryGate> {
+    let started = Instant::now();
+    let first = read()?;
+    if first < limit {
+        return Ok(MemoryGate {
+            passage: Passage::Clear,
+            first,
+            last: first,
+            waited: Duration::ZERO,
+        });
+    }
+    event(json!({"event":"memory-pressure-wait","limit":limit,"some_avg10":first}));
+    let mut last = first;
+    loop {
+        let now = Instant::now();
+        if now >= until || INTERRUPTED.load(Ordering::SeqCst) {
+            return Ok(MemoryGate {
+                passage: Passage::Expired,
+                first,
+                last,
+                waited: started.elapsed(),
+            });
+        }
+        thread::sleep(pace.poll.min(until - now));
+        last = read()?;
+        if last >= limit {
+            continue;
+        }
+        let Some(path) = gate else {
+            return Ok(MemoryGate {
+                passage: Passage::Released,
+                first,
+                last,
+                waited: started.elapsed(),
+            });
+        };
+        let Ok(file) = fs::OpenOptions::new().write(true).open(path) else {
+            continue;
+        };
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        last = read()?;
+        if last >= limit {
+            continue;
+        }
+        // Keep the gate for the settle time while this check already starts; the lock goes with the
+        // thread (or with the process, whichever ends first).
+        let settle = pace.settle;
+        thread::spawn(move || {
+            thread::sleep(settle);
+            drop(file);
+        });
+        return Ok(MemoryGate {
+            passage: Passage::Released,
+            first,
+            last,
+            waited: started.elapsed(),
+        });
+    }
 }
 
 fn io_pressure(text: &str, maximum: f64) -> Result<f64> {
@@ -333,6 +510,197 @@ fn io_pressure(text: &str, maximum: f64) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Readings in order; the last one repeats.
+    fn readings(values: &[f64]) -> impl FnMut() -> Result<f64> + '_ {
+        let mut next = 0;
+        move || {
+            let value = values[next.min(values.len() - 1)];
+            next += 1;
+            Ok(value)
+        }
+    }
+
+    fn quick() -> Pace {
+        Pace {
+            poll: Duration::from_millis(10),
+            settle: Duration::from_millis(300),
+        }
+    }
+
+    fn gate_file(name: &str) -> PathBuf {
+        let dir = scratch(name);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".memory-gate");
+        fs::write(&path, "").unwrap();
+        path
+    }
+
+    #[test]
+    fn memory_pressure_is_some_avg10_and_fails_closed() {
+        assert_eq!(
+            memory_pressure("some avg10=12.50 avg60=3.00 avg300=1.00 total=1\nfull avg10=0.40 avg60=0 avg300=0 total=1").unwrap(),
+            12.5
+        );
+        for text in [
+            "",
+            "full avg10=3",
+            "some avg10=NaN",
+            "some avg10=-1",
+            "some avg10=101",
+        ] {
+            assert!(memory_pressure(text).is_err(), "{text:?}");
+        }
+        for limit in ["0", "-1", "101", "NaN", "inf", ""] {
+            assert!(pressure_limit_of(MEMORY_PSI_ENV, limit).is_err());
+        }
+        assert!(pressure_limit_of(MEMORY_PSI_ENV, "0")
+            .unwrap_err()
+            .to_string()
+            .contains(MEMORY_PSI_ENV));
+    }
+
+    #[test]
+    fn below_the_limit_a_check_starts_at_once_without_the_gate() {
+        let mut read = readings(&[9.9]);
+        let gate = gate_file("memory-clear");
+        let started = Instant::now();
+        let passed = memory_gate(
+            10.0,
+            Instant::now() + Duration::from_secs(60),
+            Some(&gate),
+            &quick(),
+            &mut read,
+        )
+        .unwrap();
+        assert_eq!(passed.passage, Passage::Clear);
+        assert_eq!(passed.waited, Duration::ZERO);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // The release gate was not taken.
+        let other = fs::OpenOptions::new().write(true).open(&gate).unwrap();
+        other.try_lock().unwrap();
+    }
+
+    #[test]
+    fn above_the_limit_a_check_waits_and_is_released_below_it() {
+        // 20, 15 wait; 5 outside the gate, 5 inside it: released.
+        let mut read = readings(&[20.0, 15.0, 5.0, 5.0]);
+        let gate = gate_file("memory-wait");
+        let passed = memory_gate(
+            10.0,
+            Instant::now() + Duration::from_secs(60),
+            Some(&gate),
+            &quick(),
+            &mut read,
+        )
+        .unwrap();
+        assert_eq!(passed.passage, Passage::Released);
+        assert_eq!((passed.first, passed.last), (20.0, 5.0));
+        assert!(
+            passed.waited >= Duration::from_millis(20),
+            "{:?}",
+            passed.waited
+        );
+        let event = passed.event(10.0, true);
+        assert_eq!(event["passage"], "released");
+        assert_eq!(event["event"], "memory-pressure");
+    }
+
+    #[test]
+    fn a_wait_that_runs_out_starts_the_check_anyway() {
+        let mut read = readings(&[50.0]);
+        let gate = gate_file("memory-expired");
+        let started = Instant::now();
+        let passed = memory_gate(
+            10.0,
+            Instant::now() + Duration::from_millis(80),
+            Some(&gate),
+            &quick(),
+            &mut read,
+        )
+        .unwrap();
+        assert_eq!(passed.passage, Passage::Expired);
+        assert!(started.elapsed() >= Duration::from_millis(80));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // No wait at all (CI_ADMISSION_WAIT_SECONDS unset): above the limit it starts at once.
+        let mut read = readings(&[50.0]);
+        let passed = memory_gate(10.0, Instant::now(), Some(&gate), &quick(), &mut read).unwrap();
+        assert_eq!(passed.passage, Passage::Expired);
+    }
+
+    #[test]
+    fn a_reading_above_the_limit_inside_the_gate_keeps_the_check_waiting() {
+        // Below outside the gate, above again inside it: back to waiting; released on the next dip.
+        let mut read = readings(&[20.0, 5.0, 30.0, 30.0, 5.0, 5.0]);
+        let gate = gate_file("memory-recheck");
+        let passed = memory_gate(
+            10.0,
+            Instant::now() + Duration::from_secs(60),
+            Some(&gate),
+            &quick(),
+            &mut read,
+        )
+        .unwrap();
+        assert_eq!(passed.passage, Passage::Released);
+        assert_eq!(passed.last, 5.0);
+    }
+
+    #[test]
+    fn waiting_checks_are_released_one_at_a_time() {
+        let gate = gate_file("memory-one-at-a-time");
+        // The first waiting check is released and keeps the gate for the settle time.
+        let mut first = readings(&[20.0, 5.0]);
+        let passed = memory_gate(
+            10.0,
+            Instant::now() + Duration::from_secs(60),
+            Some(&gate),
+            &quick(),
+            &mut first,
+        )
+        .unwrap();
+        assert_eq!(passed.passage, Passage::Released);
+        let released = Instant::now();
+        // A second one that sees the same dip waits until the settle time is over.
+        let mut second = readings(&[20.0, 5.0]);
+        let passed = memory_gate(
+            10.0,
+            Instant::now() + Duration::from_secs(60),
+            Some(&gate),
+            &quick(),
+            &mut second,
+        )
+        .unwrap();
+        assert_eq!(passed.passage, Passage::Released);
+        assert!(
+            released.elapsed() >= quick().settle - Duration::from_millis(20),
+            "released {:?} after the first",
+            released.elapsed()
+        );
+        // Without a usable gate file, a waiting check is released without pacing.
+        let mut third = readings(&[20.0, 5.0]);
+        let passed = memory_gate(
+            10.0,
+            Instant::now() + Duration::from_secs(60),
+            None,
+            &quick(),
+            &mut third,
+        )
+        .unwrap();
+        assert_eq!(passed.passage, Passage::Released);
+    }
+
+    #[test]
+    fn unreadable_pressure_fails_instead_of_passing() {
+        let mut read = || -> Result<f64> { Err(failure("no PSI")) };
+        assert!(memory_gate(
+            10.0,
+            Instant::now() + Duration::from_secs(60),
+            None,
+            &quick(),
+            &mut read
+        )
+        .is_err());
+    }
     #[test]
     fn io_pressure_is_explicit_bounded_and_fails_closed() {
         for limit in ["0", "-1", "101", "NaN", "inf", ""] {
