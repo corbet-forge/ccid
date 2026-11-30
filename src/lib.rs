@@ -763,7 +763,17 @@ fn run_checks_inner(
     if cfg!(all(windows, not(feature = "windows-experimental"))) {
         return Err(failure("Windows check execution requires an experimental native build; process-tree cancellation remains unverified"));
     }
-    let (target, _lock) = cache::lock_target(&target, deadline)?;
+    // A target directory the caller named is that directory, waited for; the derived one is a pool, so
+    // concurrent checks of one repository each get an instance instead of waiting for each other.
+    let (target, _lock) = if caller_target {
+        cache::lock_target(&target, deadline)?
+    } else {
+        let (target, lock, instance) = cache::lock_target_pool(&target)?;
+        if instance > 0 {
+            event(json!({"event":"target-instance","instance":instance,"target_directory":target}));
+        }
+        (target, lock)
+    };
     admission::admit(&mut environment)?;
     let resources = budget(&environment)?;
     set(

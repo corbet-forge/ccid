@@ -122,7 +122,8 @@ pub(crate) fn target_directory(root: &Path, identity: &str, env: &Environment) -
     })
 }
 
-pub(crate) fn lock_target(target: &Path, overall_deadline: Instant) -> Result<(PathBuf, File)> {
+/// The canonical target directory and its (not yet locked) `.ccid/lock`, both created when absent.
+fn target_lock_file(target: &Path) -> Result<(PathBuf, File)> {
     fs::create_dir_all(target)?;
     let target = target.canonicalize()?;
     let metadata = target.join(".ccid");
@@ -133,6 +134,45 @@ pub(crate) fn lock_target(target: &Path, overall_deadline: Instant) -> Result<(P
         .create(true)
         .truncate(false)
         .open(metadata.join("lock"))?;
+    Ok((target, lock))
+}
+
+/// Instance `n` of a derived target directory: instance 0 is the directory itself (the only one
+/// before instances existed, so its compiled state carries over), instance `n` is `<directory>.<n>`
+/// beside it. A derived directory ends in a 64-hex digest, so no instance name is another
+/// repository's directory.
+pub(crate) fn target_instance(base: &Path, instance: usize) -> PathBuf {
+    if instance == 0 {
+        return base.to_owned();
+    }
+    let mut name = base.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{instance}"));
+    base.with_file_name(name)
+}
+
+/// The derived target directory of a repository, taken by one check at a time: the first instance
+/// that no other check holds, in order, so a lone check always gets instance 0 (the warmest) and
+/// concurrent checks of one repository get one each instead of waiting. An instance that does not
+/// exist yet is created, so there is always a free one: the number of instances is the largest
+/// number of checks of the repository that ever ran at once on this cache root. Nothing here removes
+/// an instance. Its compiled state is its own (Cargo locks a build directory for one build); the
+/// compile cache restores what another instance compiled, its keys name no target path.
+pub(crate) fn lock_target_pool(base: &Path) -> Result<(PathBuf, File, usize)> {
+    let mut instance = 0;
+    loop {
+        let (target, lock) = target_lock_file(&target_instance(base, instance))?;
+        match lock.try_lock() {
+            Ok(()) => return Ok((target, lock, instance)),
+            Err(TryLockError::WouldBlock) => instance += 1,
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+}
+
+/// A target directory the caller named (`CARGO_TARGET_DIR`): exactly that directory, waiting for
+/// another holder up to `overall_deadline`.
+pub(crate) fn lock_target(target: &Path, overall_deadline: Instant) -> Result<(PathBuf, File)> {
+    let (target, lock) = target_lock_file(target)?;
     // The wait is bounded by the check's own deadline, not by a fixed minute: another run of the same repository (a queue batch beside a push) holds this lock for as long as its
     // check runs (a Nix evaluation takes minutes), and giving up after 60 s made the later run red for a collision, not for a fault (infra shadow run, 2026-11-14).
     let lock_deadline = overall_deadline;
@@ -1593,6 +1633,63 @@ mod tests {
             .open(alias.join(".ccid/lock"))
             .unwrap();
         assert!(matches!(second.try_lock(), Err(TryLockError::WouldBlock)));
+    }
+
+    #[test]
+    fn instance_zero_is_the_derived_directory_and_the_others_sit_beside_it() {
+        let base = Path::new("/cache/targets/repo-0123abcd");
+        assert_eq!(target_instance(base, 0), base);
+        assert_eq!(
+            target_instance(base, 1),
+            Path::new("/cache/targets/repo-0123abcd.1")
+        );
+        assert_eq!(
+            target_instance(base, 12),
+            Path::new("/cache/targets/repo-0123abcd.12")
+        );
+    }
+
+    #[test]
+    fn concurrent_checks_take_one_target_instance_each_and_never_wait() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let base = temp.path().join("targets").join("repo-digest");
+        let (first, first_lock, zero) = lock_target_pool(&base).unwrap();
+        assert_eq!((zero, &first), (0, &base.canonicalize().unwrap()));
+        let started = Instant::now();
+        let (second, second_lock, one) = lock_target_pool(&base).unwrap();
+        let (third, third_lock, two) = lock_target_pool(&base).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "no wait");
+        assert_eq!((one, two), (1, 2));
+        assert_eq!(second, target_instance(&base, 1).canonicalize().unwrap());
+        assert_eq!(third, target_instance(&base, 2).canonicalize().unwrap());
+        // Each instance is held by exactly its check.
+        for target in [&first, &second, &third] {
+            let other = OpenOptions::new()
+                .write(true)
+                .open(target.join(".ccid/lock"))
+                .unwrap();
+            assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+        }
+        // A free instance is reused before a new one is made: the lowest free one.
+        drop(second_lock);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            // A child forked by another test thread holds a copy of the descriptor until its exec.
+            let (again, lock, instance) = lock_target_pool(&base).unwrap();
+            if instance == 1 {
+                assert_eq!(again, second);
+                drop(lock);
+                break;
+            }
+            assert_eq!(
+                instance, 3,
+                "only a new instance may stand in for a busy one"
+            );
+            drop(lock);
+            assert!(Instant::now() < deadline, "instance 1 was never free again");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop((first_lock, third_lock));
     }
 
     #[test]

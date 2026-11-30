@@ -30,8 +30,18 @@ contents are replaced for each run and removed on exit.
 Crow supplies `CI_REPOSITORY_URL`, a canonical forge URL without credentials.
 Local checks derive identity from Git origin, or use their canonical local path
 when no origin exists. The actual target owns `.ccid/lock`, including through
-path aliases. That lock covers freshness reconciliation and the selected sequence;
-another request waits at most 60 seconds before failing. A distinct explicit
+path aliases. That lock covers freshness reconciliation and the selected sequence.
+An explicit target is that one directory: another request waits for its holder
+until the check's own deadline, then fails. The derived target is a pool: a check
+takes the first instance no other check holds, the directory above (instance 0)
+or `<directory>.<n>` beside it, and creates the next one when every instance is
+busy, so concurrent checks of one repository never wait for each other. Instance 0
+is the directory of the layout before instances, so its outputs carry over; a
+lone check always lands there. A new instance starts without Cargo's outputs and
+the compile cache restores them (its keys name no target path). Nothing removes
+an instance; their number is the largest number of checks of the repository that
+ran at once on the cache root, and each takes the space of a target. A check
+that lands on instance 1 or later reports `target-instance`. A distinct explicit
 `CARGO_BUILD_BUILD_DIR` is rejected because its intermediate outputs would bypass
 that lock. It is cooperative:
 shared writable caches and a shared worker UID are not a security boundary.

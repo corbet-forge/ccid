@@ -212,16 +212,38 @@ mod unix {
     }
 
     #[test]
-    fn the_state_lock_is_exclusive_and_times_out() {
+    fn the_state_lock_is_shared_by_jobs_and_waits_only_for_a_script() {
+        use std::fs::{OpenOptions, TryLockError};
         let state = tempfile::tempdir().unwrap();
-        let held = lock_state(state.path(), Duration::from_secs(1))
+        // Jobs of one repository hold it together.
+        let first = lock_state(state.path(), Duration::from_secs(1))
             .unwrap()
             .expect("free lock");
+        let second = lock_state(state.path(), Duration::from_millis(200))
+            .unwrap()
+            .expect("a second job shares the lock");
+        // A job script (`flock 9`, exclusive) cannot start beside them.
+        let script = OpenOptions::new()
+            .write(true)
+            .open(state.path().join("lock"))
+            .unwrap();
+        assert!(matches!(script.try_lock(), Err(TryLockError::WouldBlock)));
+        drop((first, second));
+        // ... and while a script holds it, a job waits and gives up at its deadline.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while let Err(TryLockError::WouldBlock) = script.try_lock() {
+            // a child forked by another test thread may hold a copy until its exec
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the jobs never let go"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(lock_state(state.path(), Duration::from_millis(200))
             .unwrap()
             .is_none());
-        drop(held);
-        assert!(lock_state(state.path(), Duration::from_millis(200))
+        drop(script);
+        assert!(lock_state(state.path(), Duration::from_secs(5))
             .unwrap()
             .is_some());
     }

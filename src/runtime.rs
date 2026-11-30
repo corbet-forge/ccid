@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! <CI_CACHE_ROOT or CARGO_HOME>/ccid-cached/<sha256(CI_REPOSITORY_URL)[..24]>/   state, per repository
-//!     lock              held exclusive for the whole job (flock, as the script's `flock 9`)
+//!     lock              held SHARED for the whole job (flock); the script's `flock 9` held it exclusive
 //!     moon-home/        MOON_HOME
 //!     install-bin/      CARGO_INSTALL_ROOT (install_root = true)
 //!     release-artifacts/ ARTIFACT_ROOT (unless the runner names one)
@@ -30,6 +30,19 @@
 //!
 //! The locks outlive `exec`: their descriptors are inherited by the job command and everything it
 //! starts, as with the script, and the kernel drops them when the last holder exits.
+//!
+//! Concurrent jobs of one repository share its state. The script held the state lock exclusive for
+//! the whole job because it linked the checkout's `.moon/cache` into `<state>/moon-cache` (moon has
+//! no in-flight merging: two runs of one task both write) and rebuilt directories in the state
+//! (`rm -rf` of a venv, `cargo install`) without a lock of their own. The runtime makes no such link
+//! (the result cache is `ccid cached`'s, with a lock per content key), and what a job writes into
+//! the state is written by tools that lock it themselves (`cargo install` locks its install root;
+//! proto and moon fetch plugins as they do into the toolchain root, which every job of every
+//! repository already shares). So the runtime takes the lock shared: its jobs run together, and a
+//! job of the same repository that still runs a script (exclusive) excludes them and is excluded by
+//! them, as before. The paths do not depend on the job, so the result keys of concurrent jobs are
+//! equal and the result cache runs a check once for all of them. The Cargo target directory is not
+//! state: `ccid check` gives each concurrent check its own instance of it (`cache::lock_target_pool`).
 //!
 //! The data structures parse on every platform (the manifest is the same everywhere); setting the
 //! runtime up is Unix only, like `job-run`.
@@ -310,7 +323,9 @@ mod setup {
         }
     }
 
-    /// The per-repository state lock, exclusive (`flock -w`): `None` when it did not come in time.
+    /// The per-repository state lock, shared: any number of runtime jobs hold it together. Only an
+    /// exclusive holder (a repository's job script, `flock 9`) makes it wait (`flock -s -w`):
+    /// `None` when it did not come in time.
     pub(crate) fn lock_state(state: &Path, timeout: Duration) -> Result<Option<File>> {
         let path = state.join("lock");
         let file = OpenOptions::new()
@@ -321,7 +336,7 @@ mod setup {
         let deadline = Instant::now() + timeout;
         let mut told = false;
         loop {
-            match file.try_lock() {
+            match file.try_lock_shared() {
                 Ok(()) => return Ok(Some(file)),
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(error)) => return Err(error.into()),
@@ -332,7 +347,7 @@ mod setup {
             }
             if !told {
                 eprintln!(
-                    "ccid job-run: another job of this repository holds {}; waiting",
+                    "ccid job-run: a job of this repository that runs a job script holds {} exclusively; waiting",
                     path.display()
                 );
                 told = true;

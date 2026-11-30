@@ -288,8 +288,8 @@ fn the_runtime_sets_up_the_scripts_environment_and_holds_its_locks_across_exec()
     let state = fixture.state();
     let toolchains = fixture.toolchains();
 
-    // The job command (ccid check, exec'd by job-run) holds the state lock exclusive and the
-    // toolchain lock shared.
+    // The job command (ccid check, exec'd by job-run) holds the state lock and the toolchain lock
+    // shared: another job of the repository could take them too, a job script (exclusive) not.
     let state_lock = OpenOptions::new()
         .write(true)
         .open(state.join("lock"))
@@ -298,6 +298,8 @@ fn the_runtime_sets_up_the_scripts_environment_and_holds_its_locks_across_exec()
         state_lock.try_lock(),
         Err(TryLockError::WouldBlock)
     ));
+    state_lock.try_lock_shared().unwrap();
+    state_lock.unlock().unwrap();
     let toolchain_lock = OpenOptions::new()
         .write(true)
         .open(toolchains.join("install.lock"))
@@ -309,19 +311,6 @@ fn the_runtime_sets_up_the_scripts_environment_and_holds_its_locks_across_exec()
     toolchain_lock.try_lock_shared().unwrap();
     toolchain_lock.unlock().unwrap();
 
-    // A second job of the same repository waits for the state lock and gives up with exit 1.
-    let second = fixture
-        .command(&[("OUT", &out), ("CI_TIMEOUT", "1")])
-        .output()
-        .unwrap();
-    assert_eq!(second.status.code(), Some(1), "{}", text(&second));
-    assert!(
-        String::from_utf8_lossy(&second.stderr)
-            .contains("timed out after 1 s waiting for the job state lock"),
-        "{}",
-        text(&second)
-    );
-
     fs::write(fixture.out("release"), "").unwrap();
     let output = first.wait_with_output().unwrap();
     assert!(output.status.success(), "{}", text(&output));
@@ -331,8 +320,13 @@ fn the_runtime_sets_up_the_scripts_environment_and_holds_its_locks_across_exec()
         "{}",
         text(&output)
     );
-    // The command is gone, so are its locks.
-    state_lock.try_lock().unwrap();
+    // The command is gone, so are its locks (a child another test thread forked may hold a copy
+    // of a descriptor until its exec).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while let Err(TryLockError::WouldBlock) = state_lock.try_lock() {
+        assert!(Instant::now() < deadline, "the state lock outlived the job");
+        thread::sleep(Duration::from_millis(20));
+    }
     state_lock.unlock().unwrap();
 
     let seen = fixture.check_environment();
@@ -433,6 +427,117 @@ fn the_runtime_sets_up_the_scripts_environment_and_holds_its_locks_across_exec()
     );
     // Nothing of the runtime lands in the checkout (no moon cache links, no state).
     assert!(!fixture.repo.join(".moon").exists());
+}
+
+fn spawn(command: &mut Command) -> Child {
+    command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn two_jobs_of_one_repository_run_at_once_on_one_state_with_their_own_target() {
+    // Each check records what it sees, then blocks until the test releases both.
+    let probe = "env > \"$OUT/env-$TAG\"; touch \"$OUT/started-$TAG\"; while [ ! -e \"$OUT/release\" ]; do sleep 0.05; done";
+    let fixture = Fixture::new(probe, RUNTIME);
+    let out = fixture.root.join("out").display().to_string();
+    // The runner names no target directory: ccid check derives the repository's.
+    let job = |tag: &'static str| {
+        let mut command = fixture.command(&[
+            ("OUT", out.as_str()),
+            ("TAG", tag),
+            ("CARGO_TARGET_DIR", ""),
+            ("CI_TIMEOUT", "120"),
+        ]);
+        spawn(&mut command)
+    };
+    let mut first = job("a");
+    wait_for(&fixture.out("started-a"), &mut first);
+    // The second job starts its check while the first one still runs its own: no wait for a
+    // state lock (CI_TIMEOUT would end it after 120 s, the check would never start).
+    let mut second = job("b");
+    wait_for(&fixture.out("started-b"), &mut second);
+    assert!(!fixture.out("release").exists());
+    assert!(
+        first.try_wait().unwrap().is_none(),
+        "the first job still runs"
+    );
+
+    fs::write(fixture.out("release"), "").unwrap();
+    for child in [first, second] {
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+    }
+    let seen = |tag: &str| -> BTreeMap<String, String> {
+        fs::read_to_string(fixture.out(&format!("env-{tag}")))
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect()
+    };
+    let (a, b) = (seen("a"), seen("b"));
+    // One state: the same paths in both jobs, so their result keys are the same as well.
+    let state = fixture.state();
+    let path = |p: PathBuf| p.display().to_string();
+    for (name, value) in [
+        ("MOON_HOME", path(state.join("moon-home"))),
+        ("CARGO_INSTALL_ROOT", path(state.join("install-bin"))),
+        ("ARTIFACT_ROOT", path(state.join("release-artifacts"))),
+        ("YARN_CACHE_FOLDER", path(state.join("yarn-cache"))),
+    ] {
+        assert_eq!(a.get(name), Some(&value), "{name} of job a");
+        assert_eq!(b.get(name), Some(&value), "{name} of job b");
+    }
+    // Their own Cargo target directory each: the repository's, and instance 1 beside it.
+    let identity = "forge.example/fixtures/repo";
+    let base = fixture
+        .root
+        .join("cache/targets")
+        .join(format!("repo-{:x}", Sha256::digest(identity.as_bytes())));
+    let mut targets = [a["CARGO_TARGET_DIR"].clone(), b["CARGO_TARGET_DIR"].clone()];
+    targets.sort();
+    assert_eq!(
+        targets,
+        [path(base.clone()), format!("{}.1", base.display())]
+    );
+    for seen in [&a, &b] {
+        assert_eq!(seen["CCID_TARGET_LOCK_HELD"], seen["CARGO_TARGET_DIR"]);
+    }
+}
+
+#[test]
+fn a_job_script_holding_the_state_still_makes_a_job_wait_and_time_out() {
+    let fixture = Fixture::new("true", RUNTIME);
+    // A job of the same repository that still runs `.ci/run-cached.sh` holds the lock exclusive
+    // (`flock 9`) for its whole run.
+    let state = fixture.state();
+    fs::create_dir_all(&state).unwrap();
+    let script = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(state.join("lock"))
+        .unwrap();
+    script.try_lock().unwrap();
+    let output = fixture.command(&[("CI_TIMEOUT", "1")]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("runs a job script holds") && stderr.contains("exclusively; waiting"),
+        "{}",
+        text(&output)
+    );
+    assert!(
+        stderr.contains("timed out after 1 s waiting for the job state lock"),
+        "{}",
+        text(&output)
+    );
+    drop(script);
+    let output = fixture.command(&[]).output().unwrap();
+    assert!(output.status.success(), "{}", text(&output));
 }
 
 #[test]

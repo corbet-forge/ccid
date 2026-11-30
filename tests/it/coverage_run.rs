@@ -435,6 +435,13 @@ fn run_copies_existing_reports_as_artifacts_also_on_failure() {
     assert!(artifacts.join("coverage.json").is_file());
     assert!(artifacts.join("coverage.lcov").is_file());
     assert!(!artifacts.join("coverage.txt").exists());
+    // Each report arrives whole through a rename (jobs of one repository share ARTIFACT_ROOT): no part file stays.
+    let mut names: Vec<String> = fs::read_dir(&artifacts)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["coverage.json", "coverage.lcov"]);
 }
 
 #[test]

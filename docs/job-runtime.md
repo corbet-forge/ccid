@@ -64,8 +64,10 @@ After the source is staged and `render --check` passed, before the job command s
    `sha256(CI_REPOSITORY_URL)`. Toolchains are shared: `CI_TOOLCHAIN_ROOT` (absolute), else
    `<root>/ccid-cached/toolchains`. These are the script's paths, so the state of a repository that
    moves from the script to the runtime carries over.
-2. **State lock.** `<state>/lock`, exclusive, for the whole job: the script's `flock 9`. A job that
-   does not get it within `CI_TIMEOUT` seconds (default 2700) ends with exit 1.
+2. **State lock.** `<state>/lock`, shared, for the whole job: jobs of the repository run together
+   (see "Concurrent jobs of one repository"). The scripts' `flock 9` takes it exclusive, so a job of
+   the same repository that still runs a script excludes them and waits for them; a job that does not
+   get it within `CI_TIMEOUT` seconds (default 2700) ends with exit 1.
 3. **Tools.** `nix build --no-link --print-out-paths` of moon, proto and every `tools` entry at the
    nixpkgs revision and NAR hash of the rendered check-shell (`src/render/check-shell.nix`; a test keeps
    the two pins equal). Each output's `bin` goes in front of `PATH`, the last one first. moon and
@@ -97,6 +99,43 @@ After the source is staged and `render --check` passed, before the job command s
    check-shell when the repository has one, with the job's stderr joined to its stdout (the scripts'
    `exec 2>&1`). The process is replaced (`exec`); both locks stay held by the job command and
    whatever it starts, until the last of them exits, exactly as with the script.
+
+## Concurrent jobs of one repository
+
+The scripts held `<state>/lock` exclusive for the whole job, so the jobs of one repository ran one at
+a time on a runner, and every further job waited inside a runner slot for up to `CI_TIMEOUT`. The
+reasons were the script's: it linked the checkout's `.moon/cache` into `<state>/moon-cache` (moon has
+no in-flight merging, two runs of one task both write), rebuilt directories in the state without a
+lock of their own (a venv removed and recreated, `cargo install`), and its toolchain lock was
+exclusive at first. None of them holds for the runtime: it makes no moon cache link (the result cache
+is `ccid cached`'s, `CCID_RESULT_CACHE`, with a lock per content key), the toolchain lock is
+shared-first, and the job writes into the state only through tools that lock what they write. The
+state lock is therefore shared. What concurrent jobs of one repository use, and how:
+
+| Place | Shared by concurrent jobs | Protected by |
+|---|---|---|
+| checkout | no: one source slot per job (`CCID_SOURCE_ROOT/<repo>/<job>/slot-N`) | the slot claim |
+| `.moon/cache`, `.ccid/executor.lock` | no: in the checkout | cmnp's workspace lock |
+| result cache (`CCID_RESULT_CACHE`) | yes, by every repository | a lock per content key: one job computes, the others wait and hydrate |
+| Cargo target directory (derived) | no: one instance per running check (`execution.md`) | the instance's `.ccid/lock` |
+| `moon-home/` | yes | moon's own plugin handling, as in the shared `PROTO_HOME` |
+| `install-bin/` | yes | `cargo install`'s lock on the install root |
+| `release-artifacts/` | yes (data: consumers pin captures by digest) | writers write per commit through a rename (`resolve-lock`, coverage reports) |
+| `state_env` directories | yes | the tool: it must allow concurrent use (npm, pip, uv, cargo do; yarn classic needs `--mutex`) |
+| toolchains (`proto/`, `install.lock`) | yes, by every repository | the shared-first toolchain lock |
+
+The paths do not depend on the job, so concurrent jobs compute the same result keys (an install root
+in the environment of a `commands` check is part of its key): the result cache runs a check once for
+all of them. A job therefore still waits for another job when both compute the same check on the same
+content (then it hydrates the result), for a job script of the same repository (above), for a source
+slot of the same job (`CCID_SOURCE_SLOTS`), for an explicit `CARGO_TARGET_DIR` another check holds,
+and for the shared toolchain lock while a missing toolchain piece is provisioned. Every one of these
+waits happens inside the job, so inside a runner slot.
+
+Not made safe by the shared lock: a repository script that writes into the state or
+`$ARTIFACT_ROOT` in place (a `cp` or `rm -rf` and rebuild of a fixed path) can now meet the same
+script in a concurrent job; such a script takes its own lock (`flock` on a file beside what it writes)
+or writes through a temporary path and a rename.
 
 ## What the runtime does not do
 

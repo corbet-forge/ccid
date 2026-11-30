@@ -2182,7 +2182,11 @@ pub fn run_coverage(
             for name in REPORTS {
                 let report = root.join(name);
                 if report.is_file() {
-                    fs::copy(&report, directory.join(name))?;
+                    // Through a temporary file and a rename: concurrent jobs of one repository
+                    // share `$ARTIFACT_ROOT`, and a reader sees one whole report, the last one.
+                    let part = directory.join(format!(".{name}.{}.part", std::process::id()));
+                    fs::copy(&report, &part)?;
+                    fs::rename(&part, directory.join(name))?;
                 }
             }
             Ok(())
