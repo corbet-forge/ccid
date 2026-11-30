@@ -1,13 +1,13 @@
 {
   "_doc": "The central ccid release channel. Workflows rendered with render_schema = 2 read this file (the runner names its URL in CCID_CHANNEL_URL) and run the release it selects. `classes` overrides `default` per runs-on label (canary: change one class first). A bump is a commit to this file; a rollback is a revert. The release must be published in the corbet-cid generic package registry. `fleet` is fleet data (first-party owner prefixes and their legacy aliases) that checks with `fleet = true` read; an org move is an edit of this object. `release_platforms` is the release-platforms catalog (tiers vip/major/minor) that `[release.<product>] supported` follows: GENERATED from infra catalog/release-platforms.channel.json, never edited by hand.",
   "default": {
-    "revision": "577ed63b2726468d2eb7af065e869a548ba4658e",
-    "sha256": "ca1ef55a9e7c53fc057b9b7a4eee8ec7415d9ddf6cda2399ea94f415916539fd"
+    "revision": "aebc8195d1d9bd04172de4fc8600d580f6e9f8ec",
+    "sha256": "8e049420bc5d5484ae3a484cc2be06c7148f26df9a08573cc9f2c9d1fb0f0348"
   },
   "classes": {
     "linux": {
-      "revision": "577ed63b2726468d2eb7af065e869a548ba4658e",
-      "sha256": "ca1ef55a9e7c53fc057b9b7a4eee8ec7415d9ddf6cda2399ea94f415916539fd"
+      "revision": "aebc8195d1d9bd04172de4fc8600d580f6e9f8ec",
+      "sha256": "8e049420bc5d5484ae3a484cc2be06c7148f26df9a08573cc9f2c9d1fb0f0348"
     },
     "macos": {
       "revision": "bb8a27785d51f10dbe354256111044c094e19665",
