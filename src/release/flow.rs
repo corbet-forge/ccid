@@ -755,7 +755,7 @@ mod tests {
 
     #[test]
     fn the_release_never_moves_locks_or_pushes_to_main() {
-        // Decision log 2026-11-16: a release builds the committed locks; nothing in this module may push.
+        // A release builds the committed locks; nothing in this module may push (R48, A2).
         let source = include_str!("flow.rs");
         let code = source.split("#[cfg(test)]").next().unwrap();
         assert!(!code.contains("\"push\""), "the release flow must not push");

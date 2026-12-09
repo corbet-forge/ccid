@@ -193,7 +193,7 @@ its `SHA256SUMS`.
 
 ## Locks
 
-A release never moves a lock and never pushes to `main` (decision log 2026-11-16): it builds the commit it was
+A release never moves a lock and never pushes to `main` (R48, A2): it builds the commit it was
 dispatched on, with the committed locks (`--locked`). Locks move only through the repository's normal flow:
 `ccid lock-refresh` (event-driven, or the daily run of R49) commits a lock-only change that lands like any
 other change, and its own verify run is the proof. A lock that is behind at release time is released as
