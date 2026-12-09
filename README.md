@@ -1,16 +1,20 @@
 # ccid
 
-Reusable check commands invoked by Crow or Argo on existing build workers.
+Reusable check commands and a release flow, run as Forgejo Actions jobs (or
+through Crow or Argo adapters) on existing build workers.
 Repository manifests share the
 same Cargo, Nix, JavaScript, source-verification, cache, deadline and resource
 rules across providers. The ccid check executor does not install tools, host a service, schedule
-jobs or pretend that one platform proves another. The Rust executor does not
-publish releases. The optional [registry publisher resource](adapters/registry-publish.md)
+jobs or pretend that one platform proves another. `ccid release`
+([release flow](docs/release.md)) builds, collects and publishes a repository's releases; the optional
+[registry publisher resource](adapters/registry-publish.md)
 provides explicit, separately invoked uploads of already-verified archives.
 
-ccid never talks to a forge. Everything that does goes through
+The check executor (`ccid check`, `ccid cached`) does not talk to a forge. The job and
+release commands talk only to the primary forge, through its status and release APIs
+(`src/job_run.rs`, `src/release/forge.rs`). Everything that touches other forges goes through
 [cfrg](https://git.corbet.ch/corbet-cid/cfrg): placement and exact cloning,
-reconciliation, status reporting, landing, releases, evidence collection, access
+reconciliation, status reporting, landing, release upload to copies, evidence collection, access
 mirroring, and the reads behind `check-dependents` and `rollout-verdict`
 (`cfrg contents`, `cfrg observe`).
 
@@ -20,13 +24,14 @@ Collect that evidence with `cfrg collect`.
 `ccid quality prose` checks descriptions and documentation through cqlt's
 subordinate Vale backend, with a versioned writing policy and stable reports.
 
-The Rust command library forbids unsafe code in this crate and requires Rust
+The Rust command library forbids unsafe code in this crate and requires
 the current stable Rust to build. Git and the selected check's existing tools are required at runtime.
 The checked Linux binary is built once per source revision and reused by scheduler
 adapters.
 Scheduler adapters own submission and status; ccid owns verification, check
-execution, resource admission and receipts. Crow is the default scheduler for
-declared jobs, with Argo available per job.
+execution, resource admission and receipts. A job's `scheduler` is `forgejo`
+(Forgejo Actions, the scheduler this repository's own manifest uses), `crow` (the
+default when the key is omitted) or `argo`.
 
 ```sh
 ccid check --repo /path/to/repository --check native
@@ -137,9 +142,10 @@ under their own `ccid/<job>` contexts. See [docs/commit-verdict.md](docs/commit-
 
 ## Scheduler selection
 
-Jobs group existing checks and select their scheduler. Crow is the default;
-Argo can be selected per job or for one invocation. Both receive the same check
-selection and repository-owned entrypoint:
+Jobs group existing checks and select their scheduler: `forgejo`, `crow` (the default
+when the key is omitted) or `argo`. Argo can also be selected for one invocation. The
+Crow and Argo adapters receive the same check selection and repository-owned entrypoint
+(a `forgejo` job is rendered as a Forgejo Actions workflow, see [the CI surface](docs/surface.md)):
 
 ```toml
 [jobs.verify]
@@ -163,7 +169,7 @@ active work. Queue-aware automatic selection remains a separate policy.
 `ccid render` generates the manual Crow adapter and shared job inventory from
 these definitions; `ccid render --check` detects drift without writing files.
 See [adapter rendering](docs/rendering.md) for the tool pin and staging contract.
-This repository declares `verify` for its full checks and `compile` for a narrow
+This repository declares, among others, `verify` for its full checks and `compile` for a narrow
 Rust build, both using the same verified job runtime.
 
 ## Manifest
