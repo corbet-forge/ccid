@@ -114,7 +114,7 @@ state lock is therefore shared. What concurrent jobs of one repository use, and 
 
 | Place | Shared by concurrent jobs | Protected by |
 |---|---|---|
-| checkout | no: one source slot per job (`CCID_SOURCE_ROOT/<repo>/<job>/slot-N`) | the slot claim |
+| checkout | no: one source slot per job (`CCID_SOURCE_ROOT/<repo>/<job>/slot-N`) | the slot claim; a freshly claimed slot is owned by the claiming process alone, so git lock files a killed run left (`shallow.lock`, `index.lock`) are removed right after the claim, each removal reported on stderr |
 | `.moon/cache`, `.ccid/executor.lock` | no: in the checkout | cmnp's workspace lock |
 | result cache (`CCID_RESULT_CACHE`) | yes, by every repository | a lock per content key: one job computes, the others wait and hydrate |
 | Cargo target directory (derived) | no: one instance per running check (`execution.md`) | the instance's `.ccid/lock` |
