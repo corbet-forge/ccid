@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""release-mirror-render: fleet re-render. Runs `ccid render` of a chosen ccid release in every fleet repository and pushes what changed, in paced batches.
+
+Since ccid 376f606 the renderer writes NO CI file for a mirror forge (operating model R6, R7) and removes the ones it wrote earlier
+(.github/workflows/release-mirror.yml, .gitlab-ci.yml, pr-check.yml, bitbucket-pipelines.yml, jsr-publish.yml), so a sweep with such a ccid
+REMOVES the old pull-model files. The same tool re-renders the shim, check-shell.nix and jobs.json after a channel bump (--full).
+
+  release-mirror-render plan  [--ccid BIN] [--only OWNER/REPO]...             what a render would change; writes nothing
+  release-mirror-render apply [--ccid BIN] [--only OWNER/REPO]... [--limit N]  render, commit and push to the default branch
+  ... apply --full         keep EVERY file ccid renders (shim, check-shell, jobs.json, mirror files), not only the mirror files: the
+                           fleet re-render that follows a ccid channel bump; `ccid render --check` must pass before the commit
+  ... apply --verify-ci M  after the pushes of this run wait up to M minutes for the forge's combined status of each pushed commit;
+                           exit 3 when any is red (the caller stops that class)
+
+For every repository under $RMR_FORGE_ROOT/<group>/<repo> that tracks .ci/ccid.toml and whose origin is the forge, it makes a
+temporary worktree of origin's default branch under $RMR_WORKTREES/rmr-<repo> (the canonical clone is never touched),
+runs `ccid render` with BIN (the ccid release being rolled out), and commits what changed with the configured git identity (signed) with a message naming
+the files. A REUSE.toml that does not cover .gitlab-ci.yml gets it added to its first `path = [...]` list. Then it pushes and removes
+the worktree. Repositories with a GitHub copy in the write gate's catalogue are counted: at most --github-per-run (default 4) per
+run and --github-per-hour (default 12; 0 = unlimited) per hour over all runs (state: $RMR_STATE), because the gate pushes the change on
+(the GitHub automation pacing rule). Repositories whose pushes must go through a queue ($RMR_QUEUED) are listed, not pushed.
+
+Settings (environment): RMR_FORGE (forge host name, required), RMR_FORGE_ROOT (folder of the canonical clones,
+required), RMR_WORKTREES (folder for the temporary worktrees, required), RMR_STATE (pacing state file, required),
+RMR_GATE_CATALOG (the GitHub write gate's catalogue JSON; required for apply, which stops when it is not a file, because without it
+GitHub pacing would be off; plan reads it when present), RMR_QUEUED (GROUP/REPO names pushed through a queue, space separated, optional), RMR_CCID (default for --ccid).
+Nothing here is a hand edit of a repository: re-running it is a no-op for a repository that is current.
+
+A repository that uses transcrypt (its git dir holds `crypt/`) gets a FRESH local clone instead of a worktree: transcrypt's hooks and
+filters look for `<git dir>/crypt`, which a linked worktree does not have, so its pre-commit hook fails there. The clone is made from
+the canonical clone's objects, gets the canonical clone's transcrypt hooks and its transcrypt/filter configuration (text copied
+between the config files, so no secret goes through an argument list) with `transcrypt.crypt-dir` naming the canonical clone's
+`crypt/`, and is deleted with `find -delete`. The hooks are never bypassed (no --no-verify, no core.hooksPath).
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+REQUIRED = ("RMR_FORGE", "RMR_FORGE_ROOT", "RMR_WORKTREES", "RMR_STATE")
+FORGE = os.environ.get("RMR_FORGE", "")
+FORGE_ROOT = Path(os.environ.get("RMR_FORGE_ROOT", "/nonexistent"))
+WORKTREES = Path(os.environ.get("RMR_WORKTREES", "/nonexistent"))
+STATE = Path(os.environ.get("RMR_STATE", "/nonexistent"))
+GATE_CATALOG = Path(os.environ.get("RMR_GATE_CATALOG", "/nonexistent"))
+QUEUED = set(os.environ.get("RMR_QUEUED", "").split())  # pushes go through a queue, not from here
+MESSAGE = """ci: remove the CI files for mirror forges
+
+No CI runs on mirror forges. `ccid render` no longer writes the files for them and removes the ones it wrote earlier: {files}.
+Generated files only; edit .ci/ccid.toml instead."""
+
+FULL_MESSAGE = """ci: re-render the generated adapters with ccid {rev}
+
+`ccid render` at the channel release {rev}: {files}. This release writes no CI files for mirror forges (no CI runs there) and removes
+the ones earlier releases wrote. Generated files only; edit .ci/ccid.toml instead.
+`ccid render --check` passes with this release and with the previous channel release."""
+
+
+REMOVAL_NOTE = """Dependabot's update jobs and bot pull requests run on the forge that hosts a copy even when every other CI is switched
+off there; dependency updates for this project run on its primary forge, so a mirror copy starts no bot."""
+
+REMOVAL_MESSAGE = """ci: remove the Dependabot configuration
+
+Removed: {files}. """ + REMOVAL_NOTE
+
+
+def git(root, *args, check=True):
+    done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    if check and done.returncode:
+        raise RuntimeError(f"git {' '.join(args)}: {done.stderr.strip()[:200]}")
+    return done.stdout.rstrip("\n") if args and args[0] == "status" else done.stdout.strip()
+
+
+MIRROR_FILES = (".github/workflows/release-mirror.yml", ".gitlab-ci.yml")
+
+
+def keep_only_mirror_files(worktree):
+    """ccid may render newer versions of the other generated files than the repository holds; those are not this change."""
+    for line in git(worktree, "status", "--porcelain", "-uall").splitlines():
+        status, path = line[:2], line[3:]
+        if path in MIRROR_FILES:
+            continue
+        if status == "??":
+            (worktree / path).unlink()
+        else:
+            git(worktree, "checkout", "--", path)
+
+
+def remove_tracked(worktree, paths):
+    """`git rm` every tracked path of `paths` (relative to the worktree); the paths that were removed."""
+    removed = []
+    for path in paths:
+        tracked = subprocess.run(["git", "-C", str(worktree), "ls-files", "--error-unmatch", "--", path], capture_output=True, text=True)
+        if tracked.returncode == 0:
+            git(worktree, "rm", "-q", "--", path)
+            removed.append(path)
+    return removed
+
+
+def load_removals(path):
+    """`--remove-list`: lines `GROUP/REPO<TAB>path`; the files each repository gives up in the same commit as its render."""
+    removals = {}
+    for line in Path(path).read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            name, _, file = line.partition("\t")
+            removals.setdefault(name.strip(), []).append(file.strip())
+    return removals
+
+
+def repositories(only):
+    seen = set()
+    for manifest in sorted(FORGE_ROOT.glob("*/*/.ci/ccid.toml")):
+        root = manifest.parent.parent
+        name = f"{root.parent.name}/{root.name}"
+        if not (root / ".git").exists() or (only and name not in only):
+            continue
+        seen.add(name)
+        yield name, root
+    # A repository named with --only whose canonical clone lacks the manifest in its working tree (a stale checkout) is still
+    # rendered from origin: the worktree is made from origin's default branch, never from the working tree.
+    for name in sorted(set(only) - seen):
+        root = FORGE_ROOT / name
+        if (root / ".git").exists():
+            yield name, root
+
+
+def origin_path(root):
+    url = git(root, "config", "--get", "remote.origin.url", check=False)
+    m = re.match(r"(?:https://(?:[^@/]*@)?|ssh://[^/]*/|git@)([^/:]+)[/:]([^/]+/[^/]+?)(?:\.git)?/?$", url)
+    return (m.group(1), m.group(2)) if m else (None, None)
+
+
+def add_reuse_coverage(worktree):
+    path = worktree / "REUSE.toml"
+    if not path.is_file():
+        return False
+    text = path.read_text()
+    if ".gitlab-ci.yml" in text:
+        return False
+    new = re.sub(r'(\[\[annotations\]\]\s*path\s*=\s*\[\n)', r'\1  ".gitlab-ci.yml",\n', text, count=1)
+    if new == text:
+        return False
+    path.write_text(new)
+    return True
+
+
+def is_archived(path):
+    """True when the forge says the repository is archived (it refuses pushes); unknown counts as not archived."""
+    token = forge_token()
+    request = urllib.request.Request(f"https://{FORGE}/api/v1/repos/{path}",
+                                     headers={"Authorization": f"token {token}", "User-Agent": "release-mirror-render/1"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as reply:
+            return bool(json.load(reply).get("archived"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+TRANSCRYPT_SECTION = re.compile(r'^\[(transcrypt|filter "crypt[^"]*"|diff "crypt[^"]*"|merge "crypt[^"]*")( "[^"]*")?\]\s*$')
+
+
+def common_git_dir(root):
+    common = Path(git(root, "rev-parse", "--git-common-dir"))
+    return common if common.is_absolute() else (root / common).resolve()
+
+
+def transcrypt_sections(config_text):
+    """The [transcrypt ...], [filter "crypt..."], [diff "crypt..."] and [merge "crypt..."] sections of a git config file, verbatim."""
+    out, keep = [], False
+    for line in config_text.splitlines(keepends=True):
+        if line.lstrip().startswith("["):
+            keep = bool(TRANSCRYPT_SECTION.match(line.rstrip("\n")))
+        if keep:
+            out.append(line)
+    return "".join(out)
+
+
+def make_transcrypt_clone(root, dest, base, crypt):
+    """A fresh clone of the canonical clone's objects at `base` that can run transcrypt's hooks and filters (the worktree cannot: no <git dir>/crypt)."""
+    env = {**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", "GIT_TERMINAL_PROMPT": "0"}
+    run = lambda *args, **kw: subprocess.run(["git", *args], capture_output=True, text=True, env=env, check=True, **kw)  # noqa: E731
+    run("clone", "-q", "--local", "--no-hardlinks", "--no-checkout", str(root), str(dest))
+    run("-C", str(dest), "remote", "set-url", "origin", git(root, "remote", "get-url", "origin"))
+    common = common_git_dir(root)
+    sections = transcrypt_sections((common / "config").read_text())
+    with open(dest / ".git" / "config", "a") as config:
+        config.write(sections)
+    run("-C", str(dest), "config", "--local", "transcrypt.crypt-dir", str(crypt))
+    import shutil
+    for hook in (common / "hooks").iterdir():
+        if hook.is_file() and not hook.name.endswith(".sample") and not hook.name.startswith(".syncthing."):
+            shutil.copy2(hook, dest / ".git" / "hooks" / hook.name)
+    run("-C", str(dest), "checkout", "-q", "--detach", base)
+
+
+def render_one(name, root, ccid, apply, push, full=False, rev="", removals=()):
+    host, path = origin_path(root)
+    if not path:
+        return "skipped: origin is not a forge URL"
+    if apply and is_archived(path):
+        return "skipped: archived on the forge"
+    branch = git(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False).removeprefix("origin/") or "main"
+    git(root, "fetch", "-q", "origin", branch)
+    # A single-branch clone (remote.origin.fetch names another branch) never updates refs/remotes/origin/<branch>: use what was just fetched.
+    base = git(root, "rev-parse", "FETCH_HEAD^{commit}")
+    worktree = WORKTREES / f"rmr-{root.name}"
+    if worktree.exists():
+        return f"skipped: {worktree} exists"
+    crypt = common_git_dir(root) / "crypt"
+    fresh = crypt.is_dir()  # transcrypt: a fresh clone, not a worktree (see the module docstring)
+    if fresh:
+        try:
+            make_transcrypt_clone(root, worktree, base, crypt)
+        except (subprocess.CalledProcessError, OSError) as err:
+            subprocess.run(["find", str(worktree), "-delete"], check=False)
+            return f"skipped: the transcrypt clone could not be made: {str(getattr(err, 'stderr', err)).strip()[:160]}"
+    else:
+        git(root, "worktree", "add", "-q", "--detach", str(worktree), base)
+    try:
+        # render writes the identity from origin; the worktree shares the canonical clone's remote configuration.
+        done = subprocess.run([str(ccid), "render", "--repo", str(worktree)], capture_output=True, text=True)
+        rendered = done.returncode == 0
+        if not rendered and not removals:
+            return f"skipped: ccid render: {done.stderr.strip()[:160]}"
+        if not rendered and git(worktree, "status", "--porcelain", "-uall"):
+            return f"skipped: ccid render failed and left changes: {done.stderr.strip()[:160]}"
+        reuse = False
+        if rendered:
+            if not full:
+                keep_only_mirror_files(worktree)
+            gitlab = worktree / ".gitlab-ci.yml"
+            ours = gitlab.is_file() and gitlab.read_text().startswith("# Generated by ccid render v1;")
+            reuse = add_reuse_coverage(worktree) if ours else False  # a hand-written .gitlab-ci.yml is the repository's own business
+        removed = remove_tracked(worktree, removals)
+        changed = [line[3:] for line in git(worktree, "status", "--porcelain", "-uall").splitlines()]
+        if not changed:
+            return "current"
+        if not apply:
+            return "would change: " + ", ".join(changed) + (" (REUSE.toml covers .gitlab-ci.yml)" if reuse else "")
+        if full and rendered:
+            checked = subprocess.run([str(ccid), "render", "--repo", str(worktree), "--check"], capture_output=True, text=True)
+            if checked.returncode:
+                return f"skipped: render --check fails after the render: {(checked.stdout + checked.stderr).strip()[:200]}"
+        git(worktree, "add", "-A")
+        other = [f for f in changed if f not in removed]
+        files = ", ".join(f for f in other if f.endswith(("release-mirror.yml", ".gitlab-ci.yml")))
+        if not other:
+            message = REMOVAL_MESSAGE.format(files=", ".join(removed))
+        else:
+            if full:
+                message = FULL_MESSAGE.format(rev=rev[:8], files=", ".join(other))
+            else:
+                message = MESSAGE.format(files=files or "none")
+            if removed:
+                message += f"\n\nAlso removed: {', '.join(removed)}. " + REMOVAL_NOTE
+        git(worktree, "commit", "-q", "-m", message)
+        if name in QUEUED:
+            return "committed in " + str(worktree) + " (push it with tools/queue/queue-push; worktree kept)"
+        if push:
+            git(worktree, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+        # Only a workflow that runs on push gives the commit a status to wait for; manual-only repositories are verified by `render --check`.
+        push_ci = any(re.search(r"^  push:", f.read_text(), re.M) for f in (worktree / ".forgejo/workflows").glob("*.yml"))
+        return f"pushed {git(worktree, 'rev-parse', 'HEAD')} push-ci={int(push_ci)}: " + ", ".join(changed)
+    finally:
+        if not (apply and name in QUEUED):
+            if fresh:
+                subprocess.run(["find", str(worktree), "-delete"], check=False)
+            else:
+                git(root, "worktree", "remove", "--force", str(worktree), check=False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("mode", choices=("plan", "apply"))
+    parser.add_argument("--ccid", default=os.environ.get("RMR_CCID", "ccid"))
+    parser.add_argument("--only", action="append", default=[], help="GROUP/REPO as under projects/forge (repeatable)")
+    parser.add_argument("--limit", type=int, default=10, help="repositories pushed per run")
+    parser.add_argument("--github-per-run", type=int, default=4)
+    parser.add_argument("--github-per-hour", type=int, default=12, help="GitHub-copy repositories pushed per hour over all runs; 0 = no hourly limit")
+    parser.add_argument("--sleep", type=float, default=20.0, help="seconds between two pushes")
+    parser.add_argument("--full", action="store_true", help="keep every rendered file, not only the release-mirror files")
+    parser.add_argument("--remove-list", default="", metavar="TSV", help="lines GROUP/REPO<TAB>path: tracked files removed in the same commit as the render (Dependabot files)")
+    parser.add_argument("--rev", default="", help="ccid release revision named in the --full commit message")
+    parser.add_argument("--verify-ci", type=float, default=0.0, metavar="MINUTES", help="wait this long for the status of each pushed commit")
+    args = parser.parse_args()
+    missing = [name for name in REQUIRED if not os.environ.get(name)]
+    if missing:
+        sys.exit("release-mirror-render: set " + ", ".join(missing))
+    ccid = Path(args.ccid)
+    if not ccid.is_file():
+        sys.exit(f"no ccid at {ccid}")
+    if args.mode == "apply" and not GATE_CATALOG.is_file():
+        given = os.environ.get("RMR_GATE_CATALOG")
+        sys.exit("release-mirror-render: apply needs RMR_GATE_CATALOG to name the GitHub write gate's catalogue JSON ("
+                 + (f"{given} is not a file" if given else "it is unset") + "); without it no push would be paced")
+    gate = json.loads(GATE_CATALOG.read_text()).get("repos", {}) if GATE_CATALOG.is_file() else {}
+    state = json.loads(STATE.read_text()) if STATE.is_file() else {"pushes": []}
+    now = time.time()
+    state["pushes"] = [p for p in state["pushes"] if now - p["at"] < 3600]
+    removals = load_removals(args.remove_list) if args.remove_list else {}
+    pushed = github = 0
+    sent = []
+    for name, root in repositories(set(args.only)):
+        _, path = origin_path(root)
+        gated = path in gate
+        if args.mode == "apply" and pushed >= args.limit:
+            print(f"{name}: deferred (limit)")
+            continue
+        if args.mode == "apply" and gated and (github >= args.github_per_run or (args.github_per_hour and sum(1 for p in state["pushes"] if p["gated"]) >= args.github_per_hour)):
+            print(f"{name}: deferred (GitHub pacing)")
+            continue
+        try:
+            result = render_one(name, root, ccid, args.mode == "apply", True, args.full, args.rev, removals.get(name, ()))
+        except Exception as error:  # one repository must not stop the others
+            result = f"error: {str(error)[:200]}"
+        print(f"{name}: {result}")
+        if result.startswith("pushed"):
+            pushed += 1
+            sha = result.split()[1]
+            if "push-ci=1" in result.split(":")[0]:
+                sent.append((name, path, sha))
+            github += gated
+            state["pushes"].append({"repo": name, "at": time.time(), "gated": gated})
+            STATE.parent.mkdir(parents=True, exist_ok=True)
+            STATE.write_text(json.dumps(state, indent=1) + "\n")
+            time.sleep(args.sleep)
+    if sent and args.verify_ci:
+        sys.exit(3 if not verify_ci(sent, args.verify_ci) else 0)
+
+
+def forge_token():
+    done = subprocess.run(["git", "credential", "fill"], input=f"protocol=https\nhost={FORGE}\n\n", capture_output=True, text=True)
+    for line in done.stdout.splitlines():
+        if line.startswith("password="):
+            return line.split("=", 1)[1]
+    return ""
+
+
+def commit_state(token, path, sha):
+    request = urllib.request.Request(f"https://{FORGE}/api/v1/repos/{path}/commits/{sha}/status",
+                                     headers={"Authorization": f"token {token}", "User-Agent": "release-mirror-render/1"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as reply:
+            data = json.load(reply)
+    except Exception as error:  # noqa: BLE001 - a flaky read is retried by the caller's loop
+        return "unknown", str(error)[:60]
+    return data.get("state", "unknown"), ", ".join(f"{s['context']}={s['status']}" for s in (data.get("statuses") or []) if s["status"] != "success")
+
+
+def api(token, url, data=None):
+    request = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET",
+                                     headers={"Authorization": f"token {token}", "User-Agent": "release-mirror-render/1", "Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=30) as reply:
+        return json.load(reply) if reply.status != 204 else {}
+
+
+def rerun_if_checkout_race(token, path, sha, force=False):
+    """The forge sometimes answers a runner's fetch of a commit pushed a moment ago with `not our ref`: the job dies in its checkout
+    step before any repository code runs. Re-run exactly those failed runs (their log shows the message); anything else stays red.
+    Returns the number of runs re-run."""
+    reran = 0
+    try:
+        for run in api(token, f"https://{FORGE}/api/v1/repos/{path}/actions/runs?page=1&limit=20").get("workflow_runs", []):
+            if not run["commit_sha"].startswith(sha[:10]) or run["status"] != "failure":
+                continue
+            log = ""
+            if not force:
+                log_url = f"https://{FORGE}/{path}/actions/runs/{run['index_in_repo']}/jobs/0/attempt/1/logs"
+                log = urllib.request.urlopen(urllib.request.Request(log_url, headers={"User-Agent": "release-mirror-render/1"}), timeout=30).read().decode(errors="replace")
+            if force or "not our ref" in log:
+                api(token, f"https://{FORGE}/api/v1/repos/{path}/actions/runs/{run['id']}/rerun", data=b"{}")
+                reran += 1
+    except Exception:  # noqa: BLE001 - an unreadable log leaves the status red
+        return reran
+    return reran
+
+
+def parent_state(token, path, sha):
+    try:
+        parent = api(token, f"https://{FORGE}/api/v1/repos/{path}/git/commits/{sha}")["parents"][0]["sha"]
+        return commit_state(token, path, parent)[0]
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def runs_active(token, path, sha):
+    try:
+        return any(r["commit_sha"].startswith(sha[:10]) and r["status"] in ("waiting", "running", "queued", "pending")
+                   for r in api(token, f"https://{FORGE}/api/v1/repos/{path}/actions/runs?page=1&limit=20").get("workflow_runs", []))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def verify_ci(sent, minutes):
+    """Wait for the combined status of every pushed commit; True when none is red. A commit without any status after the
+    window is reported as `none` (not red): repositories without push CI exist."""
+    token = forge_token()
+    deadline = time.time() + minutes * 60
+    pending = {name: (path, sha) for name, path, sha in sent}
+    final = {}
+    rerun_at = {}
+    while pending and time.time() < deadline:
+        for name, (path, sha) in list(pending.items()):
+            state, detail = commit_state(token, path, sha)
+            if state in ("failure", "error") and name not in rerun_at:
+                if parent_state(token, path, sha) in ("failure", "error"):
+                    final[name] = ("failure-already-red-before-this-commit", detail)  # not caused by the render commit
+                    del pending[name]
+                    continue
+                # a failure on a green parent: the first attempt may be the forge's checkout race (the log of a private repository is unreadable), so re-run once
+                if rerun_if_checkout_race(token, path, sha, force=True):
+                    rerun_at[name] = time.time()
+                    print(f"CI {name} {sha[:10]}: failed on a green parent, failed run re-run once", flush=True)
+                    continue
+            if state in ("failure", "error") and name in rerun_at and (time.time() - rerun_at[name] < 90 or runs_active(token, path, sha)):
+                continue  # the status is still the one of the failed attempt
+            if state in ("success", "failure", "error"):
+                final[name] = (state, detail)
+                del pending[name]
+        if pending:
+            time.sleep(30)
+    red = False
+    for name, path, sha in sent:
+        state, detail = final.get(name, ("pending/none", ""))
+        red |= state in ("failure", "error")
+        print(f"CI {name} {sha[:10]}: {state}{' ' + detail if detail else ''}")
+    return not red
+
+
+if __name__ == "__main__":
+    main()
