@@ -208,6 +208,31 @@ fn owner_gone(held: &str, lock_mtime: Option<u64>, host: &Host) -> bool {
     }
 }
 
+/// The lock files git leaves behind when it is killed mid-operation (a cancelled run, a job timeout). In a slot that was just claimed nobody else works,
+/// so every one of them is stale; left alone, the next fetch into the reused directory fails on ".git/shallow.lock exists" until it gives up, and the
+/// slot stays broken for every later run.
+const STALE_GIT_LOCKS: [&str; 6] = [
+    "shallow.lock",
+    "index.lock",
+    "HEAD.lock",
+    "config.lock",
+    "packed-refs.lock",
+    "FETCH_HEAD.lock",
+];
+
+/// Remove git's stale lock files from a slot this process now owns (see `STALE_GIT_LOCKS`); each removal is said on stderr.
+fn clear_stale_git_locks(dir: &Path) {
+    for name in STALE_GIT_LOCKS {
+        let lock = dir.join(".git").join(name);
+        if fs::remove_file(&lock).is_ok() {
+            eprintln!(
+                "ccid: removed a stale {} left by an earlier run in this slot",
+                lock.display()
+            );
+        }
+    }
+}
+
 /// Claim one of `slots` source directories below `base`; returns the claimed `slot-N` directory.
 pub fn claim_slot(base: &Path, slots: usize, pid: u32, pace: &Pace) -> Result<PathBuf> {
     fs::create_dir_all(base)?;
@@ -222,6 +247,7 @@ pub fn claim_slot(base: &Path, slots: usize, pid: u32, pace: &Pace) -> Result<Pa
                         fs::write(lock.join("owner"), owner_line(pid, &host))?;
                         let dir = base.join(format!("slot-{n}"));
                         fs::create_dir_all(&dir)?;
+                        clear_stale_git_locks(&dir);
                         return Ok(dir);
                     }
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -1312,6 +1338,22 @@ mod tests {
         fs::write(base.path().join("slot-1.lock/owner"), format!("{me} 1")).unwrap();
         let third = claim_slot(base.path(), 2, me, &quick()).unwrap();
         assert_eq!(third, first);
+    }
+
+    #[test]
+    fn a_claimed_slot_loses_the_git_locks_a_killed_run_left() {
+        let base = tempfile::tempdir().unwrap();
+        let git_dir = base.path().join("slot-1/.git");
+        fs::create_dir_all(&git_dir).unwrap();
+        for name in ["shallow.lock", "index.lock"] {
+            fs::write(git_dir.join(name), "").unwrap();
+        }
+        fs::write(git_dir.join("shallow"), "kept").unwrap();
+        let dir = claim_slot(base.path(), 1, std::process::id(), &quick()).unwrap();
+        assert_eq!(dir, base.path().join("slot-1"));
+        assert!(!git_dir.join("shallow.lock").exists());
+        assert!(!git_dir.join("index.lock").exists());
+        assert_eq!(fs::read_to_string(git_dir.join("shallow")).unwrap(), "kept");
     }
 
     #[test]
