@@ -208,9 +208,9 @@ fn owner_gone(held: &str, lock_mtime: Option<u64>, host: &Host) -> bool {
     }
 }
 
-/// The lock files git leaves behind when it is killed mid-operation (a cancelled run, a job timeout). In a slot that was just claimed nobody else works,
-/// so every one of them is stale; left alone, the next fetch into the reused directory fails on ".git/shallow.lock exists" until it gives up, and the
-/// slot stays broken for every later run.
+/// The lock files git leaves behind when it is killed mid-operation (a cancelled run, a job timeout). A lock is stale when no process holds it: git keeps
+/// the lock file it created open until it commits or rolls back, so a lock that no process has open belongs to a git that is gone. Left alone, the next
+/// fetch into the reused directory fails on ".git/shallow.lock exists" until it gives up, and the slot stays broken for every later run.
 const STALE_GIT_LOCKS: [&str; 6] = [
     "shallow.lock",
     "index.lock",
@@ -220,15 +220,74 @@ const STALE_GIT_LOCKS: [&str; 6] = [
     "FETCH_HEAD.lock",
 ];
 
-/// Remove git's stale lock files from a slot this process now owns (see `STALE_GIT_LOCKS`); each removal is said on stderr.
-fn clear_stale_git_locks(dir: &Path) {
+/// Whether a process other than `me` has `path` open: `Some(true)` it is held, `Some(false)` nobody has it, `None` this host cannot tell. Linux reads
+/// /proc/<pid>/fd (a process of another user is skipped: it cannot be a git of this slot); elsewhere `lsof` answers (macOS), and without either the
+/// answer is unknown.
+fn open_in_another_process(path: &Path, me: u32) -> Option<bool> {
+    let want = fs::canonicalize(path).ok()?;
+    if Path::new("/proc/self/fd").is_dir() {
+        for entry in fs::read_dir("/proc").ok()?.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == me {
+                continue;
+            }
+            let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
+                continue;
+            };
+            if fds
+                .flatten()
+                .any(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == want))
+            {
+                return Some(true);
+            }
+        }
+        return Some(false);
+    }
+    let out = Command::new("lsof")
+        .arg("-t")
+        .arg("--")
+        .arg(&want)
+        .output()
+        .ok()?;
+    let pids = String::from_utf8_lossy(&out.stdout);
+    Some(
+        pids.lines()
+            .filter_map(|line| line.trim().parse::<u32>().ok())
+            .any(|pid| pid != me),
+    )
+}
+
+/// Remove git's stale lock files from a slot this process now owns (see `STALE_GIT_LOCKS`); each removal is said on stderr. A lock that a running
+/// process holds, or whose holder cannot be told, stays: the fetch's own rounds wait for the process, and the line says why the lock is still there.
+fn clear_stale_git_locks(dir: &Path, me: u32) {
     for name in STALE_GIT_LOCKS {
         let lock = dir.join(".git").join(name);
-        if fs::remove_file(&lock).is_ok() {
-            eprintln!(
-                "ccid: removed a stale {} left by an earlier run in this slot",
+        if !lock.exists() {
+            continue;
+        }
+        match open_in_another_process(&lock, me) {
+            Some(false) => {
+                if fs::remove_file(&lock).is_ok() {
+                    eprintln!(
+                        "ccid: removed a stale {} left by an earlier run in this slot",
+                        lock.display()
+                    );
+                }
+            }
+            Some(true) => eprintln!(
+                "ccid: {} is held by a running process; left in place",
                 lock.display()
-            );
+            ),
+            None => eprintln!(
+                "ccid: cannot tell whether a process holds {}; left in place",
+                lock.display()
+            ),
         }
     }
 }
@@ -247,7 +306,7 @@ pub fn claim_slot(base: &Path, slots: usize, pid: u32, pace: &Pace) -> Result<Pa
                         fs::write(lock.join("owner"), owner_line(pid, &host))?;
                         let dir = base.join(format!("slot-{n}"));
                         fs::create_dir_all(&dir)?;
-                        clear_stale_git_locks(&dir);
+                        clear_stale_git_locks(&dir, pid);
                         return Ok(dir);
                     }
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -1354,6 +1413,47 @@ mod tests {
         assert!(!git_dir.join("shallow.lock").exists());
         assert!(!git_dir.join("index.lock").exists());
         assert_eq!(fs::read_to_string(git_dir.join("shallow")).unwrap(), "kept");
+    }
+
+    /// A lock that a running git holds open is not stale: it stays (the fetch's rounds wait for the process), the lock of a git that is gone does not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_a_running_process_holds_open_is_left_in_the_claimed_slot() {
+        use std::io::BufRead;
+        let base = tempfile::tempdir().unwrap();
+        let git_dir = base.path().join("slot-1/.git");
+        fs::create_dir_all(&git_dir).unwrap();
+        let held = git_dir.join("shallow.lock");
+        let free = git_dir.join("index.lock");
+        fs::write(&held, "").unwrap();
+        fs::write(&free, "").unwrap();
+        // a stand-in for git in the middle of a fetch: it has the lock file open and says so once it does
+        let mut holder = Command::new("sh")
+            .args(["-c", "exec 3<\"$1\"; echo ready; exec sleep 60", "sh"])
+            .arg(&held)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        io::BufReader::new(holder.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        let me = std::process::id();
+        let dir = claim_slot(base.path(), 1, me, &quick()).unwrap();
+        assert_eq!(dir, base.path().join("slot-1"));
+        assert!(
+            held.exists(),
+            "the lock a running process holds open was removed"
+        );
+        assert!(!free.exists(), "the lock nobody holds was kept");
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        clear_stale_git_locks(&dir, me);
+        assert!(
+            !held.exists(),
+            "the lock of a process that is gone was kept"
+        );
     }
 
     #[test]
