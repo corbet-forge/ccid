@@ -2,6 +2,6 @@
   "schema": 1,
   "forge": "forgejo",
   "endpoint": {"origin": "https://forge.corbet.ch", "token_env": "CFRG_RELEASE_TOKEN"},
-  "owner": "corbet-cid",
+  "owner": "corbet-forge",
   "package": "ccid"
 }

@@ -5,14 +5,14 @@ version = "0.1.0"
 edition = "2021"
 license-file = "LICENSE.md"
 description = "Shared check commands invoked by Crow"
-repository = "https://git.corbet.ch/corbet-cid/ccid"
+repository = "https://git.corbet.ch/corbet-forge/ccid"
 
 [features]
 windows-experimental = []
 
 [dependencies]
 cqlt = { git = "https://git.corbet.ch/corbet-libre/cqlt", rev = "bc6a5a8f64f1ed3dcc95bb082a3acb23f8f95735" }
-cmnp = { git = "https://git.corbet.ch/corbet-cid/cmnp.git", rev = "d626e3d2085d19bbb88c5a9e9944e57edea60e08" }
+cmnp = { git = "https://git.corbet.ch/corbet-forge/cmnp.git", rev = "d626e3d2085d19bbb88c5a9e9944e57edea60e08" }
 clap = { version = "4.5", features = ["derive", "env"] }
 ctrlc = { version = "3.5", features = ["termination"] }
 process-wrap = { version = "10.0", default-features = false, features = ["std", "process-group", "job-object"] }

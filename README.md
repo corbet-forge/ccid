@@ -13,7 +13,7 @@ provides explicit, separately invoked uploads of already-verified archives.
 The check executor (`ccid check`, `ccid cached`) does not talk to a forge. The job and
 release commands talk only to the primary forge, through its status and release APIs
 (`src/job_run.rs`, `src/release/forge.rs`). Everything that touches other forges goes through
-[cfrg](https://git.corbet.ch/corbet-cid/cfrg): placement and exact cloning,
+[cfrg](https://git.corbet.ch/corbet-forge/cfrg): placement and exact cloning,
 reconciliation, status reporting, landing, release upload to copies, evidence collection, access
 mirroring, and the reads behind `check-dependents` and `rollout-verdict`
 (`cfrg contents`, `cfrg observe`).
@@ -53,7 +53,7 @@ to manufacture a new green badge.
 
 `ccid cached --check test,clippy` runs the selected checks through
 [moon](https://moonrepo.dev), executed by the
-[cmnp](https://git.corbet.ch/corbet-cid/cmnp) library: each check becomes one moon task whose command is
+[cmnp](https://git.corbet.ch/corbet-forge/cmnp) library: each check becomes one moon task whose command is
 the ordinary `ccid check` for that check. moon hashes the repository inputs plus a
 tool identity (this ccid revision, the linker request and the toolchain versions
 of each check) and skips checks whose exact inputs already passed. With
