@@ -1557,3 +1557,47 @@ fn a_repository_two_releases_back_passes_and_three_back_is_refused() {
     );
     assert_eq!(run(3), Some(2), "the fourth entry is never asked");
 }
+
+#[test]
+fn forgejo_fetch_keys_render_secret_env_only_for_the_declaring_job() {
+    let hosts = "[git.example.test]:2222 ssh-rsa c3NoLXJzYSB0ZXN0";
+    let manifest = forgejo_manifest("fetch_keys=['READ_KEY']\n")
+        .replace(&format!("tool_revision='{PIN}'"), "render_schema=2")
+        .replace(
+            "project='fixture'\n",
+            &format!("project='fixture'\nknown_hosts = [\"{hosts}\"]\n"),
+        );
+    let root = forgejo_repository(&manifest);
+    render(root.path(), false).unwrap();
+    render(root.path(), true).unwrap();
+    let text = fs::read_to_string(root.path().join(".forgejo/workflows/ci.yml")).unwrap();
+    let env_line = "          CCID_FETCH_KEY_READ_KEY: ${{ secrets.READ_KEY }}\n";
+    assert_eq!(text.matches(env_line).count(), 1, "{text}");
+    assert!(
+        text.contains(&format!(
+            "      - name: Run verify\n        env:\n          CCID_FORGE_TOKEN: ${{{{ github.token }}}}\n{env_line}        run: |\n"
+        )),
+        "{text}"
+    );
+    let docs = text
+        .split("  docs:\n")
+        .nth(1)
+        .and_then(|rest| rest.split("  verify:\n").next())
+        .expect("the docs job");
+    assert!(!docs.contains("CCID_FETCH_KEY_"), "{docs}");
+
+    // The same manifest without fetch_keys carries no fetch key variables.
+    let plain = forgejo_manifest("").replace(&format!("tool_revision='{PIN}'"), "render_schema=2");
+    let root = forgejo_repository(&plain);
+    render(root.path(), false).unwrap();
+    let text = fs::read_to_string(root.path().join(".forgejo/workflows/ci.yml")).unwrap();
+    assert!(!text.contains("CCID_FETCH_KEY_"));
+
+    // A pinned render (schema 1) has no ccid job-run shim and refuses fetch_keys.
+    let pinned = forgejo_manifest("fetch_keys=['READ_KEY']\n").replace(
+        "project='fixture'\n",
+        &format!("project='fixture'\nknown_hosts = [\"{hosts}\"]\n"),
+    );
+    let root = forgejo_repository(&pinned);
+    assert!(render(root.path(), false).is_err());
+}

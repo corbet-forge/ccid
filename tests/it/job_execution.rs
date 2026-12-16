@@ -210,3 +210,117 @@ fn execute_job_hands_fleet_checks_the_runners_channel_copy() {
         "the job reads an immutable snapshot"
     );
 }
+
+/// `ccid job-run --local` decodes declared fetch key secrets into private files, writes known_hosts and points
+/// GIT_SSH_COMMAND at them, strips the CCID_FETCH_KEY_* variables from the command and fails naming a missing secret.
+#[test]
+fn job_run_uses_declared_fetch_keys_without_leaking_them_to_the_command() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".ci")).unwrap();
+    let host_line = "[git.example.test]:2222 ssh-rsa c3NoLXJzYSB0ZXN0";
+    fs::write(
+        repo.join(".ci/ccid.toml"),
+        format!(
+            "schema = 1\nproject = 'fixture'\nknown_hosts = [\"{host_line}\"]\n\
+             [render]\nrender_schema = 2\n\
+             [checks.test]\nkind = 'commands'\ncommands = [['true']]\n\
+             [jobs.verify]\nscheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\n\
+             command = ['sh', '.ci/run.sh']\nfetch_keys = ['READ_KEY']\n"
+        ),
+    )
+    .unwrap();
+    let out = root.join("out");
+    fs::write(
+        repo.join(".ci/run.sh"),
+        "set -eu\nprintf '%s\\n' \"$GIT_SSH_COMMAND\" > \"$OUT.ssh\"\nenv > \"$OUT.env\"\n",
+    )
+    .unwrap();
+    ccid::render::render(&repo, Path::new(".ci/ccid.toml"), false).unwrap();
+
+    // Base64 of the dummy test-only string "test-key-1" (never a real key).
+    let secret = "dGVzdC1rZXktMQ==";
+    let runner_temp = root.join("runner-temp");
+    let run = |extra: &[(&str, &str)], remove: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+        command
+            .current_dir(&repo)
+            .args(["job-run", "--local", "--source"])
+            .arg(&repo)
+            .args([
+                "--sha",
+                &"0".repeat(40),
+                "--job",
+                "verify",
+                "--repository",
+                "fixtures/repo",
+                "--server-url",
+                "https://forge.example",
+                "--owner",
+                "fixtures",
+            ])
+            .env("CCID_FORGE_TOKEN", "unused")
+            .env("RUNNER_TEMP", &runner_temp)
+            .env("OUT", &out)
+            .env("CCID_FETCH_KEY_READ_KEY", secret)
+            .env_remove("GIT_SSH_COMMAND");
+        for (key, value) in extra {
+            command.env(key, value);
+        }
+        for key in remove {
+            command.env_remove(key);
+        }
+        command.output().unwrap()
+    };
+
+    let output = run(&[], &[]);
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let ssh = fs::read_to_string(root.join("out.ssh")).unwrap();
+    let ssh = ssh.trim();
+    let pieces: Vec<&str> = ssh.split('\'').collect();
+    let known_hosts = Path::new(pieces[1]);
+    let key = Path::new(pieces[3]);
+    assert!(
+        ssh.starts_with(
+            "ssh -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='"
+        ),
+        "{ssh}"
+    );
+    assert!(ssh.contains(" -i '"), "{ssh}");
+    assert_eq!(
+        fs::read_to_string(known_hosts).unwrap(),
+        format!("{host_line}\n")
+    );
+    assert_eq!(fs::metadata(known_hosts).unwrap().mode() & 0o777, 0o600);
+    let dir = key.parent().unwrap();
+    assert_eq!(dir.parent().unwrap(), runner_temp);
+    assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(key).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(key).unwrap(), b"test-key-1");
+    assert_eq!(key.file_name().unwrap(), "READ_KEY.key");
+    let environment = fs::read_to_string(root.join("out.env")).unwrap();
+    assert!(!environment.contains("CCID_FETCH_KEY_"), "{environment}");
+
+    // A missing secret fails before the command, naming the secret.
+    let _ = fs::remove_file(root.join("out.ssh"));
+    let _ = fs::remove_file(root.join("out.env"));
+    let output = run(&[], &["CCID_FETCH_KEY_READ_KEY"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("READ_KEY"), "{stderr}");
+    assert!(!root.join("out.ssh").exists() && !root.join("out.env").exists());
+
+    // An already-set GIT_SSH_COMMAND is refused, not overridden.
+    let output = run(&[("GIT_SSH_COMMAND", "ssh existing")], &[]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("GIT_SSH_COMMAND"), "{stderr}");
+    assert!(!root.join("out.ssh").exists() && !root.join("out.env").exists());
+}

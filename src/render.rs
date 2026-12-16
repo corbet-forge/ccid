@@ -956,6 +956,11 @@ fn render_outputs(
                 "Forgejo jobs of workflow {workflow} must declare the same events"
             )));
         }
+        if !central && plans.iter().any(|plan| !plan.fetch_keys.is_empty()) {
+            return Err(failure(
+                "fetch_keys requires render_schema = 2 or 3: only the ccid job-run shim consumes the key files",
+            ));
+        }
         outputs.insert(
             PathBuf::from(format!("{FORGEJO_DIRECTORY}/{workflow}.yml")),
             if central {
@@ -1596,12 +1601,23 @@ fn forgejo_workflow(
         previous = Some(plan.job.as_str());
         out.push_str("    steps:\n");
         if central {
-            out.push_str(
-                &templates
-                    .forgejo_shim
-                    .replace("CCID_JOB", &plan.job)
-                    .replace("CCID_CLASS", plan.runs_on.as_deref().unwrap_or("light")),
-            );
+            let mut shim = templates
+                .forgejo_shim
+                .replace("CCID_JOB", &plan.job)
+                .replace("CCID_CLASS", plan.runs_on.as_deref().unwrap_or("light"));
+            if !plan.fetch_keys.is_empty() {
+                let anchor = "          CCID_FORGE_TOKEN: ${{ github.token }}\n";
+                let mut env = String::new();
+                for name in &plan.fetch_keys {
+                    env.push_str(&format!(
+                        "          CCID_FETCH_KEY_{name}: ${{{{ secrets.{name} }}}}\n"
+                    ));
+                }
+                if let Some((head, tail)) = shim.split_once(anchor) {
+                    shim = format!("{head}{anchor}{env}{tail}");
+                }
+            }
+            out.push_str(&shim);
             if plan.archive_inputs {
                 out.push_str(templates.forgejo_archive);
             }

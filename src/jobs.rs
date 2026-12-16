@@ -78,6 +78,13 @@ pub struct Job {
     /// list is withheld from it. Crow jobs only.
     #[serde(default)]
     secrets: Vec<String>,
+    /// Forgejo jobs only: read-only ssh deploy keys the job may fetch with.
+    /// Each name is an Actions secret holding the base64 of an OpenSSH private
+    /// key, rendered as `CCID_FETCH_KEY_<NAME>`. `job-run` decodes it to a
+    /// 0600 file in a 0700 directory and sets `GIT_SSH_COMMAND` for the job
+    /// command against the manifest's `known_hosts`. Empty by default.
+    #[serde(default)]
+    fetch_keys: Vec<String>,
     /// Forgejo jobs only: the runner label the job asks for. Absent selects
     /// the forge's lightweight default label.
     #[serde(default)]
@@ -157,6 +164,12 @@ pub struct Plan {
     /// Declared secret variables this job may see; skipped when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
+    /// Forgejo read-only ssh fetch key secret names; skipped when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fetch_keys: Vec<String>,
+    /// Manifest top-level `known_hosts` lines for `fetch_keys`; not part of the inventory.
+    #[serde(skip)]
+    pub known_hosts: Vec<String>,
     /// Forgejo runner label; skipped when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runs_on: Option<String>,
@@ -373,6 +386,10 @@ impl Job {
         self.checks.iter().any(|check| check == name)
     }
 
+    pub(crate) fn has_fetch_keys(&self) -> bool {
+        !self.fetch_keys.is_empty()
+    }
+
     /// A Forgejo job that runs a command of its own (not the declared checks): the standard `portable-paths` check can run inside it.
     pub(crate) fn is_forgejo_command_job(&self) -> bool {
         matches!(self.scheduler, Scheduler::Forgejo)
@@ -482,6 +499,19 @@ pub(crate) fn plan_parsed(
     if !job.secrets.is_empty() && scheduler.unwrap_or(job.scheduler) != Scheduler::Crow {
         return Err(failure("Jobs with secrets must run on Crow"));
     }
+    if job.has_fetch_keys() {
+        if effective != Scheduler::Forgejo {
+            return Err(failure("Jobs with fetch_keys must run on Forgejo"));
+        }
+        for name in &job.fetch_keys {
+            validate_fetch_key_name(name)?;
+        }
+        if manifest.known_hosts.is_empty() {
+            return Err(failure(
+                "known_hosts must list at least one host key when a job declares fetch_keys",
+            ));
+        }
+    }
     let withheld = declared
         .into_iter()
         .filter(|name| !job.secrets.contains(name))
@@ -552,6 +582,8 @@ pub(crate) fn plan_parsed(
         refresh: manifest.jobs[name].refresh.clone(),
         environment: manifest.jobs[name].environment.clone(),
         secrets: job.secrets.clone(),
+        fetch_keys: job.fetch_keys.clone(),
+        known_hosts: manifest.known_hosts.clone(),
         runs_on: job.runs_on.clone(),
         paths: job.paths.clone(),
         events: job.events.clone(),
@@ -588,6 +620,70 @@ fn plain_token(value: &str, extra: &[u8]) -> bool {
         && value
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c) || extra.contains(&c))
+}
+
+/// A fetch key secret name: plain token rules, uppercase letters, digits and
+/// underscore, without the prefixes ccid or the forges own.
+fn validate_fetch_key_name(name: &str) -> Result<()> {
+    if !plain_token(name, b"")
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+    {
+        return Err(failure(format!(
+            "Job fetch_keys must name a plain uppercase secret token: {name}"
+        )));
+    }
+    for prefix in ["CCID", "GITHUB", "FORGEJO", "GITEA"] {
+        if name.starts_with(prefix) {
+            return Err(failure(format!(
+                "Job fetch_keys name uses the reserved {prefix} prefix: {name}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A public host key line for `known_hosts`: three fields (host, key type,
+/// base64 blob), no newlines. Host keys are never accepted on first use.
+pub(crate) fn validate_known_hosts(lines: &[String]) -> Result<()> {
+    for (index, line) in lines.iter().enumerate() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let ok = !line.contains(['\n', '\r', '\0'])
+            && fields.len() == 3
+            && !fields[0].is_empty()
+            && !fields[0].chars().any(char::is_control)
+            && valid_host_key_type(fields[1])
+            && valid_host_key_blob(fields[2]);
+        if !ok {
+            return Err(failure(format!(
+                "known_hosts line {} must be: host key-type base64-blob (one line, no newlines)",
+                index + 1
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn valid_host_key_type(value: &str) -> bool {
+    matches!(
+        value,
+        "ssh-rsa"
+            | "ssh-ed25519"
+            | "ssh-dss"
+            | "ecdsa-sha2-nistp256"
+            | "ecdsa-sha2-nistp384"
+            | "ecdsa-sha2-nistp521"
+            | "sk-ssh-ed25519@openssh.com"
+            | "sk-ecdsa-sha2-nistp256@openssh.com"
+    ) || value.ends_with("-cert-v01@openssh.com")
+}
+
+fn valid_host_key_blob(value: &str) -> bool {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .is_ok_and(|bytes| !bytes.is_empty())
 }
 
 /// Forgejo jobs run either the declared checks directly (`ccid check`, the
@@ -761,6 +857,7 @@ pub(crate) fn reserved_env_key(key: &str) -> bool {
         || key.starts_with("CCID_DEP_")
         || key.starts_with("CCID_TOOL_")
         || key.starts_with("CCID_SECRET_")
+        || key.starts_with("CCID_FETCH_KEY_")
 }
 
 /// Generic manifest-owned lock-preparation commands, shared by planning and
@@ -1257,5 +1354,98 @@ mod tests {
         // A Crow job still requires a command.
         let crow = repository("checks = ['test']\nworkflow = 'verify'");
         assert!(plan(crow.path(), Path::new("ci.toml"), "verify", None).is_err());
+    }
+
+    const HOST_LINE: &str = "[git.example.test]:2222 ssh-rsa c3NoLXJzYSB0ZXN0";
+
+    fn fetch_repository(job: &str, known_hosts: Option<&str>) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let hosts = known_hosts
+            .map(|value| format!("known_hosts = [\"{value}\"]\n"))
+            .unwrap_or_default();
+        std::fs::write(
+            root.path().join("ci.toml"),
+            format!(
+                "schema = 1\nproject = 'demo'\n{hosts}[checks.test]\nkind = 'commands'\ncommands = [['true']]\n[jobs.verify]\n{job}\n"
+            ),
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn fetch_keys_are_accepted_only_on_forgejo_jobs_with_known_hosts() {
+        let forgejo = "scheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\n\
+                        command = ['ccid:run-declared-checks']\nfetch_keys = ['READ_KEY']";
+        let root = fetch_repository(forgejo, Some(HOST_LINE));
+        let planned = plan(root.path(), Path::new("ci.toml"), "verify", None).unwrap();
+        assert_eq!(planned.fetch_keys, ["READ_KEY"]);
+        assert_eq!(planned.known_hosts, [HOST_LINE]);
+        let inventory = serde_json::to_value(&planned).unwrap();
+        assert_eq!(inventory["fetch_keys"], serde_json::json!(["READ_KEY"]));
+        assert!(inventory.get("known_hosts").is_none());
+
+        // Missing known_hosts is refused.
+        let missing = fetch_repository(forgejo, None);
+        let error = plan(missing.path(), Path::new("ci.toml"), "verify", None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("known_hosts"), "{error}");
+
+        // Crow, Argo and remote jobs refuse fetch_keys with a clear message.
+        let crow = fetch_repository(
+            "checks = ['test']\nworkflow = 'verify'\ncommand = ['true']\nfetch_keys = ['READ_KEY']",
+            Some(HOST_LINE),
+        );
+        let error = plan(crow.path(), Path::new("ci.toml"), "verify", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("fetch_keys") && error.contains("Forgejo"),
+            "{error}"
+        );
+        let remote = fetch_repository(
+            "scheduler = 'remote'\nprovider = 'gitlab'\nplatform = 'windows-x64'\n\
+             workflow = 'ccid-remote'\nchecks = ['test']\nfetch_keys = ['READ_KEY']",
+            Some(HOST_LINE),
+        );
+        assert!(plan(remote.path(), Path::new("ci.toml"), "verify", None).is_err());
+    }
+
+    #[test]
+    fn fetch_key_names_and_known_hosts_lines_are_validated() {
+        for name in [
+            "read_key",
+            "READ-KEY",
+            "CCID_READ_KEY",
+            "GITHUB_READ_KEY",
+            "FORGEJO_READ_KEY",
+            "GITEA_READ_KEY",
+            "",
+        ] {
+            let job = format!(
+                "scheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\n\
+                 command = ['ccid:run-declared-checks']\nfetch_keys = ['{name}']"
+            );
+            let root = fetch_repository(&job, Some(HOST_LINE));
+            assert!(
+                plan(root.path(), Path::new("ci.toml"), "verify", None).is_err(),
+                "fetch key name {name:?} must be refused"
+            );
+        }
+        let job = "scheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\n\
+                   command = ['ccid:run-declared-checks']\nfetch_keys = ['READ_KEY']";
+        for line in [
+            "git.example.test ssh-rsa",
+            "git.example.test nope c3NoLXJzYSB0ZXN0",
+            "git.example.test ssh-rsa not-base64!",
+            "git.example.test ssh-rsa c3NoLXJzYSB0ZXN0\\nextra",
+        ] {
+            let root = fetch_repository(job, Some(line));
+            assert!(
+                plan(root.path(), Path::new("ci.toml"), "verify", None).is_err(),
+                "known_hosts line {line:?} must be refused"
+            );
+        }
     }
 }

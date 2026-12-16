@@ -817,6 +817,136 @@ fn stripped_profile_variables(declared: &BTreeMap<String, String>) -> Vec<&'stat
     .collect()
 }
 
+/// Where fetch key files live: `RUNNER_TEMP` when the runner names it, else
+/// the platform temp directory.
+fn fetch_key_temp_base() -> PathBuf {
+    std::env::var_os("RUNNER_TEMP")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// One path argument of `GIT_SSH_COMMAND`, quoted for the shell Git may run
+/// it through.
+fn shell_quote_path(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| failure(format!("cannot create {}: {error}", path.display())))?;
+    file.write_all(bytes)
+        .map_err(|error| failure(format!("cannot write {}: {error}", path.display())))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// Fetch key secrets are inputs to job-run, never part of the job command's
+/// environment (the decoded key file remains readable by the job).
+fn remove_fetch_key_variables(command: &mut Command, extra: &BTreeMap<String, String>) {
+    let mut keys: Vec<std::ffi::OsString> = Vec::new();
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("CCID_FETCH_KEY_") {
+            keys.push(key);
+        }
+    }
+    for key in extra.keys() {
+        if key.starts_with("CCID_FETCH_KEY_") {
+            keys.push(key.into());
+        }
+    }
+    for (key, _) in command.get_envs() {
+        if key.to_string_lossy().starts_with("CCID_FETCH_KEY_") {
+            keys.push(key.to_os_string());
+        }
+    }
+    for key in keys {
+        command.env_remove(key);
+    }
+}
+
+/// Decode each declared `CCID_FETCH_KEY_<NAME>` secret into a 0600 file in a
+/// new 0700 directory under `temp_base`, write the manifest's `known_hosts`
+/// beside it, and return the `GIT_SSH_COMMAND` that uses only those keys and
+/// that file. Never print key material: errors name only the secret.
+fn prepare_fetch_keys(
+    plan: &jobs::Plan,
+    temp_base: &Path,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<String>> {
+    use base64::Engine;
+    use std::os::unix::fs::PermissionsExt;
+    if plan.fetch_keys.is_empty() {
+        return Ok(None);
+    }
+    if plan.known_hosts.is_empty() {
+        return Err(failure(format!(
+            "Job {} declares fetch_keys but the manifest has no known_hosts",
+            plan.job
+        )));
+    }
+    fs::create_dir_all(temp_base).map_err(|error| {
+        failure(format!(
+            "cannot create fetch key directory {}: {error}",
+            temp_base.display()
+        ))
+    })?;
+    let dir = tempfile::Builder::new()
+        .prefix("ccid-fetch-keys-")
+        .tempdir_in(temp_base)
+        .map_err(|error| failure(format!("cannot create fetch key directory: {error}")))?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let known_hosts = dir.path().join("known_hosts");
+    let mut text = String::new();
+    for line in &plan.known_hosts {
+        text.push_str(line);
+        text.push('\n');
+    }
+    write_private_file(&known_hosts, text.as_bytes())?;
+    let mut keys = Vec::new();
+    for name in &plan.fetch_keys {
+        let variable = format!("CCID_FETCH_KEY_{name}");
+        let encoded = lookup(&variable)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                failure(format!(
+                    "Job {} declares fetch key secret {name}, but {variable} is missing or empty",
+                    plan.job
+                ))
+            })?;
+        let compact: String = encoded
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(compact.as_bytes())
+            .map_err(|_| {
+                failure(format!(
+                    "Fetch key secret {name} is not valid base64 ({variable})"
+                ))
+            })?;
+        let path = dir.path().join(format!("{name}.key"));
+        write_private_file(&path, &decoded)?;
+        keys.push(path);
+    }
+    let mut command = format!(
+        "ssh -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={}",
+        shell_quote_path(&known_hosts)
+    );
+    for key in &keys {
+        command.push_str(&format!(" -i {}", shell_quote_path(key)));
+    }
+    let _ = dir.keep();
+    Ok(Some(command))
+}
+
 /// The read credential for staging siblings in a `--local` run: `CCID_FORGE_TOKEN` when set, else what `git credential fill`
 /// answers for the forge host without prompting (the helper the workstation already uses for it).
 #[cfg(unix)]
@@ -1097,6 +1227,31 @@ fn execute_job(
         extra.insert("CCID_SIBLINGS_DIR".into(), root.display().to_string());
         extra.insert("CCID_SIBLINGS_REVISIONS".into(), revisions);
     }
+    // Fail fast on missing fetch-key secrets (a fork pull request or an unset
+    // organisation secret) and on a pre-set GIT_SSH_COMMAND, before any other work.
+    if !plan.fetch_keys.is_empty() {
+        if extra
+            .get("GIT_SSH_COMMAND")
+            .is_some_and(|value| !value.is_empty())
+            || std::env::var_os("GIT_SSH_COMMAND").is_some_and(|value| !value.is_empty())
+        {
+            return Err(failure(
+                "GIT_SSH_COMMAND is already set; refusing to override it for fetch_keys",
+            ));
+        }
+        for name in &plan.fetch_keys {
+            let variable = format!("CCID_FETCH_KEY_{name}");
+            if std::env::var(&variable)
+                .map(|value| value.trim().is_empty())
+                .unwrap_or(true)
+            {
+                return Err(failure(format!(
+                    "Job {} declares fetch key secret {name}, but {variable} is missing or empty",
+                    plan.job
+                )));
+            }
+        }
+    }
     // The generated adapters must be the ones this binary renders (a stale render fails here, with the fix named).
     // (or by the channel's previous release: a channel bump must not turn every repository red, see render_previous.rs)
     crate::render_previous::check(Path::new("."), manifest, &std::env::vars_os().collect())?;
@@ -1138,6 +1293,27 @@ fn execute_job(
         }
         None => None,
     };
+    // Read-only ssh fetch keys declared by the job: decode the Actions secrets
+    // into private files and point Git at them for this command only.
+    let fetch_command = if plan.fetch_keys.is_empty() {
+        None
+    } else {
+        if extra
+            .get("GIT_SSH_COMMAND")
+            .is_some_and(|value| !value.is_empty())
+            || std::env::var_os("GIT_SSH_COMMAND").is_some_and(|value| !value.is_empty())
+        {
+            return Err(failure(
+                "GIT_SSH_COMMAND is already set; refusing to override it for fetch_keys",
+            ));
+        }
+        prepare_fetch_keys(&plan, &fetch_key_temp_base(), &|name| {
+            std::env::var(name).ok()
+        })?
+    };
+    if let Some(command) = fetch_command {
+        extra.insert("GIT_SSH_COMMAND".into(), command);
+    }
     // The job command as one argv, so the rendered check-shell can run it as a
     // whole. Without a generated shell this is byte-identical to before.
     let mut argv: Vec<std::ffi::OsString> = Vec::new();
@@ -1177,6 +1353,7 @@ fn execute_job(
     command
         .envs(&extra)
         .env("CCID_SOURCE_REVISION", &options.sha);
+    remove_fetch_key_variables(&mut command, &extra);
     // The profile (debug level of dev, test and release builds) is ccid's shared table now (profiles/dev.toml, applied as cargo --config, which sccache keys the same for
     // lanes and CI). Workflows rendered earlier still export CARGO_PROFILE_*_DEBUG: those are dropped here, before ccid decides, unless the job declares them itself.
     for key in stripped_profile_variables(&plan.environment) {
@@ -2000,5 +2177,116 @@ mod tests {
         assert!(serde_json::to_string(&plan)
             .unwrap()
             .contains("\"submodules\":false"));
+    }
+
+    fn fetch_key_plan() -> (tempfile::TempDir, jobs::Plan) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("ci.toml"),
+            "schema = 1\nproject = 'demo'\n\
+             known_hosts = [\"[git.example.test]:2222 ssh-rsa c3NoLXJzYSB0ZXN0\"]\n\
+             [checks.test]\nkind = 'commands'\ncommands = [['true']]\n\
+             [jobs.verify]\nscheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\n\
+             command = ['ccid:run-declared-checks']\n\
+             fetch_keys = ['READ_KEY', 'OTHER_KEY']\n",
+        )
+        .unwrap();
+        let plan = jobs::plan(root.path(), Path::new("ci.toml"), "verify", None).unwrap();
+        (root, plan)
+    }
+
+    #[test]
+    fn fetch_keys_become_private_files_and_a_strict_git_ssh_command() {
+        use std::os::unix::fs::MetadataExt;
+        let (_repo, plan) = fetch_key_plan();
+        let base = tempfile::tempdir().unwrap();
+        let values = BTreeMap::from([
+            (
+                "CCID_FETCH_KEY_READ_KEY".to_owned(),
+                "dGVzdC1rZXktMQ==".to_owned(),
+            ),
+            (
+                "CCID_FETCH_KEY_OTHER_KEY".to_owned(),
+                "dGVzdC1rZXktMg==".to_owned(),
+            ),
+        ]);
+        let command = prepare_fetch_keys(&plan, base.path(), &|name| values.get(name).cloned())
+            .unwrap()
+            .expect("a fetch command");
+        let dir = fs::read_dir(base.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        let known_hosts = dir.join("known_hosts");
+        assert_eq!(
+            fs::read_to_string(&known_hosts).unwrap(),
+            "[git.example.test]:2222 ssh-rsa c3NoLXJzYSB0ZXN0\n"
+        );
+        assert_eq!(fs::metadata(&known_hosts).unwrap().mode() & 0o777, 0o600);
+        let first = dir.join("READ_KEY.key");
+        let second = dir.join("OTHER_KEY.key");
+        for (path, expected) in [
+            (&first, b"test-key-1".as_slice()),
+            (&second, b"test-key-2".as_slice()),
+        ] {
+            assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+            assert_eq!(fs::read(path).unwrap(), expected);
+        }
+        let expected = format!(
+            "ssh -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={} -i {} -i {}",
+            shell_quote_path(&known_hosts),
+            shell_quote_path(&first),
+            shell_quote_path(&second)
+        );
+        assert_eq!(command, expected);
+    }
+
+    #[test]
+    fn a_missing_or_empty_fetch_key_secret_fails_naming_it() {
+        let (_repo, plan) = fetch_key_plan();
+        let base = tempfile::tempdir().unwrap();
+        for values in [
+            BTreeMap::new(),
+            BTreeMap::from([("CCID_FETCH_KEY_READ_KEY".to_owned(), String::new())]),
+        ] {
+            let error = prepare_fetch_keys(&plan, base.path(), &|name| values.get(name).cloned())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("READ_KEY"), "{error}");
+            assert!(error.contains("missing or empty"), "{error}");
+        }
+        // The decoded directory is not left behind on a failure.
+        assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
+        // A malformed secret names the secret, never its value.
+        let values = BTreeMap::from([(
+            "CCID_FETCH_KEY_READ_KEY".to_owned(),
+            "not-base64-secret-material".to_owned(),
+        )]);
+        let error = prepare_fetch_keys(&plan, base.path(), &|name| values.get(name).cloned())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("READ_KEY"), "{error}");
+        assert!(!error.contains("secret-material"), "{error}");
+        assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn fetch_key_variables_are_removed_from_the_command_environment() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "env"])
+            .env("CCID_FETCH_KEY_TEST", "secret")
+            .env("CCID_FETCH_KEY_OTHER", "secret")
+            .env("KEEP_ME", "yes");
+        let mut extra = BTreeMap::new();
+        extra.insert("CCID_FETCH_KEY_EXTRA".to_owned(), "secret".to_owned());
+        extra.insert("KEEP_EXTRA".to_owned(), "yes".to_owned());
+        remove_fetch_key_variables(&mut command, &extra);
+        let output = command.output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(!text.contains("CCID_FETCH_KEY_"), "{text}");
+        assert!(text.contains("KEEP_ME=yes"), "{text}");
     }
 }

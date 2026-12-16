@@ -165,6 +165,8 @@ paths = ["src/**", "Cargo.toml"]        # optional push path filter (all jobs of
 events = ["push", "pull_request"]       # optional; default push, pull_request and manual
 push_branches = ["main"]                # optional; default main
 siblings = { cdate = "main", cink = "<40-hex commit>" }  # optional; see below
+# top level (not inside the job), required when any job declares fetch_keys:
+known_hosts = ["[git.example.test]:2222 ssh-rsa AAAA..."]  # required with fetch_keys; see below
 ```
 
 The workflow runs on push, pull request and manual dispatch, cancels a
@@ -182,8 +184,10 @@ triple), and cache endpoints arrive through the runner environment. A missing or
 mismatched tool fails the job; a check never installs a tool. The shim of a central (`render_schema` 2 and 3) workflow checks the sha256 of the binary against the channel entry before every run, a copy that is already on the runner included: a runner's own tool cache is a place other jobs can write, so a digest checked only at download proves nothing about the file that runs later. An entry without a sha256 is refused. Both fetches of the step (the channel file, the tool) run `curl -q`: no `~/.curlrc`, a file every job of the runner can write, can fail the channel fetch over to the last copy of the channel or read the token.
 
 The digest is only as good as the entry: when the forge does not answer, the entry comes from the runner's last copy of the channel, a file the jobs can write, and a job running at the same time under the same account is not covered (it could replace the file between the check and the start, and can read the other job's environment anyway). A runner that must exclude both keeps its tools in a root only it writes and gives each job its own account. Jobs of one
-workflow must agree on `events`. Forgejo jobs take no secrets, environment or
-refresh scope; switching a job from Crow removes the owned Crow adapter.
+workflow must agree on `events`. Forgejo jobs take no `secrets` (the Crow
+repository-secret projection), environment or refresh scope; a Forgejo job
+that needs a read-only ssh key declares `fetch_keys` instead. Switching a job
+from Crow removes the owned Crow adapter.
 
 ### Sibling repositories
 
@@ -200,6 +204,71 @@ commit that does not arrive fails the job. Because a `main` sibling moves
 without the repository changing, a cached check that reads siblings lists
 `CCID_SIBLINGS_REVISIONS` in `cache_env`. Non-Forgejo jobs take no
 `siblings`.
+
+### Read-only fetch keys and known_hosts
+
+A Forgejo job whose build fetches a private Git dependency over ssh declares
+the keys in `fetch_keys`:
+
+```toml
+known_hosts = [
+  "[git.example.test]:2222 ssh-rsa AAAA...",
+]
+
+[jobs.verify]
+scheduler = "forgejo"
+checks = ["test"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]
+fetch_keys = ["READ_KEY"]
+```
+
+Each name is an Actions organisation secret whose value is the base64 of an
+OpenSSH **read-only deploy key**. Names are plain uppercase tokens (letters,
+digits, underscore, following the plain-token rules) and must not start with
+`CCID`, `GITHUB`, `FORGEJO` or `GITEA`. Render adds only the step environment
+`CCID_FETCH_KEY_<NAME>: ${{ secrets.<NAME> }}` to the job that declared it.
+`fetch_keys` is Forgejo-only: Crow, Argo and remote jobs refuse it, as do
+`secrets` on Forgejo. Jobs without `fetch_keys` render byte-for-byte as
+before. Pinned `render_schema = 1` has no `ccid job-run` shim and refuses
+`fetch_keys`; use `render_schema` 2 or 3.
+
+`known_hosts` is a top-level manifest array of public OpenSSH host key lines
+(`host key-type base64-blob`, no newlines, e.g. `[git.example.test]:2222
+ssh-rsa ...`). It is required and must be non-empty when any job declares
+`fetch_keys`. Host keys are never accepted on first use: `job-run` writes them
+beside the keys and sets `StrictHostKeyChecking=yes`, so an unknown or changed
+host key fails the fetch.
+
+Before the job command runs, `ccid job-run` looks up every declared secret. A
+missing or empty secret (a fork pull request has none, or the organisation
+secret is not configured) fails before the command and names the secret.
+Otherwise it base64-decodes each key into a file of mode `0600` inside a fresh
+`0700` directory under the job's temp directory (`RUNNER_TEMP` when set, else
+the platform temp directory), writes `known_hosts` beside it (mode `0600`),
+and sets `GIT_SSH_COMMAND` for the command to
+
+```
+ssh -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<known_hosts> -i <key1> [-i <key2> ...]
+```
+
+with the paths shell-quoted. If `GIT_SSH_COMMAND` is already set, the job fails
+with a clear message instead of overriding it. Every `CCID_FETCH_KEY_*`
+variable is removed from the command's environment, and key material is never
+printed: errors name only the secret. The decoded key file remains readable by
+the job's own commands (a 0600 file in the job's temp directory) so the job can
+use it; that is the accepted cost.
+
+Cargo's default built-in Git transport ignores `GIT_SSH_COMMAND`. A Cargo
+project that relies on `fetch_keys` must make Cargo use the `git` command line,
+for example in `.cargo/config.toml`:
+
+```toml
+[net]
+git-fetch-with-cli = true
+```
+
+or with `CARGO_NET_GIT_FETCH_WITH_CLI=true`.
 
 ## Crow is retired
 
