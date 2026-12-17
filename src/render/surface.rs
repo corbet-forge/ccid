@@ -239,7 +239,7 @@ const TABLE: &[Family] = &[
         id: "mirror-ci",
         class: Class::Legacy,
         patterns: &super::retired::FILES,
-        contains: Some(super::CROW_MARKER),
+        contains: Some(super::GENERATED_MARKER),
         replacement: super::retired::REPLACEMENT,
         waits_for: None,
     },
@@ -1377,7 +1377,7 @@ pub(super) fn align(value: &mut toml::Value) -> (Vec<Edit>, Vec<String>, Vec<Str
         let scheduler = job
             .get("scheduler")
             .and_then(toml::Value::as_str)
-            .unwrap_or("crow");
+            .unwrap_or("forgejo");
         match scheduler {
             "forgejo" => {}
             "remote" => {

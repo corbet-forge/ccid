@@ -10,11 +10,12 @@ use std::{
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Scheduler {
-    #[default]
+    /// Retired. Still parsed so that planning refuses it with a message that says what to set.
     Crow,
     Argo,
     /// Forgejo Actions: rendered as `.forgejo/workflows/<workflow>.yml`, run
-    /// natively on push, pull request and manual dispatch.
+    /// natively on push, pull request and manual dispatch. The default.
+    #[default]
     Forgejo,
     /// An external CI provider's own workflow in the repository's mirror, dispatched and reported by a
     /// host-side broker (adapters/remote_ci.py). ccid only validates and records the declaration.
@@ -73,11 +74,6 @@ pub struct Job {
     /// read, a large tenant tree) declares this once instead of failing every run on the clone ("403", 2026-11-23: rag-corbet-ch, tenants/cenvion).
     #[serde(default = "default_true")]
     submodules: bool,
-    /// Secret environment variables this job may see: names declared in
-    /// `[render].secret_environment`. Every declared variable a job does not
-    /// list is withheld from it. Crow jobs only.
-    #[serde(default)]
-    secrets: Vec<String>,
     /// Forgejo jobs only: read-only ssh deploy keys the job may fetch with.
     /// Each name is an Actions secret holding the base64 of an OpenSSH private
     /// key, rendered as `CCID_FETCH_KEY_<NAME>`. `job-run` decodes it to a
@@ -161,9 +157,6 @@ pub struct Plan {
     /// manifests render byte-identical to before.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub environment: BTreeMap<String, String>,
-    /// Declared secret variables this job may see; skipped when empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub secrets: Vec<String>,
     /// Forgejo read-only ssh fetch key secret names; skipped when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fetch_keys: Vec<String>,
@@ -209,9 +202,6 @@ pub struct Plan {
     /// default); skipped when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_minutes: Option<u32>,
-    /// Declared secret variables this job must not see; `execute` strips them.
-    #[serde(skip)]
-    pub withheld: Vec<String>,
     /// Forgejo sentinel jobs of a manifest with `[runtime]`: the persistent job environment
     /// `job-run` sets up. Not part of the inventory (`jobs.json`), whose manifest digest already
     /// covers the declaration.
@@ -283,7 +273,6 @@ pub fn execute(request: &Request) -> Result<()> {
     // Manifest-owned per-job environment applies consistently to manual and
     // push routes. Re-run admission and budget afterwards so declared values
     // (e.g. CI_JOBS) are bound/validated exactly like scheduler-provided ones.
-    withhold_secrets(&mut environment, &planned.withheld);
     crate::jobs::apply_job_environment(&mut environment, &planned.environment);
     // Fleet data for `fleet = true` checks, exactly as `job-run` provides it: the runner's
     // channel copy, pinned for this job as an immutable snapshot. The job's own value wins.
@@ -455,6 +444,11 @@ pub(crate) fn plan_parsed(
         )));
     }
     let effective = scheduler.unwrap_or(job.scheduler);
+    if effective == Scheduler::Crow {
+        return Err(failure(format!(
+            "Crow is retired: set scheduler = \"forgejo\" on [jobs.{name}]"
+        )));
+    }
     // Remote jobs have no command: the provider workflow is the command.
     if effective != Scheduler::Remote {
         validate_command(&job.command)?;
@@ -481,24 +475,6 @@ pub(crate) fn plan_parsed(
         validate_refresh(refresh)?;
     }
     validate_job_environment(&job.environment)?;
-    let declared: Vec<&String> = manifest
-        .render
-        .as_ref()
-        .map(|render| render.secret_environment.keys().collect())
-        .unwrap_or_default();
-    if let Some(unknown) = job.secrets.iter().find(|name| !declared.contains(name)) {
-        return Err(failure(format!(
-            "Job names a secret that [render].secret_environment does not declare: {unknown}"
-        )));
-    }
-    if let Some(clash) = job.environment.keys().find(|key| declared.contains(key)) {
-        return Err(failure(format!(
-            "Job environment cannot set a declared secret variable: {clash}"
-        )));
-    }
-    if !job.secrets.is_empty() && scheduler.unwrap_or(job.scheduler) != Scheduler::Crow {
-        return Err(failure("Jobs with secrets must run on Crow"));
-    }
     if job.has_fetch_keys() {
         if effective != Scheduler::Forgejo {
             return Err(failure("Jobs with fetch_keys must run on Forgejo"));
@@ -512,11 +488,6 @@ pub(crate) fn plan_parsed(
             ));
         }
     }
-    let withheld = declared
-        .into_iter()
-        .filter(|name| !job.secrets.contains(name))
-        .cloned()
-        .collect();
     // Push-executed jobs must explicitly opt into generic declared-checks
     // execution. Arbitrary commands are refused here (fail closed) so push
     // can never silently ignore jobs.command. Manual-only jobs (no push
@@ -581,7 +552,6 @@ pub(crate) fn plan_parsed(
         push_branches: manifest.jobs[name].push_branches.clone(),
         refresh: manifest.jobs[name].refresh.clone(),
         environment: manifest.jobs[name].environment.clone(),
-        secrets: job.secrets.clone(),
         fetch_keys: job.fetch_keys.clone(),
         known_hosts: manifest.known_hosts.clone(),
         runs_on: job.runs_on.clone(),
@@ -601,7 +571,6 @@ pub(crate) fn plan_parsed(
         } else {
             None
         },
-        withheld,
         runtime: match &manifest.runtime {
             Some(config) if effective == Scheduler::Forgejo => Some(crate::runtime::Runtime {
                 config: config.clone(),
@@ -691,8 +660,8 @@ fn valid_host_key_blob(value: &str) -> bool {
 /// receives the verified tool, commit, repository and check selection in its
 /// environment. None of the Crow-only machinery applies.
 fn validate_forgejo_job(job: &Job) -> Result<()> {
-    if !job.secrets.is_empty() || job.refresh.is_some() {
-        return Err(failure("Forgejo jobs take no secrets or refresh scope"));
+    if job.refresh.is_some() {
+        return Err(failure("Forgejo jobs take no refresh scope"));
     }
     if let Some(label) = &job.runs_on {
         if !plain_token(label, b"") {
@@ -770,8 +739,8 @@ fn validate_remote_job(job: &Job) -> Result<()> {
             "Remote jobs take no command: the provider workflow is the command",
         ));
     }
-    if !job.secrets.is_empty() || job.refresh.is_some() {
-        return Err(failure("Remote jobs take no secrets or refresh scope"));
+    if job.refresh.is_some() {
+        return Err(failure("Remote jobs take no refresh scope"));
     }
     if !job.environment.is_empty() {
         return Err(failure("Remote jobs take no environment"));
@@ -871,13 +840,6 @@ pub(crate) fn validate_prepare_commands(commands: &[Vec<String>]) -> Result<()> 
     Ok(())
 }
 
-/// Remove the declared secret variables a job did not ask for.
-fn withhold_secrets(environment: &mut crate::Environment, withheld: &[String]) {
-    for name in withheld {
-        environment.remove(std::ffi::OsStr::new(name));
-    }
-}
-
 /// Generic per-job environment, shared by planning, push staging and manual
 /// execution. Keys must be plain `NAME` assignments with NUL-free values;
 /// reserved identity/status keys fail closed.
@@ -924,77 +886,11 @@ mod tests {
         root
     }
 
-    fn secret_repository(jobs: &str) -> tempfile::TempDir {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join("ci.toml"),
-            format!(
-                "schema = 1\nproject = 'demo'\n[render]\ntool_revision = '{}'\n\
-                 secret_environment = {{ DEMO_TOKEN = 'demo_token', OTHER_KEY = 'other_key' }}\n\
-                 [checks.test]\nkind = 'commands'\ncommands = [['true']]\n{jobs}",
-                "0".repeat(40)
-            ),
-        )
-        .unwrap();
-        root
-    }
-
-    #[test]
-    fn a_job_sees_only_the_declared_secrets_it_lists() {
-        let root = secret_repository(
-            "[jobs.verify]\nchecks = ['test']\nworkflow = 'verify'\ncommand = ['true']\n\
-             [jobs.release]\nchecks = ['test']\nworkflow = 'verify'\ncommand = ['true']\n\
-             secrets = ['DEMO_TOKEN']\n",
-        );
-        let verify = plan(root.path(), Path::new("ci.toml"), "verify", None).unwrap();
-        assert!(verify.secrets.is_empty());
-        assert_eq!(verify.withheld, ["DEMO_TOKEN", "OTHER_KEY"]);
-        let release = plan(root.path(), Path::new("ci.toml"), "release", None).unwrap();
-        assert_eq!(release.secrets, ["DEMO_TOKEN"]);
-        assert_eq!(release.withheld, ["OTHER_KEY"]);
-
-        let mut environment = crate::Environment::new();
-        for name in ["DEMO_TOKEN", "OTHER_KEY", "PATH"] {
-            environment.insert(name.into(), "value".into());
-        }
-        withhold_secrets(&mut environment, &release.withheld);
-        assert!(environment.contains_key(std::ffi::OsStr::new("DEMO_TOKEN")));
-        assert!(!environment.contains_key(std::ffi::OsStr::new("OTHER_KEY")));
-        assert!(environment.contains_key(std::ffi::OsStr::new("PATH")));
-        withhold_secrets(&mut environment, &verify.withheld);
-        assert_eq!(environment.len(), 1);
-    }
-
-    #[test]
-    fn secrets_must_be_declared_unshadowed_and_on_crow() {
-        for job in [
-            // Not declared in [render].secret_environment.
-            "checks = ['test']\nworkflow = 'verify'\ncommand = ['true']\nsecrets = ['UNDECLARED']",
-            // The job's own environment may not set a declared secret variable.
-            "checks = ['test']\nworkflow = 'verify'\ncommand = ['true']\nenvironment = { DEMO_TOKEN = 'x' }",
-            // Argo has no secret projection.
-            "scheduler = 'argo'\nchecks = ['test']\nworkflow = 'verify'\ncommand = ['true']\nsecrets = ['DEMO_TOKEN']",
-        ] {
-            let root = secret_repository(&format!("[jobs.verify]\n{job}\n"));
-            assert!(plan(root.path(), Path::new("ci.toml"), "verify", None).is_err(), "{job}");
-        }
-        // Without any declaration nothing is withheld and `secrets` is refused.
-        let bare = repository(
-            "checks = ['test']\nworkflow = 'verify'\ncommand = ['true']\nsecrets = ['DEMO_TOKEN']",
-        );
-        assert!(plan(bare.path(), Path::new("ci.toml"), "verify", None).is_err());
-        let plain = repository("checks = ['test']\nworkflow = 'verify'\ncommand = ['true']");
-        assert!(plan(plain.path(), Path::new("ci.toml"), "verify", None)
-            .unwrap()
-            .withheld
-            .is_empty());
-    }
-
     #[test]
     fn default_and_override_keep_identical_work() {
         let root =
             repository("checks = ['test']\nworkflow = 'verify'\ncommand = ['bash', '.ci/run.sh']");
-        let crow = plan(root.path(), Path::new("ci.toml"), "verify", None).unwrap();
+        let default = plan(root.path(), Path::new("ci.toml"), "verify", None).unwrap();
         let argo = plan(
             root.path(),
             Path::new("ci.toml"),
@@ -1002,10 +898,32 @@ mod tests {
             Some(Scheduler::Argo),
         )
         .unwrap();
-        assert_eq!(crow.scheduler, Scheduler::Crow);
+        assert_eq!(default.scheduler, Scheduler::Forgejo);
         assert_eq!(argo.scheduler, Scheduler::Argo);
-        assert_eq!(crow.checks, argo.checks);
-        assert_eq!(crow.command, argo.command);
+        assert_eq!(default.checks, argo.checks);
+        assert_eq!(default.command, argo.command);
+        // Crow is retired: naming it, by manifest or by override, is refused.
+        let error = plan(
+            root.path(),
+            Path::new("ci.toml"),
+            "verify",
+            Some(Scheduler::Crow),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("Crow is retired: set scheduler = \"forgejo\""),
+            "{error}"
+        );
+        let named = repository(
+            "scheduler = 'crow'\nchecks = ['test']\nworkflow = 'verify'\ncommand = ['true']",
+        );
+        assert!(plan(named.path(), Path::new("ci.toml"), "verify", None).is_err());
+        // The retired secret projection is an unknown key.
+        let secrets = repository(
+            "checks = ['test']\nworkflow = 'verify'\ncommand = ['true']\nsecrets = ['DEMO_TOKEN']",
+        );
+        assert!(plan(secrets.path(), Path::new("ci.toml"), "verify", None).is_err());
     }
 
     #[test]
@@ -1037,7 +955,7 @@ mod tests {
     #[test]
     fn refresh_scope_validates_branch_and_prefixes() {
         let root = repository(
-            "checks = ['test']\nworkflow = 'verify'\ncommand = ['ccid:run-declared-checks']\n\
+            "scheduler = 'argo'\nchecks = ['test']\nworkflow = 'verify'\ncommand = ['ccid:run-declared-checks']\n\
              refresh = { branch = 'v01', sources = ['forge.example.invalid/cpkg'] }",
         );
         let planned = plan(root.path(), Path::new("ci.toml"), "verify", None).unwrap();
@@ -1048,20 +966,20 @@ mod tests {
         // sentinel required so push never silently ignores jobs.command.
         // Manual-only (no refresh, no push) with arbitrary command still plans.
         let push_arbitrary = repository(
-            "checks = ['test']\nworkflow = 'verify'\ncommand = ['true']\n\
+            "scheduler = 'argo'\nchecks = ['test']\nworkflow = 'verify'\ncommand = ['true']\n\
              refresh = { branch = 'v01', sources = ['forge.example.invalid/cpkg'] }",
         );
         assert!(plan(push_arbitrary.path(), Path::new("ci.toml"), "verify", None).is_err());
         for job in [
-            "checks = ['test']\nworkflow = 'verify'\ncommand = ['true']\n\
+            "scheduler = 'argo'\nchecks = ['test']\nworkflow = 'verify'\ncommand = ['true']\n\
              refresh = { branch = '', sources = ['forge.example.invalid/cpkg'] }",
-            "checks = ['test']\nworkflow = 'verify'\ncommand = ['true']\n\
+            "scheduler = 'argo'\nchecks = ['test']\nworkflow = 'verify'\ncommand = ['true']\n\
              refresh = { branch = 'v01', sources = [] }",
-            "checks = ['test']\nworkflow = 'verify'\ncommand = ['true']\n\
+            "scheduler = 'argo'\nchecks = ['test']\nworkflow = 'verify'\ncommand = ['true']\n\
              refresh = { branch = 'v01', sources = ['https://forge.example.invalid/cpkg'] }",
-            "checks = ['test']\nworkflow = 'verify'\ncommand = ['true']\n\
+            "scheduler = 'argo'\nchecks = ['test']\nworkflow = 'verify'\ncommand = ['true']\n\
              refresh = { branch = 'v01', sources = ['forge.example.invalid/cpkg/'] }",
-            "checks = ['test']\nworkflow = 'verify'\ncommand = ['true']\n\
+            "scheduler = 'argo'\nchecks = ['test']\nworkflow = 'verify'\ncommand = ['true']\n\
              refresh = { branch = 'v01', unknown = 1 }",
         ] {
             let bad = repository(job);
@@ -1082,15 +1000,15 @@ mod tests {
         // jobs.json is the serialized plan: the declaration stays out of it.
         let inventory = serde_json::to_value(&planned).unwrap();
         assert!(inventory.get("runtime").is_none(), "{inventory}");
-        // A Crow job of the same manifest gets no runtime.
-        let crow = plan(
+        // An Argo job of the same manifest gets no runtime.
+        let argo = plan(
             sentinel.path(),
             Path::new("ci.toml"),
             "verify",
-            Some(Scheduler::Crow),
+            Some(Scheduler::Argo),
         )
         .unwrap();
-        assert!(crow.runtime.is_none());
+        assert!(argo.runtime.is_none());
         // A Forgejo job with a command of its own cannot sit beside [runtime].
         let script = repository(&format!(
             "scheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\ncommand = ['bash', '.ci/run-cached.sh']\n{tables}"
@@ -1392,9 +1310,9 @@ mod tests {
             .to_string();
         assert!(error.contains("known_hosts"), "{error}");
 
-        // Crow, Argo and remote jobs refuse fetch_keys with a clear message.
+        // Argo and remote jobs refuse fetch_keys with a clear message.
         let crow = fetch_repository(
-            "checks = ['test']\nworkflow = 'verify'\ncommand = ['true']\nfetch_keys = ['READ_KEY']",
+            "scheduler = 'argo'\nchecks = ['test']\nworkflow = 'verify'\ncommand = ['true']\nfetch_keys = ['READ_KEY']",
             Some(HOST_LINE),
         );
         let error = plan(crow.path(), Path::new("ci.toml"), "verify", None)

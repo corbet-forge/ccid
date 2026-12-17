@@ -380,8 +380,14 @@ class Bundle:
             "commit": commit, "source_sha256": entry["source_sha256"], "check": check,
         }.items()), "Preparation receipt does not match producing inputs")
         if receipt.get("tool_revision"):
-            pins = re.findall(r"^\s+CCID_REVISION:\s*['\"]?([0-9a-f]{40})['\"]?\s*$", source[".crow/ccid.yaml"].decode(), re.M)
-            require(pins == [receipt["tool_revision"]], "Preparation tool differs from committed workflow")
+            require(".ci/ccid.toml" in source, "Producing source has no .ci/ccid.toml to verify the preparation tool against")
+            render = tomllib.loads(source[".ci/ccid.toml"].decode()).get("render", {})
+            # Mirrors the renderer: only a manifest without `render_schema` pins its own ccid
+            # release; render_schema 2 and 3 pin none (the central channel chooses), so there
+            # is no committed pin a receipt could be compared with.
+            require(render.get("render_schema") is None,
+                    "A repository on render_schema 2 or 3 pins no tool; a receipt naming a tool revision cannot be verified")
+            require(render.get("tool_revision") == receipt["tool_revision"], "Preparation tool differs from committed manifest")
         else:
             hosted = json.loads(self.entry(entry["hosted_receipt"], entry["hosted_receipt_sha256"]))
             require(hosted.get("provider") == "github-actions" and hosted.get("status") == "success"

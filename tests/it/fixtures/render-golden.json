@@ -15,10 +15,9 @@
     ".ci/jobs.json": "3b448ae03ef8bb7f5a2c431ae2731baa190efca2ff0fe92f8dca50767af7d231",
     ".forgejo/workflows/ci.yml": "85682ae4a40061ac75fcfd871a63d202a8bf96c6a415e2e25bb3338509157119"
   },
-  "pinned-crow": {
-    ".ci/jobs.json": "950ebca3baa7605b36f483eeb55fe03925280dc14f123d6b97e0384cbb37dcf3",
-    ".crow/legacy.yaml": "e19087969190b23bb8d6d3f409dcec5444e3ce0864921b10cf9f6a2146fbeb4d",
-    ".forgejo/workflows/ci.yml": "e1b3b67d9b78887e7f21e45187e5672801e95b8b75b8bca5864dc9c2b294ed1c"
+  "pinned-forgejo": {
+    ".ci/jobs.json": "4d64cfd44c81f6f4f332b4d166209a6c9b2ae058f512b161df59f190ede1193e",
+    ".forgejo/workflows/ci.yml": "fecb7151825382240f21eed340fdb3b7a4d237c1ea182b61b5522874b86a56bc"
   },
   "push-pr": {
     ".ci/jobs.json": "2c2d53462a3f31f9c6e7607e11c5336e6139d0724f1a06af660026d91bb7a474",

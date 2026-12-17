@@ -11,11 +11,8 @@ cli::check_rejects_a_platform_scratch_root_below_a_world_writable_directory_and_
 cargo_target::typed_cargo_routes_owned_targets_without_overwriting_declared_environment
 # /proc/<pid>/stat does not exist on macOS (only the slot claim of CCID_SOURCE_ROOT reads it; one job runs per clone).
 job_run::tests::start_time_reads_this_process_and_rejects_a_missing_one
-# git-lfs is not installed in the clone.
-submission::tests::archives::lfs_payload_is_verified_and_hydrated
 # The scripts under test (and the test helpers) call `sha256sum --check --strict`; the BSD sha256sum has neither option.
 mirror_check::
-render::generated_shell_preserves_request_data_and_binds_the_crow_source
 # Failed on the first run and are not investigated yet: macOS paths and the clone's cargo and tmp layout are suspected.
 lock_refresh::tests::
 job_execution::archived_job_preserves_exact_source_and_rejects_tampered_history

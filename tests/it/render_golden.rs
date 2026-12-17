@@ -1,7 +1,7 @@
 //! Golden renders of `render_schema` 1 and 2: every file `ccid render` writes for one repository of
 //! each manifest shape the fleet uses (verify on push plus a separate pull-request job, manual-only
-//! with a remote provider job, a dead runner label with siblings and the check-shell, a pinned
-//! schema-1 Crow repository with archives and secrets, the default events with an upstream sync).
+//! with a remote provider job, a dead runner label with siblings and the check-shell, a schema-1
+//! Forgejo repository with its own pin and tool digest, the default events with an upstream sync).
 //!
 //! The digests in `fixtures/render-golden.json` were taken from the release before
 //! `render_schema = 3` existed. A later release must render these schemas byte for byte the same,
@@ -127,30 +127,28 @@ workflow = "deep"
 command = ["ccid:run-declared-checks"]
 "#;
 
-/// A schema-1 repository: its own pin, Crow allowed, a secret projection and an archived source.
-fn pinned_crow() -> String {
+/// A schema-1 repository: its own pin and tool digest, a job that omits `scheduler` (Forgejo is the
+/// default) and one that names it, a declared job environment.
+fn pinned_forgejo() -> String {
     format!(
         r#"schema = 1
-project = "pinned-crow"
+project = "pinned-forgejo"
 
 [render]
 tool_revision = "{PIN}"
 tool_sha256 = "{PIN_SHA256}"
-allow_crow = true
-resolver_token_secret = "forgejo_token"
-secret_environment = {{ API_TOKEN = "api_token" }}
 
 [checks.test]
 kind = "commands"
 commands = [["true"]]
 
-[jobs.legacy]
-checks = ["test"]
-workflow = "legacy"
-command = ["sh", ".ci/run.sh"]
-secrets = ["API_TOKEN"]
-
 [jobs.verify]
+checks = ["test"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]
+environment = {{ FEATURE_SET = "full" }}
+
+[jobs.docs]
 scheduler = "forgejo"
 checks = ["test"]
 workflow = "ci"
@@ -158,13 +156,6 @@ command = ["ccid:run-declared-checks"]
 "#
     )
 }
-
-const ARCHIVES: &str = r#"schema = 1
-[archives.shared]
-revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-archive_variable = "SHARED_SOURCE_ARCHIVE"
-digest_variable = "SHARED_SOURCE_SHA256"
-"#;
 
 /// No events key (all three), a path filter, a declared verdict and an upstream sync.
 const DEFAULT_UPSTREAM: &str = r#"schema = 1
@@ -214,13 +205,7 @@ fn cases() -> BTreeMap<&'static str, Vec<(&'static str, String)>> {
             ],
         ),
         ("dead-label", vec![(".ci/ccid.toml", DEAD_LABEL.to_owned())]),
-        (
-            "pinned-crow",
-            vec![
-                (".ci/ccid.toml", pinned_crow()),
-                (".ci/archives.toml", ARCHIVES.to_owned()),
-            ],
-        ),
+        ("pinned-forgejo", vec![(".ci/ccid.toml", pinned_forgejo())]),
         (
             "default-upstream",
             vec![

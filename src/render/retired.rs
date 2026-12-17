@@ -16,7 +16,7 @@
 //! a channel bump re-stales no repository, until a later release drops the tolerance. A hand-written file at one of
 //! these paths is not ours: `render_schema = 3` accounts for it as an unknown file, older schemas leave it.
 
-use super::{metadata, CROW_MARKER};
+use super::{metadata, GENERATED_MARKER};
 use crate::Result;
 use std::path::{Path, PathBuf};
 
@@ -55,7 +55,7 @@ pub(super) fn rendered(repo: &Path) -> Result<Vec<PathBuf>> {
         };
         if info.is_file()
             && !info.file_type().is_symlink()
-            && std::fs::read(&path)?.starts_with(CROW_MARKER.as_bytes())
+            && std::fs::read(&path)?.starts_with(GENERATED_MARKER.as_bytes())
         {
             found.push(PathBuf::from(relative));
         }

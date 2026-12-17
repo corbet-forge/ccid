@@ -97,7 +97,7 @@ fn valid_variable(value: &str, suffixes: &[&str]) -> bool {
     {
         return false;
     }
-    if value.starts_with("CI_") || value.starts_with("CROW_") {
+    if value.starts_with("CI_") {
         return false;
     }
     suffixes.iter().any(|suffix| value.ends_with(suffix))

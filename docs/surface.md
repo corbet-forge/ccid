@@ -37,7 +37,7 @@ applies to them.
   never both.
 - Labels are `linux`, `windows` and `macos`; a job that names none runs on `linux`. Any other label is
   refused.
-- Only Forgejo jobs: Crow and Argo jobs, `allow_crow`, `push_consumer` and remote jobs (`scheduler =
+- Only Forgejo jobs: Argo jobs, `push_consumer` and remote jobs (`scheduler =
   "remote"`) are refused. What a remote job did becomes a Forgejo job on the `windows` or `macos` label, an
   evaluation of the aarch64 outputs on `linux` (plus a cross build where a build is truly needed), or goes.
 - A schema-3 repository must declare a verdict job.

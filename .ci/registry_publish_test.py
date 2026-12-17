@@ -46,12 +46,14 @@ def tar_for_jsr(files):
     return output.getvalue()
 
 
-def cargo_fixture(*, source_lock=b"version = 4\n", packaged_lock=None):
+def cargo_fixture(*, source_lock=b"version = 4\n", packaged_lock=None, ccid_toml=None):
     manifest = b'[package]\nname = "widget"\nversion = "1.2.3"\nrepository = "https://github.com/example/widget"\nlicense = "MIT"\nrust-version = "1.94"\n'
     source = {"Cargo.toml": manifest, "Cargo.lock": source_lock, "src/lib.rs": b"pub fn value() {}\n",
-              ".crow/ccid.yaml": f"    CCID_REVISION: '{TOOL}'\n".encode()}
+              ".ci/ccid.toml": f"[render]\ntool_revision = '{TOOL}'\n".encode() if ccid_toml is None else ccid_toml}
+    if ccid_toml == b"":
+        del source[".ci/ccid.toml"]
     source_payload = tar(source, COMMIT)
-    archive = tar({**{"widget-1.2.3/" + name: value for name, value in source.items() if not name.startswith(".crow/")},
+    archive = tar({**{"widget-1.2.3/" + name: value for name, value in source.items() if not name.startswith(".ci/")},
                    "widget-1.2.3/Cargo.lock": source_lock if packaged_lock is None else packaged_lock,
                    "widget-1.2.3/Cargo.toml.orig": manifest})
     filename = "widget-1.2.3.crate"
@@ -553,6 +555,16 @@ class PublicationTests(unittest.TestCase):
         for extra in (packaged[2], source[4]):
             with self.subTest(extra=extra), self.assertRaises(pub.Failure):
                 cargo_fixture(source_lock=lock_bytes(source), packaged_lock=lock_bytes(packaged + [extra]))
+
+    def test_the_preparation_tool_is_checked_against_the_committed_manifest(self):
+        cargo_fixture()
+        with self.assertRaisesRegex(pub.Failure, "no .ci/ccid.toml"):
+            cargo_fixture(ccid_toml=b"")
+        other = "e" * 40
+        with self.assertRaisesRegex(pub.Failure, "differs from committed manifest"):
+            cargo_fixture(ccid_toml=f"[render]\ntool_revision = '{other}'\n".encode())
+        with self.assertRaisesRegex(pub.Failure, "render_schema 2 or 3"):
+            cargo_fixture(ccid_toml=b"[render]\nrender_schema = 3\n")
 
     def test_npm_supports_both_source_layouts_and_exact_generated_git_head(self):
         for prefix in ("js/@example/widget/", "web/"):

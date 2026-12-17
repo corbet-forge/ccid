@@ -27,7 +27,7 @@ compatible dependency artifacts are never moved or cleared. Verified archives
 execute at the locked target's stable `.ccid/source-v1` path; its disposable
 contents are replaced for each run and removed on exit.
 
-Crow supplies `CI_REPOSITORY_URL`, a canonical forge URL without credentials.
+The job runner supplies `CI_REPOSITORY_URL`, a canonical forge URL without credentials.
 Local checks derive identity from Git origin, or use their canonical local path
 when no origin exists. The actual target owns `.ccid/lock`, including through
 path aliases. That lock covers freshness reconciliation and the selected sequence.
@@ -86,9 +86,9 @@ can still leave scratch behind.
 Optional `CI_MIN_AVAILABLE_MB` enables Linux admission using `MemAvailable` and
 cgroup-v2 headroom. It reserves that amount and caps `CI_MEMORY_MB` to the remainder;
 `CI_MEMORY_PER_JOB_MB` then bounds jobs. Insufficient headroom fails before checks.
-The supplied Linux Crow adapter defaults the reserve to 8192 MiB.
+The supplied Linux Forgejo Actions adapter defaults the reserve to 8192 MiB.
 Swap occupancy alone is never a gate. This is a point-in-time check, not a memory
-reservation or replacement for Crow's concurrent-job policy.
+reservation or replacement for the runner's concurrent-job policy.
 
 ### Pressure gates
 
@@ -124,7 +124,7 @@ variables as forwarded runner plumbing.
 
 ## Pinned source and bootstrap
 
-Crow adapters pin an exact ccid Git commit in a literal `CCID_REVISION` step
+Adapters of a repository on its own pin (no `render_schema`) pin an exact ccid Git commit in a literal `CCID_REVISION` step
 environment value, never a branch. The dispatcher
 stages a Git archive for that commit plus its SHA-256, separately from the
 repository source archive. The adapter checks both the tool archive SHA-256
@@ -204,8 +204,8 @@ requires a native build and validation before a platform success claim.
 Unix check execution uses a short-lived supervisor in a separate process group.
 Its parent holds a pipe open; EOF triggers the existing command-group cleanup,
 including the ten-second TERM grace period before KILL. This allows cleanup
-after the enclosing executor kills the outer CLI process with SIGKILL, as Crow
-6.4's local backend does. Commands receive null stdin and cannot retain the
+after the enclosing executor kills the outer CLI process with SIGKILL, as a
+runner's local backend can do. Commands receive null stdin and cannot retain the
 parent's liveness pipe. Plans do not spawn a supervisor.
 
 Killing the supervisor itself is uncatchable, and a command that deliberately

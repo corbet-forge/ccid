@@ -366,10 +366,6 @@ fn no_entry_point_of_ours_runs_or_publishes_for_a_contributed_project() {
             "--repo",
             foreign_text,
         ],
-        vec!["crow-ci", "plan", "--repo", foreign_text, "--workflow", "w"],
-        vec!["crow-ci", "run", "--repo", foreign_text, "--workflow", "w"],
-        vec!["ci-job", "plan", "--repo", foreign_text, "--job", "verify"],
-        vec!["ci-job", "run", "--repo", foreign_text, "--job", "verify"],
         // A forge job of ours, by the forge's own identity of the repository: our fork of it.
         vec![
             "job-run",

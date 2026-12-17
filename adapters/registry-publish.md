@@ -126,7 +126,7 @@ Review the printed import receipt, especially producing/tag identities and JSR
 transformations, and retain its external bundle SHA-256. Existing output files
 are reused only when byte-identical. Attach the reviewed bundle to the matching
 existing GitHub release when it needs a public hosted download, or stage the exact
-file on the Crow worker using the existing artifact transport. The import performs
+file on the worker using the existing artifact transport. The import performs
 no registry requests and needs no publication credential. Workstations may stage
 exact artifacts; repository tests/builds still run on CI.
 
@@ -154,7 +154,7 @@ remain failures. Missing versions are reported explicitly.
 credential for each selected missing destination. Missing credentials are named
 without reading secret stores or printing values. The default token mode uses
 `CARGO_REGISTRY_TOKEN`, `NPM_TOKEN`, `JSR_TOKEN`, or `PYPI_TOKEN`; token-backed
-publication stays on Crow. Its Cargo guard requires Cargo's live `trustpub_only`
+publication stays on a Forgejo Actions runner. Its Cargo guard requires Cargo's live `trustpub_only`
 setting to be false. The publisher never changes that setting or creates a
 trusted publisher. A missing crate permits its first token publication; other
 HTTP failures remain failures and are not retried.

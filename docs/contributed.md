@@ -7,7 +7,7 @@ instead of imposing itself (operating model R10, R11):
 |---|---|
 | The project's own CI and conventions apply. Nothing of ours is imposed. | `ccid render` refuses: it writes no file into the clone, and `--check` is refused too. |
 | Nothing of our tooling enters their repository. | `lock-refresh`, every `release` command that builds, publishes or discards, and the plain `ccid check` and `ccid cached` (the result cache and the check-shell write beside the sources) refuse. Our own checks run from a manifest **outside** the clone and write nothing into it. |
-| Their CI never runs on our compute. | `job-run` (a forge job, or a source export), `execute-job`, `push-run`, `verdict`, `crow-ci` and `ci-job` refuse. `ccid contributed check` also refuses when a forge's CI job is what runs it (`GITHUB_ACTIONS`, `GITEA_ACTIONS`, `FORGEJO_ACTIONS`, `GITLAB_CI`, `CIRCLECI`, `BITBUCKET_BUILD_NUMBER`). |
+| Their CI never runs on our compute. | `job-run` (a forge job, or a source export), `execute-job`, `push-run`, and `verdict` refuse. `ccid contributed check` also refuses when a forge's CI job is what runs it (`GITHUB_ACTIONS`, `GITEA_ACTIONS`, `FORGEJO_ACTIONS`, `GITLAB_CI`, `CIRCLECI`, `BITBUCKET_BUILD_NUMBER`). |
 | Our tools work in their environment without assuming our forge, runners or caches. | `ccid contributed check` needs no result cache, remote cache, fleet data, tool root, forge credential or runner. None of ours is passed on to the project's commands. |
 | We may use our own compute and caches for our own work. | The compile caches (`CCACHE_DIR`, the native caches) serve the run when the machine provides them. |
 | Their releases and issues are not mirrored or relayed. | cfrg: no destination, no release upload, no relay (see the cfrg documentation). |

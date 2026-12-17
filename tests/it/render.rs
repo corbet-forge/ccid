@@ -7,9 +7,9 @@ const PIN: &str = "1234567890abcdef1234567890abcdef12345678";
 
 fn manifest(workflow: &str, scheduler: &str) -> String {
     format!(
-        "schema=1\nproject='fixture'\n[render]\ntool_revision='{PIN}'\nallow_crow=true\n\
+        "schema=1\nproject='fixture'\n[render]\ntool_revision='{PIN}'\n\
          [checks.test]\nkind='commands'\ncommands=[['true']]\n\
-         [jobs.verify]\nchecks=['test']\nworkflow='{workflow}'\ncommand=['sh','.ci/run.sh']\n\
+         [jobs.verify]\nscheduler='argo'\nchecks=['test']\nworkflow='{workflow}'\ncommand=['sh','.ci/run.sh']\n\
          [jobs.alternate]\nscheduler='{scheduler}'\nchecks=['test']\nworkflow='{workflow}'\ncommand=['sh','.ci/run.sh']\n"
     )
 }
@@ -27,108 +27,6 @@ fn repository() -> tempfile::TempDir {
 
 fn render(root: &Path, check: bool) -> ccid::Result<ccid::render::Report> {
     ccid::render::render(root, Path::new(".ci/ccid.toml"), check)
-}
-
-#[test]
-fn deterministic_inventory_retains_scheduler_choice_and_exact_check_contract() {
-    let root = repository();
-    assert!(render(root.path(), true).is_err());
-    assert!(!root.path().join(".crow").exists());
-    assert!(!root.path().join(".ci/jobs.json").exists());
-    let result = render(root.path(), false).unwrap();
-    assert_eq!(
-        result.files.len(),
-        2,
-        "Shared workflows must be emitted once"
-    );
-    assert!(result.removed.is_empty());
-    let inventory_path = root.path().join(".ci/jobs.json");
-    let bytes = fs::read(&inventory_path).unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(value["tool_revision"], PIN);
-    assert_eq!(
-        value["manifest_sha256"],
-        ccid::sha256_file(&root.path().join(".ci/ccid.toml")).unwrap()
-    );
-    assert_eq!(value["jobs"]["verify"]["scheduler"], "crow");
-    assert_eq!(value["jobs"]["alternate"]["scheduler"], "argo");
-    assert_eq!(
-        value["jobs"]["verify"]["checks"],
-        serde_json::json!(["test"])
-    );
-    assert_eq!(
-        value["jobs"]["verify"]["command"],
-        value["jobs"]["alternate"]["command"]
-    );
-    render(root.path(), false).unwrap();
-    assert_eq!(fs::read(inventory_path).unwrap(), bytes);
-    assert!(render(root.path(), true).unwrap().checked);
-
-    let adapter = root.path().join(".crow/verify.yaml");
-    let expected = fs::read(&adapter).unwrap();
-    fs::write(&adapter, [expected.as_slice(), b"# drift\n"].concat()).unwrap();
-    assert!(render(root.path(), true).is_err());
-    assert_ne!(
-        fs::read(&adapter).unwrap(),
-        expected,
-        "Check must not repair files"
-    );
-    render(root.path(), false).unwrap();
-    assert_eq!(fs::read(adapter).unwrap(), expected);
-}
-
-#[test]
-fn invalid_jobs_or_foreign_files_fail_before_any_rendered_file_changes() {
-    let root = repository();
-    let config = root.path().join(".ci/ccid.toml");
-    for invalid in [
-        manifest("../escape", "argo"),
-        manifest("verify", "unknown"),
-        manifest("verify", "crow").replace(PIN, "main"),
-        manifest("verify", "crow").replace("checks=['test']", "checks=['missing']"),
-    ] {
-        fs::write(&config, invalid).unwrap();
-        assert!(render(root.path(), false).is_err());
-        assert!(!root.path().join(".ci/jobs.json").exists());
-        assert!(!root.path().join(".crow").exists());
-    }
-    fs::write(config, manifest("verify", "crow")).unwrap();
-    fs::create_dir(root.path().join(".crow")).unwrap();
-    let foreign = root.path().join(".crow/verify.yaml");
-    fs::write(&foreign, "# Maintained by another workflow\n").unwrap();
-    assert!(render(root.path(), false).is_err());
-    assert_eq!(
-        fs::read_to_string(foreign).unwrap(),
-        "# Maintained by another workflow\n"
-    );
-    assert!(!root.path().join(".ci/jobs.json").exists());
-}
-
-#[test]
-fn workflow_renames_remove_only_owned_obsolete_adapters() {
-    let root = repository();
-    render(root.path(), false).unwrap();
-    let other = root.path().join(".crow/native.yaml");
-    fs::write(&other, "# Native platform gate\n").unwrap();
-    fs::write(
-        root.path().join(".ci/ccid.toml"),
-        manifest("renamed", "argo"),
-    )
-    .unwrap();
-    assert!(render(root.path(), true).is_err());
-    assert!(root.path().join(".crow/verify.yaml").exists());
-    let result = render(root.path(), false).unwrap();
-    assert_eq!(
-        result.removed,
-        vec![Path::new(".crow/verify.yaml").to_path_buf()]
-    );
-    assert!(!root.path().join(".crow/verify.yaml").exists());
-    assert!(root.path().join(".crow/renamed.yaml").exists());
-    assert_eq!(
-        fs::read_to_string(other).unwrap(),
-        "# Native platform gate\n"
-    );
-    render(root.path(), true).unwrap();
 }
 
 #[test]
@@ -202,447 +100,61 @@ fn a_hand_written_check_shell_is_never_taken_over() {
 #[test]
 fn rendering_does_not_follow_output_directory_or_file_symlinks() {
     use std::os::unix::fs::symlink;
-    let root = repository();
+    let root = forgejo_repository(&forgejo_manifest(""));
     let outside = tempfile::tempdir().unwrap();
-    symlink(outside.path(), root.path().join(".crow")).unwrap();
+    symlink(outside.path(), root.path().join(".forgejo")).unwrap();
     assert!(render(root.path(), false).is_err());
     assert!(!root.path().join(".ci/jobs.json").exists());
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
-    fs::remove_file(root.path().join(".crow")).unwrap();
-    fs::create_dir(root.path().join(".crow")).unwrap();
-    let destination = outside.path().join("external.yaml");
+    fs::remove_file(root.path().join(".forgejo")).unwrap();
+    fs::create_dir_all(root.path().join(".forgejo/workflows")).unwrap();
+    let destination = outside.path().join("external.yml");
     fs::write(&destination, "Keep this file\n").unwrap();
-    symlink(&destination, root.path().join(".crow/verify.yaml")).unwrap();
+    symlink(&destination, root.path().join(".forgejo/workflows/ci.yml")).unwrap();
     assert!(render(root.path(), false).is_err());
     assert_eq!(fs::read_to_string(destination).unwrap(), "Keep this file\n");
-}
-
-#[cfg(unix)]
-#[test]
-fn generated_shell_preserves_request_data_and_binds_the_crow_source() {
-    use std::{os::unix::fs::PermissionsExt, process::Command};
-    let root = repository();
-    render(root.path(), false).unwrap();
-    let tool = root.path().join("tool");
-    fs::write(&tool, format!(
-        "#!/bin/sh\nset -eu\nif [ \"$1\" = source-revision ]; then printf '%s\\n' '{PIN}'; exit; fi\n\
-         test \"$1\" = execute-job\ntest \"$2\" = --request\ncp \"$3\" \"$RECEIVED\"\n\
-         test \"$4\" = --expect-commit\ntest \"$5\" = \"$CI_COMMIT_SHA\"\n"
-    )).unwrap();
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
-    let yaml = fs::read_to_string(root.path().join(".crow/verify.yaml")).unwrap();
-    let script = yaml
-        .split("  - name: repository-job\n")
-        .nth(1)
-        .unwrap()
-        .split("  - name: native-status-failure\n")
-        .next()
-        .unwrap()
-        .split("      - |\n")
-        .nth(1)
-        .unwrap()
-        .lines()
-        .map(|line| line.strip_prefix("        ").unwrap())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let request = r#"{"job":"verify","data":"$(touch injected); 'quoted'"}"#;
-    let received = root.path().join("received.json");
-    let output = Command::new("sh")
-        .args(["-c", &script])
-        .current_dir(root.path())
-        .env("CI_TOOL_BINARY", &tool)
-        .env("CI_TOOL_BINARY_SHA256", ccid::sha256_file(&tool).unwrap())
-        .env("CCID_REVISION", PIN)
-        .env("CI_COMMIT_SHA", "f".repeat(40))
-        .env("CCID_JOB_REQUEST", request)
-        .env("RECEIVED", &received)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        fs::read_to_string(received).unwrap(),
-        format!("{request}\n")
-    );
-    assert!(!root.path().join("injected").exists());
 }
 
 fn push_manifest() -> String {
     format!(
         "schema=1\nproject='fixture'\nrepository='https://forge.example.invalid/cpkg/demo.git'\n\
-         [render]\ntool_revision='{PIN}'\nallow_crow=true\n\
+         [render]\ntool_revision='{PIN}'\n\
          [checks.test]\nkind='commands'\ncommands=[['true']]\n\
-         [jobs.fast]\nchecks=['test']\nworkflow='manual'\ncommand=['ccid:run-declared-checks']\n\
-         push_branches=['v01']\n\
-         [push_consumer.deplib]\nconsumer='https://forge.example.invalid/cpkg/deplib.git'\n\
-         branch='v01'\nconsumer_branch='v01'\njob='v01-fast'\nself_name='deplib'\n"
+         [jobs.fast]\nscheduler='argo'\nchecks=['test']\nworkflow='manual'\ncommand=['ccid:run-declared-checks']\n\
+         push_branches=['v01']\n"
     )
 }
 
 #[test]
-fn push_adapters_render_per_job_branch_with_baked_identities() {
-    let root = repository();
-    fs::write(root.path().join(".ci/ccid.toml"), push_manifest()).unwrap();
-    assert!(render(root.path(), true).is_err());
-    let result = render(root.path(), false).unwrap();
-    assert!(result.removed.is_empty());
-    let push = root.path().join(".crow/push-fast-v01.yaml");
-    let consumer = root.path().join(".crow/push-consumer-deplib.yaml");
-    assert!(push.is_file());
-    assert!(consumer.is_file());
-    for path in [&push, &consumer] {
-        let content = fs::read_to_string(path).unwrap();
-        assert!(content.starts_with("# Generated by ccid render v1;"));
-        assert!(content.contains("- event: push"));
-        // Branch nests inside the when item (proven live shape), never
-        // top-level; the worker clones nothing here (Rust stages instead).
-        assert!(content.contains("\n    branch: v01\n"));
-        assert!(content.contains("skip_clone: true"));
-        assert!(content.contains(PIN));
-        assert!(content.contains("{from_secret: CI_TOOL_BINARY_STATIC}"));
-        assert!(content.contains("{from_secret: CI_TOOL_BINARY_SHA256_STATIC}"));
-        assert!(!content.contains("${"));
-        for placeholder in [
-            "CCID_TOOL_REVISION",
-            "CCID_SECRET_",
-            "CCID_PUSH_JOB",
-            "CCID_PUSH_BRANCH",
-            "CCID_CONSUMER",
-            "CCID_DEP_",
-        ] {
-            assert!(!content.contains(placeholder));
-        }
-    }
-    let content = fs::read_to_string(push).unwrap();
-    assert!(content.contains("--consumer-url \"https://forge.example.invalid/cpkg/demo.git\""));
-    assert!(content.contains("--job \"fast\""));
-    assert!(content.contains("--trigger-kind self"));
-    assert!(content.contains("--trigger-repo \"https://forge.example.invalid/cpkg/demo.git\""));
-    let content = fs::read_to_string(consumer).unwrap();
-    assert!(content.contains("https://forge.example.invalid/cpkg/deplib.git"));
-    assert!(content.contains("push-run --consumer-url"));
-    assert!(content.contains("--trigger-kind dep"));
-    assert!(content.contains("--trigger-repo \"https://forge.example.invalid/cpkg/demo.git\""));
-    let inventory: serde_json::Value =
-        serde_json::from_slice(&fs::read(root.path().join(".ci/jobs.json")).unwrap()).unwrap();
-    assert_eq!(
-        inventory["jobs"]["fast"]["push_branches"],
-        serde_json::json!(["v01"])
-    );
-    assert_eq!(
-        inventory["push_consumers"]["deplib"]["job"],
-        serde_json::json!("v01-fast")
-    );
-    assert!(render(root.path(), true).unwrap().checked);
-}
-
-#[test]
-fn invalid_push_declarations_fail_before_any_rendered_file_changes() {
+fn the_retired_crow_push_adapters_and_fan_out_are_refused_and_nothing_is_written() {
     let root = repository();
     let config = root.path().join(".ci/ccid.toml");
-    let base = push_manifest();
-    for invalid in [
-        base.replace("push_branches=['v01']", "push_branches=['bad branch']"),
-        base.replace("push_branches=['v01']", "push_branches=['CCID_V01']"),
-        // Push-executed jobs must opt into declared-checks execution:
-        // an arbitrary command with push branches fails closed.
-        base.replace(
-            "command=['ccid:run-declared-checks']",
-            "command=['sh','.ci/run.sh']",
-        ),
-        base.replace(
-            "consumer='https://forge.example.invalid/cpkg/deplib.git'",
-            "consumer='https://user:pass@forge.example.invalid/cpkg/deplib.git'",
-        ),
-        base.replace(
-            "consumer='https://forge.example.invalid/cpkg/deplib.git'",
-            "consumer='https://forge.example.invalid/deplib.git\"; touch injected; echo \"'",
-        ),
-        base.replace("self_name='deplib'", "self_name='deplib;evil'"),
-        base.replace("[push_consumer.deplib]", "[push_consumer.'../escape']"),
-        base.replace(
-            "repository='https://forge.example.invalid/cpkg/demo.git'\n",
-            "",
-        ),
-        base.replace(
-            &format!("tool_revision='{PIN}'"),
-            &format!(
-                "tool_revision='{PIN}'\nallow_crow=true\ntool_secret_binary='lowercase-secret'"
-            ),
-        ),
-    ] {
+    let push = push_manifest();
+    let fan_out = push.replace(
+        "push_branches=['v01']\n",
+        "\n[push_consumer.deplib]\nconsumer='https://forge.example.invalid/cpkg/deplib.git'\n\
+         branch='v01'\nconsumer_branch='v01'\njob='v01-fast'\nself_name='deplib'\n",
+    );
+    for invalid in [push, fan_out] {
         fs::write(&config, invalid).unwrap();
-        assert!(render(root.path(), false).is_err());
+        let error = render(root.path(), false).unwrap_err().to_string();
+        assert!(error.contains("Crow is retired"), "{error}");
         assert!(!root.path().join(".ci/jobs.json").exists());
         assert!(!root.path().join(".crow").exists());
     }
-}
-
-#[test]
-fn manual_only_manifests_render_byte_identical_inventories() {
-    // No opt-ins anywhere: no push files, and the inventory carries neither
-    // push key, so every existing L adapter stays byte-stable.
-    let root = repository();
-    render(root.path(), false).unwrap();
-    assert_eq!(
-        fs::read_dir(root.path().join(".crow")).unwrap().count(),
-        1,
-        "Only the shared manual adapter may render"
-    );
-    let inventory: serde_json::Value =
-        serde_json::from_slice(&fs::read(root.path().join(".ci/jobs.json")).unwrap()).unwrap();
-    assert!(inventory.get("push_branches").is_none());
-    assert!(inventory.get("push_consumers").is_none());
-    assert!(inventory["jobs"]["verify"].get("push_branches").is_none());
-    assert!(inventory["jobs"]["alternate"]
-        .get("push_branches")
-        .is_none());
-    assert!(render(root.path(), true).unwrap().checked);
-}
-
-#[test]
-fn resolver_token_secret_opt_in_projects_only_the_named_reference() {
-    let root = repository();
-    let without = manifest("verify", "argo");
-    fs::write(root.path().join(".ci/ccid.toml"), without).unwrap();
-    render(root.path(), false).unwrap();
-    let plain = fs::read_to_string(root.path().join(".crow/verify.yaml")).unwrap();
-    assert!(!plain.contains("CFRG_RESOLVER_FORGEJO_TOKEN"));
-    assert!(!plain.contains("from_secret"));
-
-    let with = manifest("verify", "argo").replace(
-        "[render]",
-        "[render]\nresolver_token_secret = 'forgejo_token'",
-    );
-    fs::write(root.path().join(".ci/ccid.toml"), with).unwrap();
-    render(root.path(), false).unwrap();
-    let keyed = fs::read_to_string(root.path().join(".crow/verify.yaml")).unwrap();
-    assert_eq!(keyed.matches("CFRG_RESOLVER_FORGEJO_TOKEN").count(), 1);
-    assert_eq!(keyed.matches("from_secret").count(), 1);
-    assert!(keyed.contains("from_secret: \"forgejo_token\""));
-    // Native-status steps never carry the reference.
-    let status_idx = keyed.find("native-status-pending").unwrap();
-    let job_idx = keyed.find("repository-job").unwrap();
-    assert!(!keyed[status_idx..job_idx].contains("CFRG_RESOLVER_FORGEJO_TOKEN"));
-
-    let bad = manifest("verify", "argo")
-        .replace("[render]", "[render]\nresolver_token_secret = 'bad name!'");
-    fs::write(root.path().join(".ci/ccid.toml"), bad).unwrap();
-    assert!(render(root.path(), false).is_err());
-}
-
-fn secret_manifest(declaration: &str, release_secrets: &str) -> String {
-    format!(
-        "schema=1\nproject='fixture'\n[render]\ntool_revision='{PIN}'\nallow_crow=true\n{declaration}\n\
-         [checks.test]\nkind='commands'\ncommands=[['true']]\n\
-         [jobs.verify]\nchecks=['test']\nworkflow='verify'\ncommand=['sh','.ci/run.sh']\n\
-         [jobs.release]\nchecks=['test']\nworkflow='verify'\ncommand=['sh','.ci/run.sh']\n{release_secrets}\n"
-    )
-}
-
-#[test]
-fn secret_environment_projects_named_references_and_scopes_them_to_jobs() {
-    let root = repository();
-    let write = |text: String| fs::write(root.path().join(".ci/ccid.toml"), text).unwrap();
-    write(secret_manifest("", ""));
-    render(root.path(), false).unwrap();
-    let plain = rendered_workflow(&root);
-    assert!(!plain.contains("from_secret"));
-
-    write(secret_manifest(
-        "secret_environment = { CFRG_RELEASE_TOKEN = 'cfrg_release_token', ANOTHER_KEY = 'another_key' }",
-        "secrets = ['CFRG_RELEASE_TOKEN']",
-    ));
-    render(root.path(), false).unwrap();
-    let keyed = rendered_workflow(&root);
-    assert_eq!(keyed.matches("from_secret").count(), 2);
-    // Name order, one reference each, between the revision pin and the commands
-    // of the repository-job step.
-    let job = keyed.find("name: repository-job").unwrap();
-    let step = &keyed[job..];
-    let pin = step.find("CCID_REVISION: '").unwrap();
-    let first = step
-        .find("ANOTHER_KEY:\n        from_secret: \"another_key\"")
-        .unwrap();
-    let second = step
-        .find("CFRG_RELEASE_TOKEN:\n        from_secret: \"cfrg_release_token\"")
-        .unwrap();
-    assert!(pin < first && first < second);
-    assert!(second < step.find("commands:").unwrap());
-    // Native-status steps never carry a reference.
-    let status = keyed.find("native-status-pending").unwrap();
-    assert!(!keyed[status..job].contains("from_secret"));
-    // The inventory records which job may see a secret, and no other.
-    let inventory: serde_json::Value =
-        serde_json::from_slice(&fs::read(root.path().join(".ci/jobs.json")).unwrap()).unwrap();
-    assert_eq!(
-        inventory["jobs"]["release"]["secrets"],
-        serde_json::json!(["CFRG_RELEASE_TOKEN"])
-    );
-    assert!(inventory["jobs"]["verify"].get("secrets").is_none());
-    assert!(inventory["jobs"]["release"].get("withheld").is_none());
-    assert!(render(root.path(), true).unwrap().checked);
-}
-
-#[test]
-fn secret_environment_refuses_names_it_could_shadow_and_undeclared_secrets() {
-    let root = repository();
-    for declaration in [
-        "secret_environment = { lowercase = 'ok' }",
-        "secret_environment = { CI_COMMIT_SHA = 'ok' }",
-        "secret_environment = { CCID_ANYTHING = 'ok' }",
-        "secret_environment = { CFRG_STATUS_TOKEN = 'ok' }",
-        "secret_environment = { CFRG_RESOLVER_FORGEJO_TOKEN = 'ok' }",
-        "secret_environment = { RUNNER_TEMP = 'ok' }",
-        "secret_environment = { GOOD_NAME = 'bad name!' }",
-    ] {
-        fs::write(
-            root.path().join(".ci/ccid.toml"),
-            secret_manifest(declaration, ""),
-        )
-        .unwrap();
-        assert!(render(root.path(), false).is_err(), "{declaration}");
-        assert!(!root.path().join(".crow").exists());
-    }
+    // A Forgejo job keeps its push_branches declaration: it runs on push by its events.
     fs::write(
-        root.path().join(".ci/ccid.toml"),
-        secret_manifest("", "secrets = ['NOT_DECLARED']"),
-    )
-    .unwrap();
-    assert!(render(root.path(), false).is_err());
-}
-
-#[test]
-fn resolver_token_secret_preserves_auxiliary_source_variables() {
-    let root = repository();
-    fs::write(
-        root.path().join(".ci/archives.toml"),
-        "schema = 1\n\
-         [archives.shared]\n\
-         revision = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n\
-         archive_variable = 'SHARED_SOURCE_ARCHIVE'\n\
-         digest_variable = 'SHARED_SOURCE_SHA256'\n",
-    )
-    .unwrap();
-
-    fs::write(
-        root.path().join(".ci/ccid.toml"),
-        manifest("verify", "argo"),
+        &config,
+        push_manifest().replace("scheduler='argo'", "scheduler='forgejo'"),
     )
     .unwrap();
     render(root.path(), false).unwrap();
-    let plain = fs::read_to_string(root.path().join(".crow/verify.yaml")).unwrap();
-    assert!(plain.contains("SHARED_SOURCE_ARCHIVE: {default: \"\"}"));
-    assert!(plain.contains("SHARED_SOURCE_SHA256: {default: \"\"}"));
-    assert!(!plain.contains("CFRG_RESOLVER_FORGEJO_TOKEN"));
-
-    let with = manifest("verify", "argo").replace(
-        "[render]",
-        "[render]\nresolver_token_secret = 'forgejo_token'",
-    );
-    fs::write(root.path().join(".ci/ccid.toml"), with).unwrap();
-    render(root.path(), false).unwrap();
-    let keyed = fs::read_to_string(root.path().join(".crow/verify.yaml")).unwrap();
-    assert!(keyed.contains("SHARED_SOURCE_ARCHIVE: {default: \"\"}"));
-    assert!(keyed.contains("SHARED_SOURCE_SHA256: {default: \"\"}"));
-    assert_eq!(keyed.matches("CFRG_RESOLVER_FORGEJO_TOKEN").count(), 1);
-    assert!(keyed.contains("from_secret: \"forgejo_token\""));
-    let status_idx = keyed.find("native-status-pending").unwrap();
-    let job_idx = keyed.find("repository-job").unwrap();
-    assert!(!keyed[status_idx..job_idx].contains("CFRG_RESOLVER_FORGEJO_TOKEN"));
-}
-
-fn rendered_workflow(root: &tempfile::TempDir) -> String {
-    fs::read_to_string(root.path().join(".crow/verify.yaml")).unwrap()
-}
-
-#[test]
-fn status_steps_report_the_verdict_with_verify_gating_by_default() {
-    let root = repository();
-    render(root.path(), false).unwrap();
-    let yaml = rendered_workflow(&root);
-    // The pending step, the job step (which reports its own result) and the
-    // failure step that covers a job that never reached its own report.
-    assert_eq!(yaml.matches("CCID_VERDICT_JOBS: 'verify'").count(), 3);
-    assert_eq!(
-        yaml.matches("\"$CI_TOOL_BINARY\" verdict --commit").count(),
-        2
-    );
-    // Crow 6.4 provides no pipeline status variable to steps.
-    assert!(!yaml.contains("CI_PIPELINE_STATUS"));
-    assert!(!yaml.contains("native-status-complete"));
-    let job = yaml.find("name: repository-job").unwrap();
-    let failure = yaml.find("name: native-status-failure").unwrap();
-    assert!(yaml[job..failure].contains("CCID_STATUS_CONFIG: '${CCID_STATUS_CONFIG:-}'"));
-    assert!(yaml[failure..].contains("- status: [failure]"));
-    assert!(yaml[failure..].contains("--state failure"));
-    assert!(yaml.contains("--gating \"$CCID_VERDICT_JOBS\""));
-    assert!(!yaml.contains("CCID_GATING_JOBS"));
-    // The reporter is verified through the same verified tool, never skipped.
-    assert_eq!(
-        yaml.matches("sha256sum --check --strict").count(),
-        3,
-        "tool check in both status steps and the job step"
-    );
-}
-
-#[test]
-fn a_manifest_declares_which_jobs_gate_and_side_jobs_stay_out() {
-    let root = repository();
-    let config = root.path().join(".ci/ccid.toml");
-    let declared = format!(
-        "{}[verdict]\njobs=['verify','alternate']\n",
-        manifest("verify", "crow")
-    );
-    fs::write(&config, declared).unwrap();
-    render(root.path(), false).unwrap();
-    assert_eq!(
-        rendered_workflow(&root)
-            .matches("CCID_VERDICT_JOBS: 'verify,alternate'")
-            .count(),
-        3
-    );
-    let side_only = format!("{}[verdict]\njobs=['verify']\n", manifest("verify", "crow"));
-    fs::write(&config, side_only).unwrap();
-    render(root.path(), false).unwrap();
-    assert_eq!(
-        rendered_workflow(&root)
-            .matches("CCID_VERDICT_JOBS: 'verify'")
-            .count(),
-        3
-    );
-    assert!(!rendered_workflow(&root).contains("alternate"));
-}
-
-#[test]
-fn verdict_declarations_are_validated_and_absent_gating_posts_no_verdict() {
-    let root = repository();
-    let config = root.path().join(".ci/ccid.toml");
-    for bad in [
-        "[verdict]\njobs=['missing']\n",
-        "[verdict]\njobs=['verify','verify']\n",
-        "[verdict]\njobs=['verify']\nextra=1\n",
-    ] {
-        fs::write(&config, format!("{}{bad}", manifest("verify", "crow"))).unwrap();
-        assert!(render(root.path(), false).is_err(), "{bad}");
-    }
-    let no_verify = manifest("verify", "crow").replace("[jobs.verify]", "[jobs.release]");
-    fs::write(&config, no_verify).unwrap();
-    render(root.path(), false).unwrap();
-    assert_eq!(
-        rendered_workflow(&root)
-            .matches("CCID_VERDICT_JOBS: ''")
-            .count(),
-        3
-    );
+    assert!(!root.path().join(".crow").exists());
 }
 
 fn forgejo_manifest(job_extra: &str) -> String {
     format!(
-        "schema=1\nproject='fixture'\n[render]\ntool_revision='{PIN}'\nallow_crow=true\n\
+        "schema=1\nproject='fixture'\n[render]\ntool_revision='{PIN}'\n\
          [checks.test]\nkind='commands'\ncommands=[['true']]\n\
          [checks.lint]\nkind='commands'\ncommands=[['true']]\n\
          [jobs.verify]\nscheduler='forgejo'\nchecks=['test','lint']\nworkflow='ci'\ncommand=['ccid:run-declared-checks']\n{job_extra}\
@@ -713,7 +225,7 @@ fn forgejo_workflows_filter_paths_only_when_every_job_declares_them() {
 }
 
 #[test]
-fn forgejo_jobs_refuse_crow_only_features_and_unsafe_values() {
+fn forgejo_jobs_refuse_unsafe_values_and_other_schedulers_refuse_forgejo_keys() {
     for extra in [
         "runs_on='heavy label'\n",
         "runs_on='CCID_x'\n",
@@ -724,7 +236,7 @@ fn forgejo_jobs_refuse_crow_only_features_and_unsafe_values() {
         assert!(!root.path().join(".forgejo").exists(), "{extra}");
     }
     // Non-Forgejo jobs cannot carry Forgejo keys.
-    let root = forgejo_repository(&manifest("verify", "crow").replace(
+    let root = forgejo_repository(&manifest("verify", "argo").replace(
         "command=['sh','.ci/run.sh']\n[jobs.alternate]",
         "command=['sh','.ci/run.sh']\nruns_on='heavy'\n[jobs.alternate]",
     ));
@@ -733,9 +245,14 @@ fn forgejo_jobs_refuse_crow_only_features_and_unsafe_values() {
 
 #[test]
 fn switching_a_job_to_forgejo_removes_only_the_owned_crow_adapter() {
-    let root = forgejo_repository(&manifest("verify", "crow"));
-    render(root.path(), false).unwrap();
-    assert!(root.path().join(".crow/verify.yaml").exists());
+    let root = forgejo_repository(&manifest("verify", "argo"));
+    fs::create_dir(root.path().join(".crow")).unwrap();
+    let owned = root.path().join(".crow/verify.yaml");
+    fs::write(
+        &owned,
+        "# Generated by ccid render v1; edit .ci/ccid.toml instead.\nsteps: []\n",
+    )
+    .unwrap();
     fs::write(root.path().join(".crow/handwritten.yaml"), "steps: []\n").unwrap();
     fs::write(root.path().join(".ci/ccid.toml"), forgejo_manifest("")).unwrap();
     let report = render(root.path(), false).unwrap();
@@ -743,7 +260,7 @@ fn switching_a_job_to_forgejo_removes_only_the_owned_crow_adapter() {
         report.removed,
         vec![Path::new(".crow/verify.yaml").to_path_buf()]
     );
-    assert!(!root.path().join(".crow/verify.yaml").exists());
+    assert!(!owned.exists());
     assert!(root.path().join(".crow/handwritten.yaml").exists());
     assert!(root.path().join(".forgejo/workflows/ci.yml").exists());
 }
@@ -786,8 +303,8 @@ fn forgejo_jobs_may_run_a_repository_script_with_the_adapter_contract() {
 fn forgejo_tool_digest_is_validated_and_rendered_for_the_hash_checked_fetch() {
     let digest = "ab".repeat(32);
     let manifest = forgejo_manifest("").replace(
-        &format!("tool_revision='{PIN}'\nallow_crow=true\n"),
-        &format!("tool_revision='{PIN}'\nallow_crow=true\ntool_sha256='{digest}'\n"),
+        &format!("tool_revision='{PIN}'\n"),
+        &format!("tool_revision='{PIN}'\ntool_sha256='{digest}'\n"),
     );
     let root = forgejo_repository(&manifest);
     render(root.path(), false).unwrap();
@@ -796,8 +313,8 @@ fn forgejo_tool_digest_is_validated_and_rendered_for_the_hash_checked_fetch() {
     assert!(text.contains("sha256sum --check --strict"));
     assert!(!text.contains("CCID_TOOL_SHA_LINE"));
     let bad = forgejo_manifest("").replace(
-        &format!("tool_revision='{PIN}'\nallow_crow=true\n"),
-        &format!("tool_revision='{PIN}'\nallow_crow=true\ntool_sha256='XYZ'\n"),
+        &format!("tool_revision='{PIN}'\n"),
+        &format!("tool_revision='{PIN}'\ntool_sha256='XYZ'\n"),
     );
     let root = forgejo_repository(&bad);
     assert!(render(root.path(), false).is_err());
@@ -827,11 +344,11 @@ fn forgejo_jobs_archive_their_flake_inputs_by_default_and_a_job_can_opt_out() {
     assert_eq!(inventory["jobs"]["docs"]["archive_inputs"], true);
 
     // A non-Forgejo job still refuses to declare it.
-    let crow = forgejo_repository(&manifest("verify", "crow").replace(
+    let argo = forgejo_repository(&manifest("verify", "argo").replace(
         "command=['sh','.ci/run.sh']\n[jobs.alternate]",
         "command=['sh','.ci/run.sh']\narchive_inputs=true\n[jobs.alternate]",
     ));
-    assert!(render(crow.path(), false).is_err());
+    assert!(render(argo.path(), false).is_err());
 }
 
 #[test]
@@ -844,22 +361,50 @@ fn forgejo_jobs_export_their_declared_environment_before_the_checks() {
 }
 
 #[test]
-fn crow_is_refused_unless_the_manifest_keeps_it_alive_and_forgejo_and_argo_are_not() {
-    let crow = manifest("verify", "crow").replace("allow_crow=true\n", "");
+fn crow_jobs_are_refused_outright_and_forgejo_is_the_default_scheduler() {
+    // Naming Crow is refused, with what to set instead; nothing is written.
+    let crow = manifest("verify", "crow");
     let root = forgejo_repository(&crow);
     let error = render(root.path(), false).unwrap_err().to_string();
-    assert!(error.contains("Crow is retired"), "{error}");
+    assert!(
+        error.contains("Crow is retired: set scheduler = \"forgejo\""),
+        "{error}"
+    );
     assert!(!root.path().join(".crow").exists());
     assert!(!root.path().join(".ci/jobs.json").exists());
-    // the escape hatch keeps old repositories rendering
-    render(
-        forgejo_repository(&manifest("verify", "crow")).path(),
-        false,
-    )
-    .unwrap();
-    // a Forgejo-only manifest needs no flag
-    let forgejo = forgejo_manifest("").replace("allow_crow=true\n", "");
-    render(forgejo_repository(&forgejo).path(), false).unwrap();
+    // The retired escape hatch is an unknown key now.
+    let hatch = forgejo_manifest("").replace("[render]\n", "[render]\nallow_crow=true\n");
+    let root = forgejo_repository(&hatch);
+    assert!(render(root.path(), false).is_err());
+    // Omitting the key selects Forgejo.
+    let omitted = forgejo_manifest("").replace("scheduler='forgejo'\n", "");
+    let root = forgejo_repository(&omitted);
+    render(root.path(), false).unwrap();
+    let inventory: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.path().join(".ci/jobs.json")).unwrap()).unwrap();
+    assert_eq!(inventory["jobs"]["verify"]["scheduler"], "forgejo");
+    assert!(root.path().join(".forgejo/workflows/ci.yml").exists());
+}
+
+#[test]
+fn the_retired_secret_keys_are_refused_not_ignored() {
+    for key in [
+        "secret_environment={ PUBLISH_TOKEN='publish_token' }",
+        "tool_secret_binary='CI_TOOL_BINARY'",
+        "resolver_token_secret='forgejo_token'",
+    ] {
+        let manifest = forgejo_manifest("").replace("[render]\n", &format!("[render]\n{key}\n"));
+        let root = forgejo_repository(&manifest);
+        let error = render(root.path(), false).unwrap_err().to_string();
+        let name = key.split('=').next().unwrap();
+        assert!(error.contains(name), "{key}: {error}");
+        assert!(!root.path().join(".ci/jobs.json").exists(), "{key}");
+        assert!(!root.path().join(".forgejo").exists(), "{key}");
+    }
+    // The job-level list that named them is refused too.
+    let manifest = forgejo_manifest("secrets=['PUBLISH_TOKEN']\n");
+    let root = forgejo_repository(&manifest);
+    assert!(render(root.path(), false).is_err());
 }
 
 #[cfg(unix)]
@@ -970,11 +515,11 @@ fn forgejo_siblings_are_declared_validated_and_staged_at_their_revisions() {
         let repository = forgejo_repository(&forgejo_manifest(bad));
         assert!(render(repository.path(), false).is_err(), "{bad}");
     }
-    let crow = forgejo_repository(&manifest("verify", "crow").replace(
+    let argo = forgejo_repository(&manifest("verify", "argo").replace(
         "command=['sh','.ci/run.sh']\n[jobs.alternate]",
         "command=['sh','.ci/run.sh']\nsiblings={cdate='main'}\n[jobs.alternate]",
     ));
-    assert!(render(crow.path(), false).is_err());
+    assert!(render(argo.path(), false).is_err());
 }
 
 #[cfg(unix)]

@@ -1,7 +1,7 @@
 # ccid
 
-Reusable check commands and a release flow, run as Forgejo Actions jobs (or
-through Crow or Argo adapters) on existing build workers.
+Reusable check commands and a release flow, run as Forgejo Actions jobs on
+existing build workers.
 Repository manifests share the
 same Cargo, Nix, JavaScript, source-verification, cache, deadline and resource
 rules across providers. The ccid check executor does not install tools, host a service, schedule
@@ -30,8 +30,9 @@ The checked Linux binary is built once per source revision and reused by schedul
 adapters.
 Scheduler adapters own submission and status; ccid owns verification, check
 execution, resource admission and receipts. A job's `scheduler` is `forgejo`
-(Forgejo Actions, the scheduler this repository's own manifest uses), `crow` (the
-default when the key is omitted) or `argo`.
+(Forgejo Actions, the default when the key is omitted and the scheduler this
+repository's own manifest uses) or `argo`. Crow is retired: `scheduler = "crow"`
+is refused with a message that says to set `forgejo`.
 
 ```sh
 ccid check --repo /path/to/repository --check native
@@ -142,14 +143,14 @@ under their own `ccid/<job>` contexts. See [docs/commit-verdict.md](docs/commit-
 
 ## Scheduler selection
 
-Jobs group existing checks and select their scheduler: `forgejo`, `crow` (the default
-when the key is omitted) or `argo`. Argo can also be selected for one invocation. The
-Crow and Argo adapters receive the same check selection and repository-owned entrypoint
-(a `forgejo` job is rendered as a Forgejo Actions workflow, see [the CI surface](docs/surface.md)):
+Jobs group existing checks and select their scheduler: `forgejo` (the default when the
+key is omitted) or `argo`. Argo can also be selected for one invocation. Both receive
+the same check selection and repository-owned entrypoint (a `forgejo` job is rendered
+as a Forgejo Actions workflow, see [the CI surface](docs/surface.md)):
 
 ```toml
 [jobs.verify]
-scheduler = "crow"
+scheduler = "forgejo"
 checks = ["test", "build"]
 workflow = "verify"
 command = ["bash", ".ci/run.sh"]
@@ -160,13 +161,13 @@ ccid job --job verify
 ccid job --job verify --scheduler argo
 ```
 
-The command emits a validated JSON plan. Submission adapters stage the exact
-source/tool inputs and dispatch the plan: `workflow` identifies the Crow
+The command emits a validated JSON plan. Scheduler adapters stage the exact
+source/tool inputs and dispatch the plan: `workflow` identifies the Forgejo
 workflow, and `command` is the same entrypoint used by its Argo counterpart.
 This explicit choice does not retry failures on another scheduler or duplicate
 active work. Queue-aware automatic selection remains a separate policy.
 
-`ccid render` generates the manual Crow adapter and shared job inventory from
+`ccid render` generates the shared job inventory and Forgejo workflows from
 these definitions; `ccid render --check` detects drift without writing files.
 See [adapter rendering](docs/rendering.md) for the tool pin and staging contract.
 This repository declares, among others, `verify` for its full checks and `compile` for a narrow
@@ -219,7 +220,7 @@ cannot precede `-run`. Unchanged executables can
 be reused and do not prove a new linker executed; measure a changed leaf for
 linker comparisons. No linker is installed and no cache is deleted.
 
-The explicit Crow-only `cargo-resolve` command produces a reviewable dependency
+The explicit scheduler-lane-only `cargo-resolve` command produces a reviewable dependency
 candidate without changing the checked source worktree:
 
 ```sh
@@ -233,9 +234,9 @@ to validate the candidate before it is accepted:
 CCID_RESOLVE_CARGO=1 ccid cargo-resolve --repo . --output-dir /tmp/ccid-cargo-resolution --check linux
 ```
 
-The command requires Crow's `CI_REPOSITORY_URL`, `CI_COMMIT_SHA`, and an
-inherited `CARGO_HOME` and Crow's verified `SOURCE_ARCHIVE`/`SOURCE_SHA256`.
-It verifies and re-extracts that archive into Crow's isolated temporary source
+The command requires the job's `CI_REPOSITORY_URL`, `CI_COMMIT_SHA`, and an
+inherited `CARGO_HOME` and the job's verified `SOURCE_ARCHIVE`/`SOURCE_SHA256`.
+It verifies and re-extracts that archive into the job's isolated temporary source
 tree, preserving every committed Cargo target and path dependency. It runs
 `cargo metadata --locked` and `cargo update` with Cargo's registry access
 explicitly online under the normal admission, deadline, and owned
@@ -255,22 +256,13 @@ The workflow that consumes a candidate must publish that exact snapshot,
 preserving one resolved lock identity.
 
 For an initial lock or a manifest change that makes the old lock unusable,
-explicitly pass `--generate-lockfile` (Crow variable
+explicitly pass `--generate-lockfile` (job variable
 `RESOLVE_GENERATE_LOCKFILE=1`). This runs `cargo generate-lockfile` followed by
 locked metadata and any selected checks in the same isolated, supervised lane.
 The committed manifests define the new graph; no compatibility comparison with
 an incoherent baseline is claimed. The receipt records this mode, the original
 lock when present, both digests and the verified source archive. Ordinary refresh
 still requires coherent locked metadata and rejects direct compatibility breaks.
-
-The manual `resolve` lane may resolve another committed public Cargo consumer
-by supplying all four target inputs together: `RESOLVE_SOURCE_ARCHIVE`,
-`RESOLVE_SOURCE_SHA256`, `RESOLVE_SOURCE_COMMIT`, and
-`RESOLVE_REPOSITORY_URL`. Supplying only some of them fails closed; supplying
-none resolves the workflow's own source. The lane reuses a verified ccid
-binary/receipt for its exact core revision and bootstraps it only when absent.
-The candidate and receipt are written below the configured `CARGO_HOME`
-artifact root under the target commit.
 
 Nix modes are `native`, `named`, `eval`, `list`, and `all-systems`. Every mode
 first verifies a nonempty native check inventory. `eval` evaluates all systems

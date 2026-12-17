@@ -130,13 +130,18 @@ fn schema_three_refuses_what_it_no_longer_has() {
         ),
         (
             "crow job",
-            format!("{base}\n[jobs.old]\nchecks = [\"test\"]\nworkflow = \"old\"\ncommand = [\"true\"]\n"),
+            format!("{base}\n[jobs.old]\nscheduler = \"crow\"\nchecks = [\"test\"]\nworkflow = \"old\"\ncommand = [\"true\"]\n"),
+            "Crow is retired",
+        ),
+        (
+            "argo job",
+            format!("{base}\n[jobs.old]\nscheduler = \"argo\"\nchecks = [\"test\"]\nworkflow = \"old\"\ncommand = [\"true\"]\n"),
             "runs Forgejo jobs only",
         ),
         (
             "allow_crow",
             base.replace("render_schema = 3", "render_schema = 3\nallow_crow = true"),
-            "remove [render].allow_crow",
+            "unknown field `allow_crow`",
         ),
         (
             "own pin",

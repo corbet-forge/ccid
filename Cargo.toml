@@ -4,7 +4,7 @@ default-run = "ccid"
 version = "0.1.0"
 edition = "2021"
 license-file = "LICENSE.md"
-description = "Shared check commands invoked by Crow"
+description = "Shared check commands and repository jobs"
 repository = "https://git.corbet.ch/corbet-forge/ccid"
 
 [features]

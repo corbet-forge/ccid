@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Crow is retired from ccid. Removed: the `crow-ci` subcommand and the `ci-job`
+  subcommand with the whole `submission` module behind them (the Crow API client,
+  `submission.json` and `--submission-config`), the `adapters/crow.yaml` validation
+  file and the `.crow/` workflows, the Crow push-adapter and push-consumer
+  templates, and the `[render]` keys `allow_crow`, `tool_secret_binary`,
+  `tool_secret_binary_sha256` and `resolver_token_secret`. `ci-job` located the
+  pinned tool in the rendered Crow workflows, which ccid no longer writes.
+  A job with `scheduler = "crow"` is refused outright ("Crow is retired: set
+  scheduler = \"forgejo\""), as are `push_branches` on a non-Forgejo job and
+  `[push_consumer]`; jobs that carry `secrets` are refused too, since only Crow
+  projected them. `scheduler` now defaults to `forgejo` (it was `crow`).
+  `ccid render` still removes generated Crow adapters that earlier renders wrote
+  and leaves hand-written ones alone; `ccid surface plan` still drops a retired
+  `allow_crow` key when it moves a manifest to `render_schema = 3`.
+  `adapters/registry_publish.py` verifies a preparation receipt's tool revision
+  against `[render].tool_revision` in `.ci/ccid.toml` (a repository with no
+  `render_schema`); a source with no manifest, or one on `render_schema` 2 or 3
+  (which pins no tool), fails with a message. Receipts prepared under Crow that
+  carry only a Crow `ccid.yaml` can no longer be verified. A malformed
+  `.ci/archives.toml` or `.ci/live-inputs.toml` no longer fails `ccid render`
+  (the Crow adapters read them); the Tor jobs still read them.
 - Forgejo jobs can declare read-only ssh fetch keys with a job-level
   `fetch_keys = ["READ_KEY"]` and a top-level `known_hosts = ["[git.example.test]:2222 ssh-rsa ..."]`
   list. Each name is an Actions secret holding the base64 of an OpenSSH

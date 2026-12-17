@@ -1,6 +1,6 @@
 # One verdict per commit
 
-Crow posts one commit status per workflow (`ci/crow/manual/repository-jobs`).
+Forgejo Actions posts one commit status per workflow run (formerly Crow's `ci/crow/manual/repository-jobs`).
 Every repository job shares that workflow, so a failed side job (release,
 publish) overwrites the result of the checks that gate landing, and a landing
 procedure that waits on the forge status cannot tell the verdict from the side
@@ -13,7 +13,7 @@ talks to a forge itself):
 | `ccid/verdict` | The commit's aggregated verdict. `success` only when every gating job has succeeded for this exact commit, `failure` as soon as one failed, `pending` otherwise | yes |
 | `ccid/<job>` | The result of that job alone (`ccid/verify`, `ccid/release`, `ccid/publish`, ...) | no |
 
-Crow's native `ci/crow/*` context stays as it is and must not be used as the
+The scheduler's own status context stays as it is and must not be used as the
 landing gate once a repository reports the verdict.
 
 ## Declaring the gating jobs
@@ -38,7 +38,7 @@ reporting (`CCID_STATUS_CONFIG`; unconfigured adapters behave as before):
   `"$CI_TOOL_BINARY" verdict --commit SHA --job JOB --gating A,B --state pending ...`
   before the job;
 * `execute-job` itself posts the terminal state from the exit status of the job it
-  supervised (`success`, otherwise `failure`), through the same command. Crow 6.4
+  supervised (`success`, otherwise `failure`), through the same command. The scheduler
   provides no pipeline-status variable to steps, so the result never travels
   through the scheduler, and the reporter's credentials stay with the supervising
   process: checks never see them;
@@ -59,14 +59,13 @@ missing verdict is visible: a green job whose terminal report failed ends red.
 
 ## Rolling it out
 
-1. Provision the status reporter on the Crow agent (`CCID_STATUS_BINARY`,
+1. Provision the status reporter on the runner (`CCID_STATUS_BINARY`,
    `CCID_STATUS_BINARY_SHA256`, `CCID_STATUS_CONFIG`, `CFRG_STATUS_STATE_DIR` on
    persistent storage) as declared infrastructure. The switch itself,
-   `CCID_STATUS_CONFIG`, is read by Crow from the server's pipeline environment,
-   substituted into the rendered workflow and handed to the job step.
+   `CCID_STATUS_CONFIG`, is read from the runner's environment and handed to the job step.
 2. Move the repository's adapter pin to a ccid revision that contains
    `ccid verdict` and run `ccid render`.
-3. Only then change the repository's land policy `contexts` from `ci/crow/*` to
+3. Only then change the repository's land policy `contexts` from the old `ci/crow/*` context to
    `ccid/verdict`. Doing it earlier would make landing wait for a context that
    nothing posts.
 

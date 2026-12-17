@@ -19,56 +19,49 @@ ccid render --repo .
 ccid render --repo . --check
 ```
 
-`scheduler` defaults to `crow`; set `scheduler = "argo"` on an individual job
+`scheduler` defaults to `forgejo`; set `scheduler = "argo"` on an individual job
 to select Argo. The generated `.ci/jobs.json` inventory retains each validated
 job's scheduler, command, exact check selection, tool pin and manifest digest.
 It contains no credentials, machine paths, timestamps or mutable branch pins.
 The committed manifest remains authoritative.
 
-The renderer emits one `.crow/<workflow>.yaml` per distinct workflow name.
-Jobs may share a workflow. Each adapter accepts the staged `CCID_JOB_REQUEST`,
-verifies the supplied tool's binary digest and source revision, and invokes
-`ccid execute-job` with Crow's expected source commit. The request carries the
-source archive and Git bundle with their hashes. `execute-job` validates those
-inputs and selects the declared command and checks from the verified source.
+The manual Crow adapter is retired: `ccid render` no longer emits a Crow
+workflow, and obsolete generated adapters are removed on the next render. The repository inventory still records each validated job's scheduler,
+command, exact check selection, tool pin and manifest digest. Argo continues to
+use the installed shared job WorkflowTemplate through its existing dispatcher;
+the repository inventory does not create a Kubernetes template. Forgejo Actions
+jobs render to `.forgejo/workflows/<workflow>.yml`; see below.
 
-The Crow adapter requires the existing local worker contract: provisioned
-shell, Git, checksum tools, accessible staged files and the verified ccid
-binary. The dispatcher must supply the request and tool variables. Generation
-does not build tools, stage sources, submit jobs or provision a service.
-Argo continues to use the installed shared job WorkflowTemplate through its
-existing dispatcher; the repository inventory does not create a Kubernetes
-template. Native forge push/PR dispatch and result reporting are separate
-integration work and are not supplied by these manual adapters.
+## Secrets
 
-## Secret environment
-
-A job that needs a credential (for example a release token) declares it in two
-places. `[render].secret_environment` maps an environment variable to the name of
-a Crow repository secret; the renderer adds one `from_secret` reference per entry
-to the `repository-job` step, never to a status step, and never a value. A job
-lists the variables it may see in its own `secrets`:
+A manifest declares no secret projection: `[render].secret_environment`, the job-level `secrets`
+list, `tool_secret_binary`, `tool_secret_binary_sha256` and `resolver_token_secret` belonged to the
+retired Crow adapters, and `ccid render` refuses each of them as an unknown key. What remains is
+`fetch_keys`: a Forgejo job names the Actions secrets that hold read-only ssh deploy keys, and the
+renderer adds one `CCID_FETCH_KEY_<NAME>: ${{ secrets.<NAME> }}` reference per name to the
+`ccid job-run` step of that job, never a value:
 
 ```toml
-[render]
-tool_revision = "1234567890abcdef1234567890abcdef12345678"
-secret_environment = { PUBLISH_TOKEN = "publish_token" }
+known_hosts = ["[git.example.test]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]
 
-[jobs.release]
-checks = ["publish"]
-workflow = "repository-jobs"
-command = ["bash", ".ci/run.sh"]
-secrets = ["PUBLISH_TOKEN"]
+[render]
+render_schema = 2
+
+[checks.test]
+kind = "commands"
+commands = [["true"]]
+
+[jobs.verify]
+scheduler = "forgejo"
+checks = ["test"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]
+fetch_keys = ["READ_KEY"]
 ```
 
-`execute-job` strips every declared variable a job does not list, so `verify`
-and every other job on the same workflow never see the value. Names are plain
-uppercase identifiers that cannot shadow scheduler, reporter or resolver
-variables (`CI_*`, `CCID_*`, `CFRG_STATUS_*`, `CFRG_RESOLVER_*` and the reserved
-job keys), a job's own `environment` may not set a declared variable, and a job
-with `secrets` must run on Crow. The inventory records each job's `secrets`. The
-Crow secret itself, restricted to the manual event, is provisioned by the
-operator; ccid never distributes tokens.
+See "Read-only fetch keys and known_hosts" below. A credential for any other purpose (a release or
+publish token) belongs to a hand-written workflow or the central release flow, never to the
+manifest; ccid never distributes tokens.
 
 ## The one check-shell
 
@@ -184,8 +177,7 @@ triple), and cache endpoints arrive through the runner environment. A missing or
 mismatched tool fails the job; a check never installs a tool. The shim of a central (`render_schema` 2 and 3) workflow checks the sha256 of the binary against the channel entry before every run, a copy that is already on the runner included: a runner's own tool cache is a place other jobs can write, so a digest checked only at download proves nothing about the file that runs later. An entry without a sha256 is refused. Both fetches of the step (the channel file, the tool) run `curl -q`: no `~/.curlrc`, a file every job of the runner can write, can fail the channel fetch over to the last copy of the channel or read the token.
 
 The digest is only as good as the entry: when the forge does not answer, the entry comes from the runner's last copy of the channel, a file the jobs can write, and a job running at the same time under the same account is not covered (it could replace the file between the check and the start, and can read the other job's environment anyway). A runner that must exclude both keeps its tools in a root only it writes and gives each job its own account. Jobs of one
-workflow must agree on `events`. Forgejo jobs take no `secrets` (the Crow
-repository-secret projection), environment or refresh scope; a Forgejo job
+workflow must agree on `events`. Forgejo jobs take no refresh scope; a Forgejo job
 that needs a read-only ssh key declares `fetch_keys` instead. Switching a job
 from Crow removes the owned Crow adapter.
 
@@ -228,7 +220,7 @@ OpenSSH **read-only deploy key**. Names are plain uppercase tokens (letters,
 digits, underscore, following the plain-token rules) and must not start with
 `CCID`, `GITHUB`, `FORGEJO` or `GITEA`. Render adds only the step environment
 `CCID_FETCH_KEY_<NAME>: ${{ secrets.<NAME> }}` to the job that declared it.
-`fetch_keys` is Forgejo-only: Crow, Argo and remote jobs refuse it, as do
+`fetch_keys` is Forgejo-only: Argo and remote jobs refuse it, as do
 `secrets` on Forgejo. Jobs without `fetch_keys` render byte-for-byte as
 before. Pinned `render_schema = 1` has no `ccid job-run` shim and refuses
 `fetch_keys`; use `render_schema` 2 or 3.
@@ -279,11 +271,11 @@ or with `CARGO_NET_GIT_FETCH_WITH_CLI=true`.
 
 ## Crow is retired
 
-From this renderer on, `ccid render` refuses jobs that still select Crow (the default
-`scheduler`), Crow push adapters and `[push_consumer.*]` fan-out: set
-`scheduler = "forgejo"` on the job. `[render] allow_crow = true` keeps the old rendering for a
-repository that has not moved yet; it is the only way to render a Crow adapter and is meant to
-disappear. Argo jobs are untouched. There is no Forgejo equivalent of `push_consumer` yet.
+`ccid render` refuses a job with `scheduler = "crow"`: Crow is retired, set `scheduler = "forgejo"`
+(the default when the key is omitted). It also refuses `push_branches` on a non-Forgejo job and
+`[push_consumer.*]` fan-out, whose push adapters were Crow workflows; there is no Forgejo equivalent
+of `push_consumer` yet. Generated Crow adapters that earlier renders wrote are removed as obsolete;
+hand-written ones are left alone. Argo jobs are untouched.
 
 ## Remote providers (retired)
 

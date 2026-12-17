@@ -166,7 +166,6 @@ pub(crate) fn job_plan(
         push_branches: Vec::new(),
         refresh: None,
         environment: BTreeMap::new(),
-        secrets: Vec::new(),
         fetch_keys: Vec::new(),
         known_hosts: Vec::new(),
         runs_on: Some(label.to_owned()),
@@ -177,7 +176,6 @@ pub(crate) fn job_plan(
         provider: None,
         platform: None,
         timeout_minutes: None,
-        withheld: Vec::new(),
         runtime,
     }))
 }

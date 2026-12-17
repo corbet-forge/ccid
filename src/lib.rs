@@ -76,7 +76,6 @@ impl serde::Serialize for HistoryMode {
 pub const DEV_PROFILE: &str = include_str!("../profiles/dev.toml");
 pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-pub mod submission;
 pub type Environment = BTreeMap<OsString, OsString>;
 
 mod admission;
@@ -214,14 +213,14 @@ struct Manifest {
     /// manifest because this struct ignores unknown fields.
     #[serde(default)]
     check_shell: Option<render::CheckShell>,
-    /// Dependency push fan-out declarations, keyed by local name. Each entry
-    /// renders a push adapter in THIS repository that runs the consumer's
-    /// repository-owned job with this event commit pinned as expected.
+    /// Retired Crow push fan-out declarations, keyed by local name. Still parsed so that
+    /// render refuses them with a message that names the retirement.
     #[serde(default)]
     push_consumer: BTreeMap<String, render::PushConsumer>,
-    /// Canonical forge URL of this repository, used to bake self push
-    /// adapters. Optional; push adapter rendering requires it.
+    /// Canonical forge URL of this repository. Accepted for manifests written when the Crow
+    /// push adapters baked it; nothing reads it any more.
     #[serde(default)]
+    #[allow(dead_code)]
     repository: Option<String>,
     /// How the dependencies are kept safe, for the rendered security text (R47): `dependencies` is
     /// `renovate` (the default), `cargo-deny` or `none`. An older ccid refuses the key.
