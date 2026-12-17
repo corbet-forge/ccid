@@ -552,7 +552,7 @@ const FETCH_ROUNDS: u64 = 6;
 /// Check out the exact commit in `dir` (initialising it), with Git LFS content when the repository tracks files with LFS.
 pub fn checkout(dir: &Path, options: &Options, token: &str, pace: &Pace) -> Result<()> {
     checkout_tree(dir, options, token, pace)?;
-    checkout_submodules(dir, token, pace)
+    checkout_submodules(dir, token, None, pace)
 }
 
 /// [`checkout`] without the submodules: the tree, LFS content and the clean. `run` reads the job's plan from it before any submodule is cloned.
@@ -635,30 +635,39 @@ pub fn checkout_tree(dir: &Path, options: &Options, token: &str, pace: &Pace) ->
     Ok(())
 }
 
-/// The commit's submodules, shallow, with the job token for the forge's own URLs; after the tree's checkout and clean (which would remove them). A job declares `submodules = false` when its
-/// checks never read them (the plan is read from the checked-out tree first, so the declaration is known before any submodule is cloned).
-pub fn checkout_submodules(dir: &Path, token: &str, pace: &Pace) -> Result<()> {
+/// The commit's submodules, shallow, with the job token for the forge's own URLs and the job's prepared fetch keys
+/// (`GIT_SSH_COMMAND`) for ssh URLs; after the tree's checkout and clean (which would remove them). A job declares
+/// `submodules = false` when its checks never read them (the plan is read from the checked-out tree first, so the
+/// declaration is known before any submodule is cloned).
+pub fn checkout_submodules(
+    dir: &Path,
+    token: &str,
+    fetch_ssh_command: Option<&str>,
+    pace: &Pace,
+) -> Result<()> {
     if dir.join(".gitmodules").is_file() {
         let header = format!("http.extraHeader=Authorization: token {token}");
-        run_ok(
-            // The runner's near-copy rewrite (a file URL) is for the checkout itself; submodules come from the forge.
-            git(pace, dir)
-                .env("GIT_LFS_SKIP_SMUDGE", "1")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                .env("GIT_CONFIG_COUNT", "0")
-                .args([
-                    "-c",
-                    &header,
-                    "submodule",
-                    "update",
-                    "--init",
-                    "--recursive",
-                    "--depth",
-                    "1",
-                    "--quiet",
-                ]),
-            "git submodule update",
-        )?;
+        // The runner's near-copy rewrite (a file URL) is for the checkout itself; submodules come from the forge.
+        let mut command = git(pace, dir);
+        command
+            .env("GIT_LFS_SKIP_SMUDGE", "1")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_COUNT", "0");
+        if let Some(ssh) = fetch_ssh_command {
+            command.env("GIT_SSH_COMMAND", ssh);
+        }
+        command.args([
+            "-c",
+            &header,
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+            "--depth",
+            "1",
+            "--quiet",
+        ]);
+        run_ok(&mut command, "git submodule update")?;
     }
     Ok(())
 }
@@ -947,6 +956,28 @@ fn prepare_fetch_keys(
     Ok(Some(command))
 }
 
+/// Prepare the job's declared fetch keys once: refuse a pre-set `GIT_SSH_COMMAND`
+/// and decode every secret before the submodule checkout and the job command reuse
+/// the same files and command. `None` for a job without `fetch_keys`.
+fn prepare_job_fetch_keys(plan: &jobs::Plan) -> Result<Option<String>> {
+    if plan.fetch_keys.is_empty() {
+        return Ok(None);
+    }
+    if plan
+        .environment
+        .get("GIT_SSH_COMMAND")
+        .is_some_and(|value| !value.is_empty())
+        || std::env::var_os("GIT_SSH_COMMAND").is_some_and(|value| !value.is_empty())
+    {
+        return Err(failure(
+            "GIT_SSH_COMMAND is already set; refusing to override it for fetch_keys",
+        ));
+    }
+    prepare_fetch_keys(plan, &fetch_key_temp_base(), &|name| {
+        std::env::var(name).ok()
+    })
+}
+
 /// The read credential for staging siblings in a `--local` run: `CCID_FORGE_TOKEN` when set, else what `git credential fill`
 /// answers for the forge host without prompting (the helper the workstation already uses for it).
 #[cfg(unix)]
@@ -1103,6 +1134,7 @@ pub fn run(options: &Options, pace: &Pace) -> Result<ExitCode> {
         } else {
             Some((local_read_token(&options.server_url, pace)?, source.clone()))
         };
+        let fetch_command = prepare_job_fetch_keys(&plan)?;
         return execute_job(
             options,
             &exe,
@@ -1110,6 +1142,7 @@ pub fn run(options: &Options, pace: &Pace) -> Result<ExitCode> {
             staged
                 .as_ref()
                 .map(|(token, dir)| (token.as_str(), dir.as_path())),
+            fetch_command,
             pace,
         );
     }
@@ -1184,8 +1217,9 @@ pub fn run(options: &Options, pace: &Pace) -> Result<ExitCode> {
             return Err(error);
         }
     };
+    let fetch_command = prepare_job_fetch_keys(&plan)?;
     if plan.submodules {
-        checkout_submodules(&dir, &token, pace)?;
+        checkout_submodules(&dir, &token, fetch_command.as_deref(), pace)?;
     }
     if plan.history {
         // A check that reads git history (push range, signatures) gets history, not the depth-1 checkout: only the commits
@@ -1195,7 +1229,14 @@ pub fn run(options: &Options, pace: &Pace) -> Result<ExitCode> {
             None => fetch_depth(&dir, &options.sha, &token, pace, "2147483647")?,
         }
     }
-    execute_job(options, &exe, plan, Some((&token, &dir)), pace)
+    execute_job(
+        options,
+        &exe,
+        plan,
+        Some((&token, &dir)),
+        fetch_command,
+        pace,
+    )
 }
 
 /// Run the declared job command after the source is staged. One definition for the scheduler
@@ -1205,6 +1246,7 @@ fn execute_job(
     exe: &Path,
     plan: jobs::Plan,
     push: Option<(&str, &Path)>,
+    fetch_command: Option<String>,
     pace: &Pace,
 ) -> Result<ExitCode> {
     use std::os::unix::process::CommandExt;
@@ -1226,31 +1268,6 @@ fn execute_job(
         let (root, revisions) = stage_siblings(dir, &plan.siblings, options, token, pace)?;
         extra.insert("CCID_SIBLINGS_DIR".into(), root.display().to_string());
         extra.insert("CCID_SIBLINGS_REVISIONS".into(), revisions);
-    }
-    // Fail fast on missing fetch-key secrets (a fork pull request or an unset
-    // organisation secret) and on a pre-set GIT_SSH_COMMAND, before any other work.
-    if !plan.fetch_keys.is_empty() {
-        if extra
-            .get("GIT_SSH_COMMAND")
-            .is_some_and(|value| !value.is_empty())
-            || std::env::var_os("GIT_SSH_COMMAND").is_some_and(|value| !value.is_empty())
-        {
-            return Err(failure(
-                "GIT_SSH_COMMAND is already set; refusing to override it for fetch_keys",
-            ));
-        }
-        for name in &plan.fetch_keys {
-            let variable = format!("CCID_FETCH_KEY_{name}");
-            if std::env::var(&variable)
-                .map(|value| value.trim().is_empty())
-                .unwrap_or(true)
-            {
-                return Err(failure(format!(
-                    "Job {} declares fetch key secret {name}, but {variable} is missing or empty",
-                    plan.job
-                )));
-            }
-        }
     }
     // The generated adapters must be the ones this binary renders (a stale render fails here, with the fix named).
     // (or by the channel's previous release: a channel bump must not turn every repository red, see render_previous.rs)
@@ -1293,24 +1310,8 @@ fn execute_job(
         }
         None => None,
     };
-    // Read-only ssh fetch keys declared by the job: decode the Actions secrets
-    // into private files and point Git at them for this command only.
-    let fetch_command = if plan.fetch_keys.is_empty() {
-        None
-    } else {
-        if extra
-            .get("GIT_SSH_COMMAND")
-            .is_some_and(|value| !value.is_empty())
-            || std::env::var_os("GIT_SSH_COMMAND").is_some_and(|value| !value.is_empty())
-        {
-            return Err(failure(
-                "GIT_SSH_COMMAND is already set; refusing to override it for fetch_keys",
-            ));
-        }
-        prepare_fetch_keys(&plan, &fetch_key_temp_base(), &|name| {
-            std::env::var(name).ok()
-        })?
-    };
+    // Read-only ssh fetch keys declared by the job were prepared once before the
+    // submodule checkout; the job command reuses the same files and command.
     if let Some(command) = fetch_command {
         extra.insert("GIT_SSH_COMMAND".into(), command);
     }
@@ -2270,6 +2271,187 @@ mod tests {
         assert!(error.contains("READ_KEY"), "{error}");
         assert!(!error.contains("secret-material"), "{error}");
         assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn submodule_update_uses_the_prepared_fetch_keys_only_when_declared() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let log = dir.path().join("log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s|%s\\n' \"${{GIT_SSH_COMMAND-}}\" \"$*\" >> {}\nexit 0\n",
+            log.display()
+        );
+        write_stub(&bin.join("git"), &script);
+        let work = dir.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join(".gitmodules"), "").unwrap();
+        let mut pace = quick();
+        pace.git = bin.join("git").into();
+
+        let (_repo, plan) = fetch_key_plan();
+        let base = tempfile::tempdir().unwrap();
+        let values = BTreeMap::from([
+            (
+                "CCID_FETCH_KEY_READ_KEY".to_owned(),
+                "dGVzdC1rZXktMQ==".to_owned(),
+            ),
+            (
+                "CCID_FETCH_KEY_OTHER_KEY".to_owned(),
+                "dGVzdC1rZXktMg==".to_owned(),
+            ),
+        ]);
+        let command = prepare_fetch_keys(&plan, base.path(), &|name| values.get(name).cloned())
+            .unwrap()
+            .expect("a fetch command");
+        checkout_submodules(&work, "tok", Some(&command), &pace).unwrap();
+
+        let arguments = "-c http.extraHeader=Authorization: token tok submodule update --init --recursive --depth 1 --quiet";
+        checkout_submodules(&work, "tok", None, &pace).unwrap();
+        let calls: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0], format!("{command}|{arguments}"));
+        let inherited = std::env::var("GIT_SSH_COMMAND").unwrap_or_default();
+        assert_eq!(
+            calls[1],
+            format!("{inherited}|{arguments}"),
+            "without fetch_keys the submodule update keeps the environment it had"
+        );
+
+        let (_repo, no_keys) = {
+            let root = tempfile::tempdir().unwrap();
+            fs::write(
+                root.path().join("ci.toml"),
+                "schema = 1\nproject = 'demo'\n\
+                 [checks.test]\nkind = 'commands'\ncommands = [['true']]\n\
+                 [jobs.verify]\nscheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\n\
+                 command = ['ccid:run-declared-checks']\n",
+            )
+            .unwrap();
+            let plan = jobs::plan(root.path(), Path::new("ci.toml"), "verify", None).unwrap();
+            (root, plan)
+        };
+        assert_eq!(prepare_job_fetch_keys(&no_keys).unwrap(), None);
+    }
+
+    /// Real Git fetches an ssh submodule through the prepared `GIT_SSH_COMMAND`: the
+    /// command replaces `ssh` with a script that serves the local repository, so the
+    /// test checks that Git actually routes the submodule through the keys and strict
+    /// host-key options.
+    #[cfg(unix)]
+    #[test]
+    fn git_fetches_an_ssh_submodule_through_the_prepared_fetch_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let run = |dir: &Path, args: &[&str]| -> String {
+            let output = Command::new("git")
+                .current_dir(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        let sub = root.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        run(&sub, &["init", "--quiet", "-b", "main"]);
+        fs::write(sub.join("sub.txt"), "submodule content\n").unwrap();
+        run(&sub, &["add", "sub.txt"]);
+        run(&sub, &["commit", "--quiet", "-m", "sub"]);
+        let sub_sha = run(&sub, &["rev-parse", "HEAD"]);
+        let bare = root.path().join("owner/sub.git");
+        fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        run(
+            root.path(),
+            &["init", "--quiet", "--bare", bare.to_str().unwrap()],
+        );
+        run(&sub, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
+
+        let main = root.path().join("main");
+        fs::create_dir_all(&main).unwrap();
+        run(&main, &["init", "--quiet", "-b", "main"]);
+        fs::write(
+            main.join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ssh://git@git.example.test:2222/owner/sub.git\n",
+        )
+        .unwrap();
+        run(
+            &main,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sub_sha},sub"),
+            ],
+        );
+        run(&main, &["add", ".gitmodules"]);
+        run(&main, &["commit", "--quiet", "-m", "main"]);
+
+        let fake_bin = root.path().join("fake-bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let ssh_log = root.path().join("ssh.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 -o|-i|-p) shift 2 ;;\n\
+                 -*) shift ;;\n\
+                 git-upload-pack|git-upload-archive) shift; break ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             exec git-upload-pack {}\n",
+            ssh_log.display(),
+            shell_quote_path(&bare)
+        );
+        write_stub(&fake_bin.join("ssh"), &script);
+        let git_wrapper = root.path().join("git-wrapper");
+        let wrapper_script = format!(
+            "#!/bin/sh\nPATH={}:$PATH\nexport PATH\nexport GIT_CONFIG_GLOBAL=/dev/null\nexport GIT_CONFIG_NOSYSTEM=1\nexec git \"$@\"\n",
+            shell_quote_path(&fake_bin)
+        );
+        write_stub(&git_wrapper, &wrapper_script);
+        let mut pace = quick();
+        pace.git = git_wrapper.into();
+
+        let (_repo, plan) = fetch_key_plan();
+        let key_base = tempfile::tempdir().unwrap();
+        let values = BTreeMap::from([
+            (
+                "CCID_FETCH_KEY_READ_KEY".to_owned(),
+                "dGVzdC1rZXktMQ==".to_owned(),
+            ),
+            (
+                "CCID_FETCH_KEY_OTHER_KEY".to_owned(),
+                "dGVzdC1rZXktMg==".to_owned(),
+            ),
+        ]);
+        let command = prepare_fetch_keys(&plan, key_base.path(), &|name| values.get(name).cloned())
+            .unwrap()
+            .expect("a fetch command");
+        checkout_submodules(&main, "tok", Some(&command), &pace).unwrap();
+        assert_eq!(
+            fs::read_to_string(main.join("sub/sub.txt")).unwrap(),
+            "submodule content\n"
+        );
+        let ssh_call = fs::read_to_string(&ssh_log).unwrap();
+        assert!(
+            ssh_call.contains("-o StrictHostKeyChecking=yes"),
+            "{ssh_call}"
+        );
+        assert!(ssh_call.contains("READ_KEY.key"), "{ssh_call}");
     }
 
     #[test]

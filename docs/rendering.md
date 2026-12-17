@@ -240,19 +240,26 @@ ssh-rsa ...`). It is required and must be non-empty when any job declares
 beside the keys and sets `StrictHostKeyChecking=yes`, so an unknown or changed
 host key fails the fetch.
 
-Before the job command runs, `ccid job-run` looks up every declared secret. A
-missing or empty secret (a fork pull request has none, or the organisation
-secret is not configured) fails before the command and names the secret.
-Otherwise it base64-decodes each key into a file of mode `0600` inside a fresh
-`0700` directory under the job's temp directory (`RUNNER_TEMP` when set, else
-the platform temp directory), writes `known_hosts` beside it (mode `0600`),
-and sets `GIT_SSH_COMMAND` for the command to
+Before the job's submodules are checked out and before the job command runs,
+`ccid job-run` looks up every declared secret. A missing or empty secret (a
+fork pull request has none, or the organisation secret is not configured)
+fails before the command and names the secret. Otherwise it base64-decodes
+each key once into a file of mode `0600` inside a fresh `0700` directory under
+the job's temp directory (`RUNNER_TEMP` when set, else the platform temp
+directory), writes `known_hosts` beside it (mode `0600`), and sets
+`GIT_SSH_COMMAND` for the submodule checkout and the command to
 
 ```
 ssh -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<known_hosts> -i <key1> [-i <key2> ...]
 ```
 
-with the paths shell-quoted. If `GIT_SSH_COMMAND` is already set, the job fails
+with the paths shell-quoted. The keys also serve the submodule checkout:
+`git submodule update` runs with the same `GIT_SSH_COMMAND`, so a private
+submodule from another repository is declared in `.gitmodules` with its ssh
+URL (for example `ssh://git@git.example.test:2222/owner/repo.git`) and is
+fetched with the deploy key against the manifest's `known_hosts`. The job
+token header stays for https submodule URLs, and the job command reuses the
+same prepared key files. If `GIT_SSH_COMMAND` is already set, the job fails
 with a clear message instead of overriding it. Every `CCID_FETCH_KEY_*`
 variable is removed from the command's environment, and key material is never
 printed: errors name only the secret. The decoded key file remains readable by

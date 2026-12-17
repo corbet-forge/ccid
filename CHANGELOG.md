@@ -15,6 +15,13 @@
   refused on Forgejo jobs. The decoded key file remains readable by the job's
   own commands; that is the accepted cost. Cargo needs
   `net.git-fetch-with-cli = true` so Git uses `GIT_SSH_COMMAND`.
+- `ccid job-run` prepares a job's `fetch_keys` once, before the submodule
+  checkout, and runs `git submodule update` with that `GIT_SSH_COMMAND` as
+  well as the job command: a private submodule in another repository is
+  declared with its ssh URL and fetched with the deploy key, with the same
+  `known_hosts` and `StrictHostKeyChecking=yes`. The job token header stays
+  for https submodule URLs, the command reuses the same key files, and jobs
+  without `fetch_keys` are unchanged.
 - Render adds `CCID_FETCH_KEY_<NAME>: ${{ secrets.<NAME> }}` to the
   `ccid job-run` step of a job that declares `fetch_keys`; jobs without
   `fetch_keys` render byte-for-byte as before.
