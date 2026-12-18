@@ -11,19 +11,11 @@ tool_sha256 = "c1467201662056492c89968ad2c38bcd6eef30e1359466a54bac978cacbca9b3"
 kind = "cargo"
 release = true
 
-# A narrow Rust compile gate: the binary every release publishes.
+# A narrow Rust compile gate: the binary every release publishes (with the commit embedded by the release's own build).
 [checks.compile]
 kind = "cargo"
 actions = ["build"]
 release = true
-
-# The binary a release publishes, with its commit embedded: a commands check
-# hands the job's CI_COMMIT_SHA to the build script, the cargo checks do not.
-# Never cached: the result is the file left in the target directory.
-[checks.build]
-kind = "commands"
-cache = false
-commands = [["cargo", "build", "--release", "--locked"]]
 
 [checks.registry-publisher]
 kind = "commands"
@@ -82,19 +74,15 @@ commands = [["cargo", "test", "--release", "--locked", "--test", "it", "--", "--
 kind = "commands"
 commands = [["cargo", "check", "--target", "x86_64-pc-windows-gnullvm", "--features", "windows-experimental", "--locked", "--all-targets"]]
 
+# Its own workflow, so the path filter applies (a workflow filters by path only when every job in it declares paths): a
+# commit that touches no code (a README, a doc, the channel file) does not run a cross compile.
 [jobs.windows-compile]
 scheduler = "forgejo"
 runs_on = "linux"
 checks = ["windows-compile"]
-workflow = "ci"
+workflow = "windows"
 command = ["ccid:run-declared-checks"]
-
-[jobs.build]
-scheduler = "forgejo"
-runs_on = "linux"
-checks = ["build"]
-workflow = "ci"
-command = ["ccid:run-declared-checks"]
+paths = ["src/**", "tests/**", "Cargo.*", "build.rs", "profiles/**", ".ci/ccid.toml"]
 
 [jobs.native-compile-cache]
 scheduler = "forgejo"

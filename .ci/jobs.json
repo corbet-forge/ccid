@@ -2,21 +2,8 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "3bd0c9a089abd341f65f7cabd44cf608e8400b03",
-  "manifest_sha256": "abe8fc132493e3e955551a3b2ccc088d3331dada7f634af7955737cf38c55bcb",
+  "manifest_sha256": "663ac6f0a60e41228c8696c865354d5d44d6c45fa9a2103e8ebf66f6ac2d02dc",
   "jobs": {
-    "build": {
-      "job": "build",
-      "scheduler": "forgejo",
-      "checks": [
-        "build"
-      ],
-      "workflow": "ci",
-      "command": [
-        "ccid:run-declared-checks"
-      ],
-      "runs_on": "linux",
-      "archive_inputs": true
-    },
     "cache-acceptance": {
       "job": "cache-acceptance",
       "scheduler": "forgejo",
@@ -95,11 +82,19 @@
       "checks": [
         "windows-compile"
       ],
-      "workflow": "ci",
+      "workflow": "windows",
       "command": [
         "ccid:run-declared-checks"
       ],
       "runs_on": "linux",
+      "paths": [
+        "src/**",
+        "tests/**",
+        "Cargo.*",
+        "build.rs",
+        "profiles/**",
+        ".ci/ccid.toml"
+      ],
       "archive_inputs": true
     }
   }
