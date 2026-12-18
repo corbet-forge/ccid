@@ -89,7 +89,12 @@ fn release_job(programs: &[&str]) -> Job {
     let mut job = Job::new("release", RUNNER);
     job.needs = vec!["build".into()];
     job.condition = Some(PUSH_MAIN.to_owned());
-    job.permissions = vec![("contents".into(), "write".into())];
+    // `worker publish --to-release` also records the digest of `SHA256SUMS` as the commit status `release-sums/<tag>` (once; cidd
+    // compares it), so this job may write statuses besides the release. It keeps the main-only condition above.
+    job.permissions = vec![
+        ("contents".into(), "write".into()),
+        ("statuses".into(), "write".into()),
+    ];
     job.steps.push(tools_step(&["cidr"], RUNNER));
     for program in programs {
         let dir = format!("$RUNNER_TEMP/release/{program}");
@@ -399,6 +404,15 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("contents: write") && !text.contains("packages:"));
+        // The job also records the release-sums status, so it (and no other job of the workflow) may write statuses, on main only.
+        assert_eq!(text.matches("statuses: write").count(), 1, "{text}");
+        let release = text
+            .split("\n  release:\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n  deliver-").next())
+            .unwrap();
+        assert!(release.contains("statuses: write"), "{release}");
+        assert!(release.contains(PUSH_MAIN), "{release}");
         assert!(!text.contains("--owner") && !text.contains("FORGE_OWNER"));
         assert!(text.contains("--repo \"$GITHUB_REPOSITORY\" --program 'site'"));
         assert_eq!(undeclared(&text, WITH_TO_RELEASE), Vec::<String>::new());

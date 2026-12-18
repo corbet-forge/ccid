@@ -84,7 +84,8 @@ dispatch:       rollback-<target>                   (starts the unit with the ro
   ` release ` and `PACKAGE` meet the same refusal):
   * `release` is for a deployment that has no host unit. A `release` job between `build` and `deliver-<target>` would put the bundle,
     `release.json` and `SHA256SUMS` into a forge release of this repository with the job token
-    (`cidr worker publish --to-release --out DIR --forge URL --repo OWNER/NAME --program P --commit SHA --token-file F`). It is the
+    (`cidr worker publish --to-release --out DIR --forge URL --repo OWNER/NAME --program P --commit SHA --token-file F`), and records the
+    digest of its `SHA256SUMS` as the commit status `release-sums/<tag>`, so the job holds `contents: write` and `statuses: write` (main only). It is the
     weaker route: every workflow run of a repository holds a job token that can write its releases, so the bundle the delivery side
     fetches is an untrusted source. It is refused until the release tool this ccid renders for has `worker publish --to-release`: the
     declared flags of that tool (`CIDR_FLAGS` in `src/render/pipeline/tools.rs`, cidr dfc5207 today, held equal to the `tools.cidr` revision of
