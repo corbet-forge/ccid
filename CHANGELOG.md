@@ -10,6 +10,14 @@
   `job-run` does for `fetch_keys` (`GIT_SSH_COMMAND`, key files, `CCID_FETCH_KEY_*` removed) for one command, with no
   checkout and no manifest. The channel may carry other tools as members (`tools.<name>`). `.ci/release.toml` and
   `.ci/delivery.toml` are data files of the `render_schema = 3` surface. See `docs/pipeline.md`.
+- Releases are jobs of the repository's pipeline. A manifest with a `[publish]` table (`read_secret`, `crates_secret`,
+  `npm_secret`) and a `.ci/release.toml` renders `.forgejo/workflows/release.yml` (or `release-<program>.yml`): `preflight`,
+  `build`, `upload`, one leg per declared OS on its own label, `promote` (stage, seal, promote) and one `publish-<registry>`
+  job per destination, driving the release tool. The token is mapped only into the steps that are the tool's own code;
+  the build, a leg's command and the seal run in steps without any. The tools of a pipeline are channel members
+  (`tools.cidr`, `tools.cidd`); a tool's own variables (`CIDR_TOOL_ROOT`, ...) win over the `CCID_*` names, which are read for
+  one release cycle more. `[publish]` and `[release]` are exclusive. Programs of kinds other than binary, crate and npm are
+  left alone.
 - The secret-isolation rule for the pipeline workflows. Every step carries a role (`code`, `fetch`, `holder`); `ccid render
   --check` fails a pipeline workflow in which a credential reaches a step that runs repository or dependency code, a
   fetching step gets a secret, a job holds a credential at job level, a holder is not one of our binaries, a delivery job

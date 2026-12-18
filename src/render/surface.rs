@@ -880,7 +880,11 @@ pub(super) fn assess(
         let ours = content
             .as_deref()
             .is_some_and(|bytes| owned(Path::new(relative), &String::from_utf8_lossy(bytes)));
-        let table = family_for(relative, content.as_deref(), parsed.release.is_some());
+        let table = family_for(
+            relative,
+            content.as_deref(),
+            parsed.release.is_some() || parsed.publish.is_some(),
+        );
         if rendered.contains_key(relative) {
             let item = if ours {
                 entry(

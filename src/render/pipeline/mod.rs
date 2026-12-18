@@ -11,6 +11,8 @@
 pub(crate) mod audit;
 mod decl;
 mod deliver;
+mod release;
+mod steps;
 mod tools;
 pub(crate) mod yaml;
 
@@ -41,6 +43,18 @@ pub struct Deliver {
 
 fn default_deadline() -> u64 {
     120
+}
+
+/// `[publish]`: the secrets of the release workflow of `.ci/release.toml`. The table itself switches the workflow on.
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Publish {
+    /// The Actions secret of a read-only forge token: the draft is read with it in the steps that fetch the draft.
+    pub read_secret: Option<String>,
+    /// The Actions secret of the crates.io token (required when a program is a crate).
+    pub crates_secret: Option<String>,
+    /// The Actions secret of the npm token (required when a program is an npm package).
+    pub npm_secret: Option<String>,
 }
 
 /// An Actions secret name: plain uppercase token, none of the prefixes the forge or ccid own.
@@ -77,9 +91,10 @@ pub(crate) fn tools_step(names: &[&str], class: &str) -> Step {
         .env("CCID_FORGE_TOKEN", "${{ github.token }}")
 }
 
-/// Whether `relative` is a workflow this module renders (and so is audited).
-pub(crate) fn is_pipeline_file(relative: &Path) -> bool {
-    relative == Path::new(deliver::WORKFLOW)
+/// Whether `rendered` (what this ccid renders for a path) is a pipeline workflow: it carries the role of every step, and the file in the
+/// repository is then audited against the secret-isolation rule.
+pub(crate) fn is_pipeline_workflow(rendered: &str) -> bool {
+    rendered.contains("\n      # ccid-role: ")
 }
 
 /// The files the pipeline renders: nothing for a repository without `[deliver]` and `[publish]`.
@@ -89,6 +104,7 @@ pub(crate) fn outputs(
     marker: &str,
 ) -> Result<BTreeMap<PathBuf, String>> {
     let mut outputs = BTreeMap::new();
+    let programs = decl::release(repo)?;
     let targets = decl::delivery(repo)?;
     match (&parsed.deliver, targets) {
         (None, None) => {}
@@ -105,7 +121,7 @@ pub(crate) fn outputs(
             )))
         }
         (Some(config), Some(targets)) => {
-            let programs = decl::release(repo)?.ok_or_else(|| {
+            let programs = programs.as_deref().ok_or_else(|| {
                 failure(format!(
                     "[deliver] needs {}: every target names a worker program declared there",
                     decl::RELEASE_FILE
@@ -113,8 +129,32 @@ pub(crate) fn outputs(
             })?;
             outputs.insert(
                 PathBuf::from(deliver::WORKFLOW),
-                deliver::render(marker, config, &parsed.known_hosts, &targets, &programs)?,
+                deliver::render(marker, config, &parsed.known_hosts, &targets, programs)?,
             );
+        }
+    }
+    let released = programs.iter().flatten().any(decl::Program::is_released);
+    match (&parsed.publish, programs.as_deref()) {
+        (None, _) if !released => {}
+        (None, _) => {
+            return Err(failure(format!(
+                "{} declares a binary, crate or npm program but the manifest has no [publish] table: the release workflow is rendered from both",
+                decl::RELEASE_FILE
+            )))
+        }
+        (Some(_), None) => {
+            return Err(failure(format!(
+                "[publish] needs {}: the programs are declared there",
+                decl::RELEASE_FILE
+            )))
+        }
+        (Some(config), Some(programs)) => {
+            if parsed.release.is_some() {
+                return Err(failure(
+                    "[publish] and [release] both render the release workflow: move the repository's releases to .ci/release.toml and remove [release]",
+                ));
+            }
+            outputs.extend(release::render(marker, config, programs)?);
         }
     }
     // What this renderer writes obeys the rule it enforces on the committed file; a violation here is a defect of ccid.

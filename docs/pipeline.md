@@ -8,10 +8,11 @@ repository's other jobs run.
 | Declaration | Table in `.ci/ccid.toml` | Workflow | Tool |
 |---|---|---|---|
 | `.ci/delivery.toml` (targets) and `.ci/release.toml` (the worker programs they deliver) | `[deliver]` | `.forgejo/workflows/deliver.yml` | the delivery tool, through `ccid step-run` |
+| `.ci/release.toml` (binary, crate and npm programs) | `[publish]` | `.forgejo/workflows/release.yml` (or `release-<program>.yml`) | the release tool |
 
 Neither table, nor either declaration file, changes anything for a repository that does not use them. A repository
-that has `.ci/delivery.toml` but no `[deliver]` (or the other way round) is refused, so a delivery is never silently
-missing.
+that has `.ci/delivery.toml` but no `[deliver]` (or the other way round), or a binary, crate or npm program in
+`.ci/release.toml` but no `[publish]`, is refused, so a delivery or a release is never silently missing.
 
 ## Delivery: `[deliver]`
 
@@ -100,6 +101,49 @@ channel, `tools.<name>`, with the same `default` and `classes`:
 A tool's own variables (`CIDR_TOOL_ROOT`, `CIDR_TOOL_URL`, `CIDR_CHANNEL_URL`, and the same for `CIDD_`) win over the
 `CCID_*` names the runner already provides; the `CCID_*` names are read for one release cycle more. The step exports
 `CCID_BIN`, `CIDR_BIN`, `CIDD_BIN` and `CIDR_CHANNEL_FILE`.
+
+## Release: `[publish]`
+
+```toml
+[publish]
+read_secret   = "FORGE_READ_TOKEN"      # optional: Actions secret of a read-only forge token (reads the draft)
+crates_secret = "CRATES_IO_TOKEN"       # required when a program is a crate
+npm_secret    = "NPM_PUBLISH_TOKEN"     # required when a program is an npm package
+```
+
+The programs are the file's: `kind = "binary"`, `"crate"` or `"npm"` programs get a workflow each (`release.yml`, or
+`release-<program>.yml` when the file declares several). Programs of every other kind (Worker bundles belong to
+`[deliver]`; PyPI, JSR, AUR, taps, Typst Universe and Debian packages are not rendered here) are neither rendered nor removed.
+`[publish]` and the older `[release]` table both render `release.yml`; a repository has one of them.
+
+A release is cut by a deliberate dispatch on `main`, as ever; a push does not release.
+
+```text
+preflight -> build -> upload -> leg-windows -> leg-macos -> promote -> publish-crates | publish-npm
+```
+
+| Job | Steps | Token |
+|---|---|---|
+| `preflight` | tools, source, `release preflight` (the source is main, the version is free, no red verdict) | the job token |
+| `build` | tools, source, the leg plan, `release build --out` (the repository's code), the build handed over as an artifact | none |
+| `upload` | tools, source, the build of this run, `release upload --from` (the draft of the exact commit, every file checked by size) | the job token |
+| `leg-<os>` | on that OS label, only when the version holds a platform of it (the `build` job says so in its outputs), one after the other: `leg fetch` (token), `leg run` (the leg's command: none), `leg put` (token) | per step |
+| `promote` | `stage` (token), `seal` (the repository's seal command: none), `promote` (token): the draft becomes the public release | per step |
+| `publish-<registry>` | one job per destination after `promote`; the tool publishes the release's own file, never a rebuild, and writes its journal and status | the job token and that registry's token, in one step |
+
+A leg's command, the seal and the build never see a token; `leg fetch`, `stage` and `promote` get the optional read-only token
+as a file (`CIDR_FORGE_READ_TOKEN_FILE`) that exists for that step only. A registry token reaches the one step that publishes
+to that registry, becomes a file there (`--token-file`), and is removed from the step's environment before the tool starts.
+Every step of the tool runs with the run's commit in `CI_COMMIT_SHA`. The legs fetch the tool for their own label
+(`CCID_TOOL_TRIPLE` of the runner), the release tool's names (`CIDR_*`) win over the old `CCID_*` ones, which are read for one
+release cycle more.
+
+### What this renders and the tool does not yet do
+
+The registry publish step follows the design of the release tool (`release publish <registry>`, the token from a file); the
+release tool's own command, its flags and the kinds `crate` and `npm` are the tool's to define, and the rendered line
+changes with them in one place (`src/render/pipeline/release.rs`). Until the tool has them, a repository declares only
+what the tool already releases (binary programs).
 
 ## The secret-isolation rule
 

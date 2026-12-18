@@ -2,15 +2,18 @@
 //!
 //! `.ci/release.toml` belongs to the release tool and `.ci/delivery.toml` to the delivery tool; each tool validates its own
 //! file in full (and `check`s it in the repository's ordinary CI). ccid reads only what shapes a workflow: which programs
-//! exist and of which kind, which targets are delivered. Unknown keys are the tools' business
+//! exist and of which kind, which platform legs and whether a seal a binary has, which targets are delivered. Unknown keys are the tools' business
 //! and are not refused here; a key ccid reads is validated here, because it ends up in a job name, an artifact name or a command.
 
 use crate::{failure, Result};
 use serde::Deserialize;
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 pub(crate) const RELEASE_FILE: &str = ".ci/release.toml";
 pub(crate) const DELIVERY_FILE: &str = ".ci/delivery.toml";
+
+/// The OS labels a platform leg can run on, in the order the legs run.
+pub(crate) const LEG_OSES: [&str; 2] = ["windows", "macos"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -30,6 +33,17 @@ pub(crate) enum Kind {
 pub(crate) struct Program {
     pub name: String,
     pub kind: Kind,
+    /// The platform legs the program declares (`windows`, `macos`), in run order.
+    pub legs: Vec<&'static str>,
+    /// The program declares a seal command that derives its manifests from the complete draft.
+    pub seal: bool,
+}
+
+impl Program {
+    /// A program the release workflow is rendered for (the others are not touched).
+    pub(crate) fn is_released(&self) -> bool {
+        matches!(self.kind, Kind::Binary | Kind::Crate | Kind::Npm)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +62,10 @@ struct RawRelease {
 struct RawProgram {
     name: String,
     kind: String,
+    #[serde(default)]
+    legs: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    seal: Option<toml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -115,9 +133,30 @@ pub(crate) fn release(repo: &Path) -> Result<Option<Vec<Program>>> {
             "worker" => Kind::Worker,
             _ => Kind::Other,
         };
+        for key in program.legs.keys() {
+            if !LEG_OSES.contains(&key.as_str()) {
+                return Err(failure(format!(
+                    "{RELEASE_FILE}: program {} declares a leg for {key:?}; the legs are {}",
+                    program.name,
+                    LEG_OSES.join(" and ")
+                )));
+            }
+        }
+        let legs: Vec<&'static str> = LEG_OSES
+            .into_iter()
+            .filter(|os| program.legs.contains_key(*os))
+            .collect();
+        if !legs.is_empty() && kind != Kind::Binary {
+            return Err(failure(format!(
+                "{RELEASE_FILE}: program {} is not a binary and has no platform legs",
+                program.name
+            )));
+        }
         programs.push(Program {
             name: program.name,
             kind,
+            legs,
+            seal: program.seal.is_some(),
         });
     }
     Ok(Some(programs))
@@ -179,11 +218,17 @@ mod tests {
         assert!(delivery(empty.path()).unwrap().is_none());
         let repo = repo_with(&[(
             RELEASE_FILE,
-            "schema = 1\n[[program]]\nname = \"tool\"\nkind = \"binary\"\nfuture = 1\n[[program]]\nname = \"site\"\nkind = \"worker\"\n[[program]]\nname = \"wheel\"\nkind = \"pypi\"\n",
+            "schema = 1\n[[program]]\nname = \"tool\"\nkind = \"binary\"\nfuture = 1\nseal = [\"sh\", \"s.sh\"]\nlegs = { macos = [\"sh\", \"m.sh\"], windows = [\"sh\", \"w.sh\"] }\n[[program]]\nname = \"site\"\nkind = \"worker\"\n[[program]]\nname = \"wheel\"\nkind = \"pypi\"\n",
         )]);
         let programs = release(repo.path()).unwrap().unwrap();
         assert_eq!(programs.len(), 3);
         assert_eq!(programs[0].kind, Kind::Binary);
+        assert_eq!(
+            programs[0].legs,
+            ["windows", "macos"],
+            "run order, not file order"
+        );
+        assert!(programs[0].seal && !programs[1].seal);
         assert_eq!(programs[1].kind, Kind::Worker);
         assert_eq!(programs[2].kind, Kind::Other);
     }
@@ -197,6 +242,23 @@ mod tests {
             )]);
             assert!(release(repo.path()).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn legs_belong_to_binaries_and_to_a_known_os() {
+        let repo = repo_with(&[(
+            RELEASE_FILE,
+            "[[program]]\nname = \"a\"\nkind = \"crate\"\nlegs = { macos = [\"x\"] }\n",
+        )]);
+        assert!(release(repo.path())
+            .unwrap_err()
+            .to_string()
+            .contains("no platform legs"));
+        let repo = repo_with(&[(
+            RELEASE_FILE,
+            "[[program]]\nname = \"a\"\nkind = \"binary\"\nlegs = { freebsd = [\"x\"] }\n",
+        )]);
+        assert!(release(repo.path()).is_err());
     }
 
     #[test]

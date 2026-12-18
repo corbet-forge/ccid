@@ -111,3 +111,32 @@ fn channel_json_carries_valid_fleet_data() {
     assert!(channel["default"]["revision"].is_string());
     assert!(channel["classes"].is_object());
 }
+
+/// The tools of the pipeline (`cidr`, `cidd`) are members of the channel, `tools.<name>`, with the shape of the channel's own
+/// release selection: a `default` and per-class overrides, each a full commit id and a sha256. The member of a tool is added
+/// when its first release is published and its digest verified; any member that is there must be well formed, because the
+/// release and delivery jobs of every repository that renders them run the binary it names.
+#[test]
+fn channel_json_tool_members_name_full_commit_ids_and_sha256_digests() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("channel.json");
+    let channel: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let Some(tools) = channel.get("tools") else {
+        return;
+    };
+    for (name, member) in tools.as_object().expect("tools is an object") {
+        assert!(
+            ["cidr", "cidd"].contains(&name.as_str()),
+            "the channel names a tool no pipeline step fetches: {name}"
+        );
+        let mut entries = vec![&member["default"]];
+        if let Some(classes) = member["classes"].as_object() {
+            entries.extend(classes.values());
+        }
+        for entry in entries {
+            let revision = entry["revision"].as_str().unwrap_or_default();
+            let digest = entry["sha256"].as_str().unwrap_or_default();
+            assert!(is_hex(revision, 40), "{name}: revision {revision:?}");
+            assert!(is_hex(digest, 64), "{name}: digest {digest:?}");
+        }
+    }
+}

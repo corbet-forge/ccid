@@ -498,6 +498,11 @@ fn render_outputs(
             "[deliver] needs render_schema = 2 or 3: the delivery job finds its tools through the central channel",
         ));
     }
+    if parsed.publish.is_some() && !central {
+        return Err(failure(
+            "[publish] needs render_schema = 2 or 3: the release workflow finds its tools through the central channel",
+        ));
+    }
     outputs.extend(pipeline::outputs(repo, parsed, GENERATED_MARKER)?);
     outputs.insert(
         PathBuf::from(INVENTORY),
@@ -637,7 +642,7 @@ pub fn render(repo: &Path, manifest: &Path, check: bool) -> Result<Report> {
             }
             let actual = fs::read_to_string(path)?;
             // A pipeline workflow must keep the secret-isolation rule, whatever else differs: `--check` names the exposure.
-            if check && pipeline::is_pipeline_file(relative) && owned(relative, &actual) {
+            if check && pipeline::is_pipeline_workflow(expected) && owned(relative, &actual) {
                 if let Err(problems) = pipeline::audit::check(&actual) {
                     return Err(failure(format!(
                         "{} exposes a credential to code that must not hold one: {}",

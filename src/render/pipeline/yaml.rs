@@ -73,6 +73,11 @@ impl Step {
         self
     }
 
+    pub(crate) fn id(mut self, id: &str) -> Step {
+        self.id = Some(id.to_owned());
+        self
+    }
+
     pub(crate) fn when(mut self, condition: &str) -> Step {
         self.condition = Some(condition.to_owned());
         self

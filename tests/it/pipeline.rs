@@ -641,6 +641,23 @@ fn the_tools_step_fetches_a_channel_member_by_digest_and_refuses_a_binary_that_d
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("refusing to run it"));
+    // A tool's own variables win over the CCID_* ones the runner already provides: its own tool root is used.
+    let own_root = work.path().join("own-root");
+    let mut owned = envs("cidd");
+    owned.push(("CIDD_TOOL_ROOT".to_owned(), own_root.display().to_string()));
+    let borrowed: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let output = bash(&tools, work.path(), &borrowed);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(own_root
+        .join(format!("cidd/{revision}/{triple}/cidd"))
+        .exists());
     // A channel without an entry for a requested tool selects nothing.
     let channel = serde_json::json!({"default": {"revision": ccid_revision, "sha256": sha256(b"#!/bin/sh\necho ccid\n")}});
     fs::write(&channel_path, channel.to_string()).unwrap();
@@ -998,4 +1015,526 @@ fn the_acceptance_probe_in_build_position_prints_nothing_and_zero() {
         .parse()
         .unwrap();
     assert!(count >= 10, "{count}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The release workflow of `.ci/release.toml` (`[publish]`).
+
+const PUBLISH: &str = r#"
+[publish]
+read_secret = "FORGE_READ_TOKEN"
+crates_secret = "CRATES_IO_TOKEN"
+npm_secret = "NPM_PUBLISH_TOKEN"
+"#;
+
+const BINARY_TOML: &str = r#"schema = 1
+
+[[program]]
+name = "tool"
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64", "macos-arm64", "windows-x86_64"]
+build = ["sh", ".ci/build.sh"]
+legs = { macos = ["sh", ".ci/leg-macos.sh"], windows = ["sh", ".ci/leg-windows.sh"] }
+seal = ["sh", ".ci/seal.sh"]
+manifests = ["manifest.json"]
+
+[[program]]
+name = "wheel"
+kind = "pypi"
+"#;
+
+const LIBRARIES_TOML: &str = r#"schema = 1
+
+[[program]]
+name = "cvlib"
+kind = "crate"
+version = "Cargo.toml"
+
+[[program]]
+name = "cvpkg"
+kind = "npm"
+version = "package.json"
+"#;
+
+fn releasing(toml: &str) -> tempfile::TempDir {
+    repository(
+        &format!("{MANIFEST}{PUBLISH}"),
+        &[(".ci/release.toml", toml)],
+    )
+}
+
+#[test]
+fn a_binary_release_renders_the_flow_of_the_release_tool_as_the_golden() {
+    let root = releasing(BINARY_TOML);
+    let report = render(root.path(), false).unwrap();
+    assert!(report
+        .files
+        .contains(&".forgejo/workflows/release.yml".into()));
+    let workflow = read(root.path(), ".forgejo/workflows/release.yml");
+    golden("release.yml", &workflow);
+    render(root.path(), true).unwrap();
+    // The ids and their order: preflight, build, upload, one leg per declared OS in run order, promote. No registry job for a binary.
+    let ids: Vec<&str> = workflow
+        .lines()
+        .skip_while(|line| *line != "jobs:")
+        .filter(|line| line.starts_with("  ") && !line.starts_with("   ") && line.ends_with(':'))
+        .map(|line| line.trim().trim_end_matches(':'))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "preflight",
+            "build",
+            "upload",
+            "leg-windows",
+            "leg-macos",
+            "promote"
+        ]
+    );
+    // A release is a deliberate dispatch, never a push.
+    assert!(workflow.contains("on:\n  workflow_dispatch:\nconcurrency:\n  group: ccid-release-${{ github.ref }}\n  cancel-in-progress: false\n"));
+    // The program of another kind (a Python wheel) is neither rendered nor mentioned.
+    assert!(!workflow.contains("wheel"));
+    // Legs run on their own label, only when the build says the version holds the platform, one after the other.
+    assert!(job(&workflow, "leg-windows").contains("    runs-on: windows\n"));
+    assert!(job(&workflow, "leg-macos").contains("    runs-on: macos\n"));
+    assert!(job(&workflow, "leg-macos").contains("needs: [build, upload, leg-windows]"));
+    assert!(job(&workflow, "leg-macos").contains("contains(needs.build.outputs.legs, 'macos') && (needs.leg-windows.result == 'success' || needs.leg-windows.result == 'skipped')"));
+    assert!(job(&workflow, "promote").contains("needs: [upload, leg-windows, leg-macos]"));
+    // The commit the tool releases is the run's own.
+    for id in [
+        "preflight",
+        "build",
+        "upload",
+        "leg-windows",
+        "leg-macos",
+        "promote",
+    ] {
+        assert!(
+            job(&workflow, id).contains("    env:\n      CI_COMMIT_SHA: ${{ github.sha }}\n"),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn only_the_steps_of_the_release_tool_that_publish_upload_or_fetch_hold_a_token() {
+    let root = releasing(BINARY_TOML);
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/release.yml");
+    // (job, step) -> the steps that hold the job token or a secret, by role; everything else holds nothing.
+    let holders = [
+        ("preflight", "Preflight"),
+        ("upload", "Upload"),
+        ("leg-windows", "Fetch the draft for the windows leg"),
+        ("leg-windows", "Put the windows leg's files into the draft"),
+        ("leg-macos", "Fetch the draft for the macos leg"),
+        ("leg-macos", "Put the macos leg's files into the draft"),
+        ("promote", "Stage the draft"),
+        ("promote", "Promote"),
+    ];
+    for id in [
+        "preflight",
+        "build",
+        "upload",
+        "leg-windows",
+        "leg-macos",
+        "promote",
+    ] {
+        for (name, role, body) in steps(job(&workflow, id)) {
+            let holds = body.contains("secrets.") || body.contains("CIDR_FORGE_TOKEN");
+            if holders.contains(&(id, name.as_str())) {
+                assert_eq!(role, "holder", "{id}: {name}");
+                assert!(holds, "{id}: {name}");
+            } else if role == "code" {
+                assert!(
+                    !body.contains("secrets.") && !body.contains("github.token"),
+                    "{id}: {name}"
+                );
+                assert!(
+                    body.contains("release build")
+                        || body.contains("leg run")
+                        || body.contains("release seal")
+                        || body.contains("release platforms"),
+                    "{id}: {name}"
+                );
+            } else {
+                assert!(
+                    !body.contains("secrets.") && !body.contains("CIDR_FORGE_TOKEN"),
+                    "{id}: {name}"
+                );
+            }
+        }
+    }
+    // The read-only token reaches only the steps that read the draft (the fetch of a leg, stage, promote).
+    let readers: Vec<String> = ["preflight", "upload", "leg-windows", "leg-macos", "promote"]
+        .iter()
+        .flat_map(|id| {
+            steps(job(&workflow, id))
+                .into_iter()
+                .filter(|(_, _, body)| body.contains("secrets.FORGE_READ_TOKEN"))
+                .map(move |(name, _, _)| format!("{id}: {name}"))
+        })
+        .collect();
+    assert_eq!(
+        readers,
+        [
+            "leg-windows: Fetch the draft for the windows leg",
+            "leg-macos: Fetch the draft for the macos leg",
+            "promote: Stage the draft",
+            "promote: Promote"
+        ]
+    );
+    // The seal, the build and the leg commands run the repository's code: separate steps, no credential.
+    let seal = steps(job(&workflow, "promote"))
+        .into_iter()
+        .find(|(name, _, _)| name == "Seal")
+        .unwrap();
+    assert_eq!(seal.1, "code");
+    // Nothing writes `set -x`, nothing keeps a checkout credential.
+    assert!(!workflow.contains("set -x") && !workflow.contains("actions/checkout"));
+}
+
+#[test]
+fn a_library_release_publishes_to_its_registry_with_that_registrys_token_only() {
+    let root = releasing(LIBRARIES_TOML);
+    let report = render(root.path(), false).unwrap();
+    // Two programs: one workflow each; no leg, no seal.
+    for file in [
+        ".forgejo/workflows/release-cvlib.yml",
+        ".forgejo/workflows/release-cvpkg.yml",
+    ] {
+        assert!(report.files.contains(&file.into()), "{file}");
+    }
+    assert!(!root.path().join(".forgejo/workflows/release.yml").exists());
+    let crate_flow = read(root.path(), ".forgejo/workflows/release-cvlib.yml");
+    let npm_flow = read(root.path(), ".forgejo/workflows/release-cvpkg.yml");
+    golden("release-cvlib.yml", &crate_flow);
+    assert!(
+        crate_flow.contains("name: release-cvlib\n") && npm_flow.contains("name: release-cvpkg\n")
+    );
+    for flow in [&crate_flow, &npm_flow] {
+        assert!(!flow.contains("leg-") && !flow.contains("\"$CIDR_BIN\" release seal"));
+        assert!(job(flow, "promote").contains("needs: [upload]"));
+    }
+    assert!(job(&crate_flow, "publish-crates").contains("needs: [promote]"));
+    assert!(job(&npm_flow, "publish-npm").contains("needs: [promote]"));
+    // One job per destination: a crate program has no npm job and the other way round.
+    assert!(!crate_flow.contains("publish-npm") && !npm_flow.contains("publish-crates"));
+    let publish = steps(job(&crate_flow, "publish-crates"));
+    let (_, role, body) = publish.last().unwrap();
+    assert_eq!(role, "holder");
+    assert!(body.contains("REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}"));
+    assert!(!body.contains("NPM_PUBLISH_TOKEN"));
+    // The token goes to the tool in a file that exists for this step only, never through argv or the tool's environment.
+    let text = script(&crate_flow, "publish-crates", "Publish to crates");
+    assert!(
+        text.contains(
+            "release publish crates --repo . --program 'cvlib' --token-file \"$token_file\""
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("unset REGISTRY_TOKEN") && text.contains("trap 'rm -f \"$token_file\"' EXIT")
+    );
+    assert!(
+        script(&npm_flow, "publish-npm", "Publish to npm").contains("release publish npm --repo .")
+    );
+    assert!(steps(job(&npm_flow, "publish-npm"))
+        .last()
+        .unwrap()
+        .2
+        .contains("REGISTRY_TOKEN: ${{ secrets.NPM_PUBLISH_TOKEN }}"));
+    // The registry token is in no other job and no other step of either workflow.
+    for (flow, secret) in [
+        (&crate_flow, "CRATES_IO_TOKEN"),
+        (&npm_flow, "NPM_PUBLISH_TOKEN"),
+    ] {
+        assert_eq!(flow.matches(secret).count(), 1, "{secret}");
+    }
+    render(root.path(), true).unwrap();
+}
+
+#[test]
+fn the_publish_table_is_refused_where_it_cannot_work() {
+    let manifest = |extra: &str| format!("{MANIFEST}{extra}");
+    let files = |toml: &'static str| [(".ci/release.toml", toml)];
+    // A release program without the table, the table without the declaration, the table with no program to release.
+    let error = render(repository(MANIFEST, &files(BINARY_TOML)).path(), false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no [publish] table"), "{error}");
+    let error = render(repository(&manifest(PUBLISH), &[]).path(), false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(".ci/release.toml"), "{error}");
+    let worker_only = RELEASE_TOML;
+    let error = render(
+        repository(&manifest(PUBLISH), &files(worker_only)).path(),
+        false,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("binary, crate or npm"), "{error}");
+    // A worker-only declaration needs no [publish]: it belongs to [deliver].
+    render(repository(MANIFEST, &files(worker_only)).path(), false).unwrap();
+    // Both flows at once.
+    let both = manifest(&format!(
+        "{PUBLISH}\n[checks.build]\nkind = \"commands\"\ncommands = [[\"true\"]]\n\n[release]\nkind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"build\"]\nregistries = [\"crates\"]\n"
+    ));
+    let error = render(repository(&both, &files(LIBRARIES_TOML)).path(), false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("both render the release workflow"),
+        "{error}"
+    );
+    // A registry without its secret, one secret for two purposes, a name that is not an Actions secret, not on the central channel.
+    let error = render(
+        repository(
+            &manifest("[publish]\nnpm_secret = \"NPM_PUBLISH_TOKEN\"\n"),
+            &files(LIBRARIES_TOML),
+        )
+        .path(),
+        false,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("[publish] needs crates_secret"), "{error}");
+    let error = render(
+        repository(
+            &manifest("[publish]\ncrates_secret = \"X_TOKEN\"\nnpm_secret = \"X_TOKEN\"\n"),
+            &files(LIBRARIES_TOML),
+        )
+        .path(),
+        false,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("twice"), "{error}");
+    let error = render(
+        repository(
+            &manifest("[publish]\nread_secret = \"lower\"\n"),
+            &files(BINARY_TOML),
+        )
+        .path(),
+        false,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("read_secret"), "{error}");
+    let pinned = manifest(PUBLISH).replace(
+        "render_schema = 3",
+        "tool_revision = \"1234567890abcdef1234567890abcdef12345678\"",
+    );
+    let error = render(repository(&pinned, &files(BINARY_TOML)).path(), false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("render_schema = 2 or 3"), "{error}");
+}
+
+#[test]
+fn a_release_workflow_that_exposes_a_credential_to_the_build_is_refused_by_check() {
+    let root = releasing(BINARY_TOML);
+    render(root.path(), false).unwrap();
+    let path = ".forgejo/workflows/release.yml";
+    let workflow = read(root.path(), path);
+    for (what, edited) in [
+        (
+            "the build step",
+            workflow.replacen(
+                "      - name: Build\n",
+                "      - name: Build\n        env:\n          CRATES: ${{ secrets.CRATES_IO_TOKEN }}\n",
+                1,
+            ),
+        ),
+        (
+            "the seal",
+            workflow.replacen(
+                "      - name: Seal\n",
+                "      - name: Seal\n        env:\n          READ: ${{ secrets.FORGE_READ_TOKEN }}\n",
+                1,
+            ),
+        ),
+        (
+            "the leg command",
+            workflow.replacen(
+                "      - name: Run the macos leg\n",
+                "      - name: Run the macos leg\n        env:\n          GITHUB_TOKEN: ${{ github.token }}\n",
+                1,
+            ),
+        ),
+        (
+            "job level",
+            workflow.replacen(
+                "    env:\n      CI_COMMIT_SHA: ${{ github.sha }}\n    steps:",
+                "    env:\n      CI_COMMIT_SHA: ${{ github.sha }}\n      FORGE_READ_TOKEN: ${{ secrets.FORGE_READ_TOKEN }}\n    steps:",
+                1,
+            ),
+        ),
+    ] {
+        assert_ne!(edited, workflow, "{what}");
+        write(root.path(), path, &edited);
+        let error = render(root.path(), true).unwrap_err().to_string();
+        assert!(error.contains("exposes a credential"), "{what}: {error}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_plan_step_names_the_legs_the_version_holds() {
+    let root = releasing(BINARY_TOML);
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/release.yml");
+    let plan = script(&workflow, "build", "Plan the legs");
+    let work = tempfile::tempdir().unwrap();
+    for (platforms, expected) in [
+        ("linux-x86_64\n", "legs="),
+        (
+            "linux-x86_64\nmacos-arm64\nwindows-x86_64\n",
+            "legs=windows macos",
+        ),
+        ("linux-x86_64\nwindows-x86_64\n", "legs=windows"),
+    ] {
+        executable(
+            &work.path().join("cidr"),
+            &format!("#!/bin/sh\nprintf '{}'\n", platforms.replace('\n', "\\n")),
+        );
+        let output_file = work.path().join("output");
+        fs::write(&output_file, "").unwrap();
+        let output = bash(
+            &plan,
+            work.path(),
+            &[
+                ("CIDR_BIN", work.path().join("cidr").to_str().unwrap()),
+                ("GITHUB_OUTPUT", output_file.to_str().unwrap()),
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&output_file).unwrap(),
+            format!("{expected}\n")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_read_token_is_a_file_that_exists_for_one_step_and_is_not_in_the_commands_environment() {
+    let root = releasing(BINARY_TOML);
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/release.yml");
+    let stage = script(&workflow, "promote", "Stage the draft");
+    let work = tempfile::tempdir().unwrap();
+    let seen = work.path().join("seen");
+    executable(
+        &work.path().join("cidr"),
+        &format!(
+            "#!/bin/sh\n{{ cat \"$CIDR_FORGE_READ_TOKEN_FILE\"; echo; stat -c %a \"$CIDR_FORGE_READ_TOKEN_FILE\"; echo \"${{FORGE_READ_TOKEN-unset}}\"; echo \"$CIDR_FORGE_READ_TOKEN_FILE\"; }} > {}\n",
+            seen.display()
+        ),
+    );
+    let temp = work.path().join("temp");
+    fs::create_dir_all(&temp).unwrap();
+    let output = bash(
+        &stage,
+        work.path(),
+        &[
+            ("CIDR_BIN", work.path().join("cidr").to_str().unwrap()),
+            ("RUNNER_TEMP", temp.to_str().unwrap()),
+            ("FORGE_READ_TOKEN", "read-token-value"),
+            ("CIDR_FORGE_TOKEN", "job-token-value"),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seen = fs::read_to_string(&seen).unwrap();
+    let lines: Vec<&str> = seen.lines().collect();
+    assert_eq!(&lines[..3], ["read-token-value", "600", "unset"]);
+    // The file is gone when the step ends.
+    assert!(!Path::new(lines[3]).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_acceptance_probe_shows_nothing_in_every_step_that_runs_the_repositorys_code() {
+    let root = releasing(BINARY_TOML);
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/release.yml");
+    let (forge, sha) = forge_with_one_commit();
+    let probe = "git config --get-regexp 'extraheader|credential' || true\nenv | grep -ci -E 'token|secret|password|credential' || true\n";
+    let path = std::env::var("PATH").unwrap();
+    for (job_id, step) in [
+        ("build", "Build"),
+        ("build", "Plan the legs"),
+        ("leg-macos", "Run the macos leg"),
+        ("promote", "Seal"),
+    ] {
+        let source = script(
+            &workflow,
+            job_id,
+            "Fetch the source without keeping a credential",
+        )
+        .replace(
+            "${{ github.server_url }}",
+            &format!("file://{}", forge.path().display()),
+        )
+        .replace("${{ github.repository }}", "o/r")
+        .replace("${{ github.sha }}", &sha);
+        let code = script(&workflow, job_id, step);
+        let (prelude, _) = code
+            .split_once("exec \"$CIDR_BIN\"")
+            .or_else(|| code.split_once("platforms=$("))
+            .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let runner = [
+            ("PATH", path.as_str()),
+            ("HOME", home.path().to_str().unwrap()),
+            ("GITHUB_TOKEN", "s3cr3t"),
+            ("GITEA_TOKEN", "s3cr3t"),
+            ("ACTIONS_RUNTIME_TOKEN", "s3cr3t"),
+            ("CCID_FORGE_TOKEN", "s3cr3t"),
+            ("CIDR_FORGE_TOKEN", "s3cr3t"),
+            ("CIDR_FORGE_READ_TOKEN_FILE", "/run/credentials/read"),
+            ("FORGE_READ_TOKEN", "s3cr3t"),
+            ("CRATES_REGISTRY_PASSWORD", "s3cr3t"),
+            ("CREDENTIALS_DIRECTORY", "/run/credentials"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ];
+        let run = |text: &str| {
+            let mut command = Command::new("bash");
+            command
+                .args(["-ec", text])
+                .env_clear()
+                .current_dir(workspace.path());
+            for (key, value) in runner {
+                command.env(key, value);
+            }
+            command.output().unwrap()
+        };
+        assert!(
+            run(&source).status.success(),
+            "{job_id}: {step}: the source step"
+        );
+        let output = run(&format!("{prelude}{probe}"));
+        assert!(
+            output.status.success(),
+            "{job_id}: {step}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "0\n",
+            "{job_id}: {step}"
+        );
+    }
 }

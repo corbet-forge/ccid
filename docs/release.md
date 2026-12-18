@@ -5,6 +5,9 @@ command `ccid release`. The flow is the same for every repository: the version c
 repository's own version file, the platform set follows from the version, one draft collects every
 file, and a green run publishes it. There are no knobs besides the table below.
 
+A repository that declares its releases in `.ci/release.toml` instead (`[publish]`) gets the same shape of workflow driving the
+release tool, with the secret-isolation rule enforced by `render --check`: see [pipeline.md](pipeline.md). The two do not mix.
+
 ```toml
 [release]
 kind = "binary"                      # binary | library
