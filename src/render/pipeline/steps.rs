@@ -29,7 +29,21 @@ pub(super) fn source_step() -> Step {
         "set -eu\n\
          git init --quiet .\n\
          git remote add origin \"${{ github.server_url }}/${{ github.repository }}.git\"\n\
-         git -c \"http.extraHeader=Authorization: token $CCID_FORGE_TOKEN\" fetch --quiet --depth 1 origin \"${{ github.sha }}\"\n\
+         fetch() { git -c \"http.extraHeader=Authorization: token $CCID_FORGE_TOKEN\" fetch --quiet --depth 1 origin \"${{ github.sha }}\"; }\n\
+         # A runner may route the fetch to a local copy of the repository (its own git configuration); the copy can lag the push, or not hold a new repository yet. Ask it again, then the forge itself (same commit id, so the same verification).\n\
+         fetched=\n\
+         for attempt in 1 2 3; do\n  \
+         if fetch; then fetched=1; break; fi\n  \
+         [ \"$attempt\" -lt 3 ] && sleep 5\n\
+         done\n\
+         if [ -z \"$fetched\" ]; then\n  \
+         echo \"local copy lacks ${{ github.sha }}, fetching from the forge\" >&2\n  \
+         for attempt in 1 2 3; do\n    \
+         if GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=0 fetch; then fetched=1; break; fi\n    \
+         [ \"$attempt\" -lt 3 ] && sleep 5\n  \
+         done\n\
+         fi\n\
+         [ -n \"$fetched\" ] || { echo \"cannot fetch ${{ github.sha }}\" >&2; exit 2; }\n\
          GIT_LFS_SKIP_SMUDGE=1 git checkout --quiet --force --detach FETCH_HEAD\n\
          if git show FETCH_HEAD:.gitattributes 2>/dev/null | grep -q 'filter=lfs'; then\n  \
          git lfs install --local --skip-smudge\n  \

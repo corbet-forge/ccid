@@ -1678,3 +1678,52 @@ fn a_package_secret_replaces_the_job_token_where_packages_are_written() {
         .to_string()
         .contains("package_secret"));
 }
+
+#[cfg(unix)]
+#[test]
+fn the_source_step_asks_the_forge_itself_when_the_runners_local_copy_lacks_the_commit() {
+    // Found by a real run: the runner's git configuration routes the forge's address to a local copy that does not hold a new
+    // repository yet, and the fetch failed with "correct access rights". The step asks again, then without that configuration.
+    let root = delivering();
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
+    let (forge, sha) = forge_with_one_commit();
+    let source = script(
+        &workflow,
+        "build",
+        "Fetch the source without keeping a credential",
+    )
+    .replace(
+        "${{ github.server_url }}",
+        &format!("file://{}", forge.path().display()),
+    )
+    .replace("${{ github.repository }}", "o/r")
+    .replace("${{ github.sha }}", &sha);
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let missing = format!("file://{}/", forge.path().display());
+    let output = Command::new("bash")
+        .args(["-ec", &source])
+        .env_clear()
+        .current_dir(workspace.path())
+        .env("PATH", std::env::var("PATH").unwrap())
+        .env("HOME", home.path())
+        .env("CCID_FORGE_TOKEN", "t")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        // The configuration that routes the forge's address to a copy that is not there.
+        .env("GIT_CONFIG_COUNT", "1")
+        .env(
+            "GIT_CONFIG_KEY_0",
+            "url.file:///nonexistent-local-copy/.insteadOf",
+        )
+        .env("GIT_CONFIG_VALUE_0", &missing)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("fetching from the forge"));
+    assert!(workspace.path().join("file").exists());
+}
