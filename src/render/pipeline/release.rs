@@ -3,8 +3,8 @@
 //!
 //! ```text
 //! dispatch on main:
-//!   preflight -> build -> upload -> leg-windows -> leg-macos -> promote -> publish-crates, publish-npm
-//!   (token)      (none)   (token)   (per OS label)               (stage, seal, promote)  (one job per registry, its token only)
+//!   preflight -> build -> upload -> leg-windows -> leg-macos -> promote -> publish-<channel> (one job per channel)
+//!   (token)      (none)   (token)   (per OS label)               (stage, seal, promote)  (its credential only)
 //! ```
 //!
 //! One workflow per program (`release.yml`, or `release-<program>.yml` when the file declares several). The release is cut
@@ -14,49 +14,51 @@
 //! repository's code and hold nothing. A leg is a job on its OS label that exists only when the version holds a platform of
 //! that OS (the `build` job says so in its outputs).
 
-use super::decl::{Kind, Program};
+use super::decl::{Channel, Program};
 use super::steps::{download, source_step, strip_credentials, upload};
 use super::yaml::{self, Job, Role, Step, Workflow};
 use super::{quote, secret_name, tools_step, Publish, RUNNER};
 use crate::{failure, Result};
 use std::{collections::BTreeMap, path::PathBuf};
 
+/// The Actions secret a channel's credential comes from, and the `[publish]` key that names it.
+fn secret_of(config: &Publish, channel: Channel) -> (&Option<String>, &'static str) {
+    match channel {
+        Channel::Crates => (&config.crates_secret, "crates_secret"),
+        Channel::Npm => (&config.npm_secret, "npm_secret"),
+        Channel::Pypi => (&config.pypi_secret, "pypi_secret"),
+    }
+}
+
 fn validate(config: &Publish, programs: &[&Program]) -> Result<()> {
+    let mut named: Vec<(&'static str, &String)> = Vec::new();
     for (key, value) in [
         ("read_secret", &config.read_secret),
+        ("package_secret", &config.package_secret),
         ("crates_secret", &config.crates_secret),
         ("npm_secret", &config.npm_secret),
+        ("pypi_secret", &config.pypi_secret),
     ] {
         if let Some(name) = value {
             secret_name(&format!("[publish] {key}"), name)?;
-        }
-    }
-    let names: Vec<&String> = [
-        &config.read_secret,
-        &config.crates_secret,
-        &config.npm_secret,
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    for (index, name) in names.iter().enumerate() {
-        if names[..index].contains(name) {
-            return Err(failure(format!(
-                "[publish] names the Actions secret {name} twice: one secret, one purpose"
-            )));
+            if let Some((other, _)) = named.iter().find(|(_, known)| *known == name) {
+                return Err(failure(format!(
+                    "[publish] names the Actions secret {name} for both {other} and {key}: one secret, one purpose"
+                )));
+            }
+            named.push((key, name));
         }
     }
     for program in programs {
-        let (needed, key) = match program.kind {
-            Kind::Crate => (config.crates_secret.is_some(), "crates_secret"),
-            Kind::Npm => (config.npm_secret.is_some(), "npm_secret"),
-            _ => continue,
-        };
-        if !needed {
-            return Err(failure(format!(
-                "program {} is published to a registry: [publish] needs {key}",
-                program.name
-            )));
+        for channel in &program.channels {
+            let (secret, key) = secret_of(config, *channel);
+            if secret.is_none() {
+                return Err(failure(format!(
+                    "program {} is published to {}: [publish] needs {key}",
+                    program.name,
+                    channel.name()
+                )));
+            }
         }
     }
     Ok(())
@@ -260,15 +262,13 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
     ));
     jobs.push(promote);
 
-    // The registries: after the public release, each destination is a job of its own (a destination that is deferred or stopped
-    // leaves the others green, and re-running it reads the journal and the registry and builds nothing). The token of a registry
-    // reaches the step that publishes to it and no other; it is handed to the tool in a file that exists for that step only.
-    if matches!(program.kind, Kind::Crate | Kind::Npm) {
-        let (registry, secret) = match program.kind {
-            Kind::Crate => ("crates", &config.crates_secret),
-            _ => ("npm", &config.npm_secret),
-        };
-        let mut publish = base_job(&format!("publish-{registry}"), RUNNER, false);
+    // The channels: after the public release, each destination is a job of its own (a destination that is deferred or stopped
+    // leaves the others green, and re-running it reads the journal and the destination and builds nothing). The credential of a
+    // channel reaches the step that publishes to it and no other; it is handed to the tool in a file that exists for that step only.
+    for channel in &program.channels {
+        let (secret, _) = secret_of(config, *channel);
+        let id = format!("publish-{}", channel.name());
+        let mut publish = base_job(&id, RUNNER, false);
         publish.needs = vec!["promote".into()];
         publish.permissions = vec![
             ("contents".into(), "read".into()),
@@ -278,21 +278,25 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
         publish.steps.push(tool(RUNNER));
         publish.steps.push(source_step());
         let mut step = Step::run(
-            &format!("Publish to {registry}"),
+            &format!("Publish to {}", channel.name()),
             Role::Holder,
             format!(
                 "set -eu\n\
                  umask 077\n\
-                 token_file=\"$RUNNER_TEMP/registry-token.$$\"\n\
+                 token_file=\"$RUNNER_TEMP/channel-token.$$\"\n\
                  trap 'rm -f \"$token_file\"' EXIT\n\
-                 printf '%s' \"$REGISTRY_TOKEN\" > \"$token_file\"\n\
-                 unset REGISTRY_TOKEN\n\
-                 \"$CIDR_BIN\" release publish {registry} --repo . {which} --token-file \"$token_file\"\n"
+                 printf '%s' \"$CHANNEL_TOKEN\" > \"$token_file\"\n\
+                 unset CHANNEL_TOKEN\n\
+                 \"$CIDR_BIN\" release publish {} --repo . {which} --token-file \"$token_file\"\n",
+                channel.name()
             ),
         )
-        .env("CIDR_FORGE_TOKEN", "${{ github.token }}");
+        .env(
+            "CIDR_FORGE_TOKEN",
+            &super::package_token(&config.package_secret),
+        );
         if let Some(secret) = secret {
-            step = step.env("REGISTRY_TOKEN", &format!("${{{{ secrets.{secret} }}}}"));
+            step = step.env("CHANNEL_TOKEN", &format!("${{{{ secrets.{secret} }}}}"));
         }
         publish.steps.push(step);
         jobs.push(publish);

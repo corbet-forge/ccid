@@ -551,12 +551,12 @@ jobs:
       - name: Publish to crates
         env:
           CIDR_FORGE_TOKEN: ${{ github.token }}
-          REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+          CHANNEL_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
         run: |
           set -eu
           umask 077
-          token_file="$RUNNER_TEMP/registry-token.$$"
+          token_file="$RUNNER_TEMP/channel-token.$$"
           trap 'rm -f "$token_file"' EXIT
-          printf '%s' "$REGISTRY_TOKEN" > "$token_file"
-          unset REGISTRY_TOKEN
+          printf '%s' "$CHANNEL_TOKEN" > "$token_file"
+          unset CHANNEL_TOKEN
           "$CIDR_BIN" release publish crates --repo . --program 'cvlib' --token-file "$token_file"

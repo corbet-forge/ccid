@@ -118,7 +118,20 @@ A tool's own variables (`CIDR_TOOL_ROOT`, `CIDR_TOOL_URL`, `CIDR_CHANNEL_URL`, a
 read_secret   = "FORGE_READ_TOKEN"      # optional: Actions secret of a read-only forge token (reads the draft)
 crates_secret = "CRATES_IO_TOKEN"       # required when a program is a crate
 npm_secret    = "NPM_PUBLISH_TOKEN"     # required when a program is an npm package
+pypi_secret   = "PYPI_PUBLISH_TOKEN"    # required when a program is a Python package
+package_secret = "FORGE_PACKAGE_TOKEN"  # optional: a token that can write generic packages (the job token cannot)
 ```
+
+One release table names every channel a program goes to, and the release feeds all of them from the same built files, never
+rebuilding. The forge release is every program's. The registry of the program's own kind (`crate` to crates.io, `npm` to npm,
+`pypi` to PyPI) is implied; further destinations are a `channels = [...]` list of the program in `.ci/release.toml`. Each channel is
+one `publish-<channel>` job after `promote` with one holder step: the tool's `release publish <channel>`, the credential handed to
+it as a file (`--token-file`) that exists for that step only, and that channel's secret (`[publish] <channel>_secret`) mapped
+into that step alone. A destination that is deferred or stopped leaves the others green, and re-running its job reads the journal
+and the destination and builds nothing.
+
+`platforms` and `supported` of a program are the tool's to validate, with one exception: an Intel macOS platform is refused (the
+`macos` label is an Apple-silicon machine, and an Intel build is never made on it).
 
 The programs are the file's: `kind = "binary"`, `"crate"` or `"npm"` programs get a workflow each (`release.yml`, or
 `release-<program>.yml` when the file declares several). Programs of every other kind (Worker bundles belong to
@@ -128,7 +141,7 @@ The programs are the file's: `kind = "binary"`, `"crate"` or `"npm"` programs ge
 A release is cut by a deliberate dispatch on `main`, as ever; a push does not release.
 
 ```text
-preflight -> build -> upload -> leg-windows -> leg-macos -> promote -> publish-crates | publish-npm
+preflight -> build -> upload -> leg-windows -> leg-macos -> promote -> publish-<channel> ...
 ```
 
 | Job | Steps | Token |
@@ -138,7 +151,7 @@ preflight -> build -> upload -> leg-windows -> leg-macos -> promote -> publish-c
 | `upload` | tools, source, the build of this run, `release upload --from` (the draft of the exact commit, every file checked by size) | the job token |
 | `leg-<os>` | on that OS label, only when the version holds a platform of it (the `build` job says so in its outputs), one after the other: `leg fetch` (token), `leg run` (the leg's command: none), `leg put` (token) | per step |
 | `promote` | `stage` (token), `seal` (the repository's seal command: none), `promote` (token): the draft becomes the public release | per step |
-| `publish-<registry>` | one job per destination after `promote`; the tool publishes the release's own file, never a rebuild, and writes its journal and status | the job token and that registry's token, in one step |
+| `publish-<channel>` | one job per destination after `promote`; the tool publishes the release's own file, never a rebuild, and writes its journal and status | the job token (or `package_secret`) and that channel's credential, in one step |
 
 A leg's command, the seal and the build never see a token; `leg fetch`, `stage` and `promote` get the optional read-only token
 as a file (`CIDR_FORGE_READ_TOKEN_FILE`) that exists for that step only. A registry token reaches the one step that publishes

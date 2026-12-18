@@ -63,6 +63,8 @@ pub struct Publish {
     pub crates_secret: Option<String>,
     /// The Actions secret of the npm token (required when a program is an npm package).
     pub npm_secret: Option<String>,
+    /// The Actions secret of the PyPI token (required when a program goes to PyPI).
+    pub pypi_secret: Option<String>,
 }
 
 /// An Actions secret name: plain uppercase token, none of the prefixes the forge or ccid own.

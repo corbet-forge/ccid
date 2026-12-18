@@ -22,6 +22,10 @@
   `CCID_FETCH_TOKEN_<NAME>`; `job-run` runs `cargo fetch --locked` with `CARGO_REGISTRIES_<NAME>_TOKEN` in that process
   alone, then runs the job command offline (`CARGO_NET_OFFLINE=true`) without any of them. It refuses a missing secret and a
   checkout whose cargo configuration names a credential provider or process. `fetch_tokens` needs `render_schema` 2 or 3.
+- The release table names every channel. A program of `.ci/release.toml` has the forge release and the registry of its own kind (a
+  `pypi` kind joins `crate` and `npm`); `channels = [...]` adds destinations. Each channel is one `publish-<channel>` job after
+  `promote`, with its own secret in `[publish]` (`pypi_secret`, and the new optional `package_secret`) in one holder step, as a
+  file. An Intel macOS platform is refused (the macos runner is Apple silicon).
 - Releases are jobs of the repository's pipeline. A manifest with a `[publish]` table (`read_secret`, `crates_secret`,
   `npm_secret`) and a `.ci/release.toml` renders `.forgejo/workflows/release.yml` (or `release-<program>.yml`): `preflight`,
   `build`, `upload`, one leg per declared OS on its own label, `promote` (stage, seal, promote) and one `publish-<registry>`

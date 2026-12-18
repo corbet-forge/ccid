@@ -23,10 +23,48 @@ pub(crate) enum Kind {
     Crate,
     /// A library packed for npm.
     Npm,
+    /// A library packed for PyPI (sdist and wheels).
+    Pypi,
     /// A Worker bundle published to the generic package registry and delivered by the delivery tool.
     Worker,
-    /// Every other kind (PyPI, JSR, AUR, taps, ...): not rendered and not removed.
+    /// Every other kind: not rendered and not removed.
     Other,
+}
+
+/// A destination a release feeds from the same built files (the forge release itself is every program's and is not listed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Channel {
+    Crates,
+    Npm,
+    Pypi,
+}
+
+impl Channel {
+    /// The names a `channels = [...]` entry may use, in the order the jobs are rendered.
+    pub(crate) const ALL: [Channel; 3] = [Channel::Crates, Channel::Npm, Channel::Pypi];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Channel::Crates => "crates",
+            Channel::Npm => "npm",
+            Channel::Pypi => "pypi",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Channel> {
+        Channel::ALL
+            .into_iter()
+            .find(|channel| channel.name() == name)
+    }
+
+    /// The kind whose package this channel carries, for a channel that is a registry of one kind of library.
+    fn own_kind(self) -> Option<Kind> {
+        match self {
+            Channel::Crates => Some(Kind::Crate),
+            Channel::Npm => Some(Kind::Npm),
+            Channel::Pypi => Some(Kind::Pypi),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -37,12 +75,18 @@ pub(crate) struct Program {
     pub legs: Vec<&'static str>,
     /// The program declares a seal command that derives its manifests from the complete draft.
     pub seal: bool,
+    /// The destinations besides the forge release, in the order of [`Channel::ALL`]: the registry of the program's own kind and every
+    /// `channels = [...]` entry.
+    pub channels: Vec<Channel>,
 }
 
 impl Program {
     /// A program the release workflow is rendered for (the others are not touched).
     pub(crate) fn is_released(&self) -> bool {
-        matches!(self.kind, Kind::Binary | Kind::Crate | Kind::Npm)
+        matches!(
+            self.kind,
+            Kind::Binary | Kind::Crate | Kind::Npm | Kind::Pypi
+        )
     }
 }
 
@@ -66,6 +110,13 @@ struct RawProgram {
     legs: BTreeMap<String, toml::Value>,
     #[serde(default)]
     seal: Option<toml::Value>,
+    /// The destinations besides the forge release (`channels = ["jsr"]`).
+    #[serde(default)]
+    channels: Vec<String>,
+    #[serde(default)]
+    platforms: Vec<String>,
+    #[serde(default)]
+    supported: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -130,6 +181,7 @@ pub(crate) fn release(repo: &Path) -> Result<Option<Vec<Program>>> {
             "binary" => Kind::Binary,
             "crate" => Kind::Crate,
             "npm" => Kind::Npm,
+            "pypi" => Kind::Pypi,
             "worker" => Kind::Worker,
             _ => Kind::Other,
         };
@@ -152,11 +204,60 @@ pub(crate) fn release(repo: &Path) -> Result<Option<Vec<Program>>> {
                 program.name
             )));
         }
+        // Platforms are the tool's to validate; one is refused here because of where it would run: the `macos` label is an
+        // Apple-silicon machine, and an Intel build is never made on it (a standing rule; no Intel runner exists).
+        if let Some(intel) = program
+            .platforms
+            .iter()
+            .chain(&program.supported)
+            .find(|id| id.starts_with("macos-x"))
+        {
+            return Err(failure(format!(
+                "{RELEASE_FILE}: program {} lists {intel}: the macos runner is Apple silicon and an Intel build is never made on it",
+                program.name
+            )));
+        }
+        let mut channels: Vec<Channel> = Vec::new();
+        for name in &program.channels {
+            if name == "forge" {
+                continue;
+            }
+            let channel = Channel::parse(name).ok_or_else(|| {
+                failure(format!(
+                    "{RELEASE_FILE}: program {} names the channel {name:?}; the channels are forge, {}",
+                    program.name,
+                    Channel::ALL.map(Channel::name).join(", ")
+                ))
+            })?;
+            channels.push(channel);
+        }
+        // The registry of the program's own kind is a channel of it.
+        if let Some(own) = Channel::ALL
+            .into_iter()
+            .find(|c| c.own_kind() == Some(kind))
+        {
+            channels.push(own);
+        }
+        for channel in &channels {
+            if let Some(own) = channel.own_kind() {
+                if own != kind {
+                    return Err(failure(format!(
+                        "{RELEASE_FILE}: program {} is not a {} package and cannot go to {}",
+                        program.name,
+                        channel.name(),
+                        channel.name()
+                    )));
+                }
+            }
+        }
+        channels.sort();
+        channels.dedup();
         programs.push(Program {
             name: program.name,
             kind,
             legs,
             seal: program.seal.is_some(),
+            channels,
         });
     }
     Ok(Some(programs))
@@ -218,7 +319,7 @@ mod tests {
         assert!(delivery(empty.path()).unwrap().is_none());
         let repo = repo_with(&[(
             RELEASE_FILE,
-            "schema = 1\n[[program]]\nname = \"tool\"\nkind = \"binary\"\nfuture = 1\nseal = [\"sh\", \"s.sh\"]\nlegs = { macos = [\"sh\", \"m.sh\"], windows = [\"sh\", \"w.sh\"] }\n[[program]]\nname = \"site\"\nkind = \"worker\"\n[[program]]\nname = \"wheel\"\nkind = \"pypi\"\n",
+            "schema = 1\n[[program]]\nname = \"tool\"\nkind = \"binary\"\nfuture = 1\nseal = [\"sh\", \"s.sh\"]\nlegs = { macos = [\"sh\", \"m.sh\"], windows = [\"sh\", \"w.sh\"] }\n[[program]]\nname = \"site\"\nkind = \"worker\"\n[[program]]\nname = \"wheel\"\nkind = \"tap\"\n",
         )]);
         let programs = release(repo.path()).unwrap().unwrap();
         assert_eq!(programs.len(), 3);
@@ -242,6 +343,65 @@ mod tests {
             )]);
             assert!(release(repo.path()).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn channels_follow_the_kind_and_a_package_does_not_cross_registries() {
+        let repo = repo_with(&[(
+            RELEASE_FILE,
+            "[[program]]\nname = \"lib\"\nkind = \"crate\"\nchannels = [\"forge\", \"crates\"]\n\
+             [[program]]\nname = \"wheel\"\nkind = \"pypi\"\n\
+             [[program]]\nname = \"tool\"\nkind = \"binary\"\n",
+        )]);
+        let programs = release(repo.path()).unwrap().unwrap();
+        assert_eq!(
+            programs[0].channels,
+            [Channel::Crates],
+            "listed and implied: once"
+        );
+        assert_eq!(programs[1].channels, [Channel::Pypi]);
+        assert!(
+            programs[2].channels.is_empty(),
+            "the forge release is every program's"
+        );
+        // A crate does not go to PyPI, and an unknown channel is named with the known ones.
+        let repo = repo_with(&[(
+            RELEASE_FILE,
+            "[[program]]\nname = \"lib\"\nkind = \"crate\"\nchannels = [\"pypi\"]\n",
+        )]);
+        assert!(release(repo.path())
+            .unwrap_err()
+            .to_string()
+            .contains("cannot go to pypi"));
+        let repo = repo_with(&[(
+            RELEASE_FILE,
+            "[[program]]\nname = \"lib\"\nkind = \"crate\"\nchannels = [\"gopher\"]\n",
+        )]);
+        let error = release(repo.path()).unwrap_err().to_string();
+        assert!(
+            error.contains("gopher") && error.contains("crates, npm, pypi"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_intel_macos_platform_is_refused_whatever_the_key() {
+        for line in [
+            "platforms = [\"linux-x86_64\", \"macos-x86_64\"]",
+            "supported = [\"macos-x64\"]",
+        ] {
+            let repo = repo_with(&[(
+                RELEASE_FILE,
+                &format!("[[program]]\nname = \"t\"\nkind = \"binary\"\n{line}\n"),
+            )]);
+            let error = release(repo.path()).unwrap_err().to_string();
+            assert!(error.contains("Apple silicon"), "{line}: {error}");
+        }
+        let repo = repo_with(&[(
+            RELEASE_FILE,
+            "[[program]]\nname = \"t\"\nkind = \"binary\"\nplatforms = [\"linux-x86_64\", \"macos-arm64\", \"windows-x86_64\"]\n",
+        )]);
+        assert!(release(repo.path()).is_ok());
     }
 
     #[test]

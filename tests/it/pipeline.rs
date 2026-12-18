@@ -1025,6 +1025,7 @@ const PUBLISH: &str = r#"
 read_secret = "FORGE_READ_TOKEN"
 crates_secret = "CRATES_IO_TOKEN"
 npm_secret = "NPM_PUBLISH_TOKEN"
+pypi_secret = "PYPI_PUBLISH_TOKEN"
 "#;
 
 const BINARY_TOML: &str = r#"schema = 1
@@ -1041,7 +1042,7 @@ manifests = ["manifest.json"]
 
 [[program]]
 name = "wheel"
-kind = "pypi"
+kind = "tap"
 "#;
 
 const LIBRARIES_TOML: &str = r#"schema = 1
@@ -1055,6 +1056,11 @@ version = "Cargo.toml"
 name = "cvpkg"
 kind = "npm"
 version = "package.json"
+
+[[program]]
+name = "cvwheel"
+kind = "pypi"
+version = "pyproject.toml"
 "#;
 
 fn releasing(toml: &str) -> tempfile::TempDir {
@@ -1094,7 +1100,7 @@ fn a_binary_release_renders_the_flow_of_the_release_tool_as_the_golden() {
     );
     // A release is a deliberate dispatch, never a push.
     assert!(workflow.contains("on:\n  workflow_dispatch:\nconcurrency:\n  group: ccid-release-${{ github.ref }}\n  cancel-in-progress: false\n"));
-    // The program of another kind (a Python wheel) is neither rendered nor mentioned.
+    // The program of another kind (a tap) is neither rendered nor mentioned.
     assert!(!workflow.contains("wheel"));
     // Legs run on their own label, only when the build says the version holds the platform, one after the other.
     assert!(job(&workflow, "leg-windows").contains("    runs-on: windows\n"));
@@ -1208,6 +1214,14 @@ fn a_library_release_publishes_to_its_registry_with_that_registrys_token_only() 
         assert!(report.files.contains(&file.into()), "{file}");
     }
     assert!(!root.path().join(".forgejo/workflows/release.yml").exists());
+    // The Python package goes to PyPI in the same shape: its own job and its own token.
+    let wheel_flow = read(root.path(), ".forgejo/workflows/release-cvwheel.yml");
+    golden("release-cvwheel.yml", &wheel_flow);
+    assert!(job(&wheel_flow, "publish-pypi").contains("needs: [promote]"));
+    assert!(script(&wheel_flow, "publish-pypi", "Publish to pypi")
+        .contains("release publish pypi --repo . --program 'cvwheel' --token-file"));
+    assert_eq!(wheel_flow.matches("PYPI_PUBLISH_TOKEN").count(), 1);
+    assert!(!wheel_flow.contains("publish-crates") && !wheel_flow.contains("publish-npm"));
     let crate_flow = read(root.path(), ".forgejo/workflows/release-cvlib.yml");
     let npm_flow = read(root.path(), ".forgejo/workflows/release-cvpkg.yml");
     golden("release-cvlib.yml", &crate_flow);
@@ -1225,7 +1239,7 @@ fn a_library_release_publishes_to_its_registry_with_that_registrys_token_only() 
     let publish = steps(job(&crate_flow, "publish-crates"));
     let (_, role, body) = publish.last().unwrap();
     assert_eq!(role, "holder");
-    assert!(body.contains("REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}"));
+    assert!(body.contains("CHANNEL_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}"));
     assert!(!body.contains("NPM_PUBLISH_TOKEN"));
     // The token goes to the tool in a file that exists for this step only, never through argv or the tool's environment.
     let text = script(&crate_flow, "publish-crates", "Publish to crates");
@@ -1236,7 +1250,7 @@ fn a_library_release_publishes_to_its_registry_with_that_registrys_token_only() 
         "{text}"
     );
     assert!(
-        text.contains("unset REGISTRY_TOKEN") && text.contains("trap 'rm -f \"$token_file\"' EXIT")
+        text.contains("unset CHANNEL_TOKEN") && text.contains("trap 'rm -f \"$token_file\"' EXIT")
     );
     assert!(
         script(&npm_flow, "publish-npm", "Publish to npm").contains("release publish npm --repo .")
@@ -1245,7 +1259,7 @@ fn a_library_release_publishes_to_its_registry_with_that_registrys_token_only() 
         .last()
         .unwrap()
         .2
-        .contains("REGISTRY_TOKEN: ${{ secrets.NPM_PUBLISH_TOKEN }}"));
+        .contains("CHANNEL_TOKEN: ${{ secrets.NPM_PUBLISH_TOKEN }}"));
     // The registry token is in no other job and no other step of either workflow.
     for (flow, secret) in [
         (&crate_flow, "CRATES_IO_TOKEN"),
@@ -1312,7 +1326,7 @@ fn the_publish_table_is_refused_where_it_cannot_work() {
     )
     .unwrap_err()
     .to_string();
-    assert!(error.contains("twice"), "{error}");
+    assert!(error.contains("one secret, one purpose"), "{error}");
     let error = render(
         repository(
             &manifest("[publish]\nread_secret = \"lower\"\n"),
