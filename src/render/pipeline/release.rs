@@ -51,6 +51,9 @@ fn token_step(name: &str, command: &str) -> Step {
         .env("CIDR_FORGE_TOKEN", "${{ github.token }}")
 }
 
+/// The ref condition of the jobs that start or write a release: only a dispatch on main runs them.
+const MAIN_ONLY: &str = "github.ref == 'refs/heads/main'";
+
 fn base_job(id: &str, runs_on: &str, writes: bool) -> Job {
     let mut job = Job::new(id, runs_on);
     job.permissions = vec![
@@ -72,6 +75,8 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
 
     // The first look: refuse a release that must not start, before anything is built.
     let mut preflight = base_job("preflight", RUNNER, false);
+    // Every later job needs it, so a dispatch on another branch stops here and the release jobs below are skipped.
+    preflight.condition = Some(format!("${{{{ {MAIN_ONLY} }}}}"));
     preflight.steps.push(tool(RUNNER));
     preflight.steps.push(source_step());
     preflight.steps.push(token_step(
@@ -116,6 +121,8 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
     // The draft: every file of the build, in one release that exists once.
     let mut draft = base_job("upload", RUNNER, true);
     draft.needs = vec!["build".into()];
+    // Its own condition, so the job token's release write never runs off main even if a later edit drops a `needs`.
+    draft.condition = Some(format!("${{{{ {MAIN_ONLY} }}}}"));
     draft.steps.push(tool(RUNNER));
     draft.steps.push(source_step());
     draft.steps.push(download(
@@ -167,7 +174,7 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
     promote.needs.extend(before.iter().cloned());
     let finished: Vec<String> = before.iter().map(|b| format!(" && {}", done(b))).collect();
     promote.condition = Some(format!(
-        "${{{{ !cancelled() && needs.upload.result == 'success'{} }}}}",
+        "${{{{ !cancelled() && needs.upload.result == 'success'{} && {MAIN_ONLY} }}}}",
         finished.concat()
     ));
     promote.steps.push(tool(RUNNER));
@@ -194,10 +201,9 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
     let mut handoff = Job::new("handoff", RUNNER);
     handoff.needs = vec!["promote".into()];
     // Only a dispatch on main hands anything to the unit (the same condition the delivery jobs have).
-    handoff.condition = Some(
-        "${{ !cancelled() && needs.promote.result == 'success' && github.ref == 'refs/heads/main' }}"
-            .into(),
-    );
+    handoff.condition = Some(format!(
+        "${{{{ !cancelled() && needs.promote.result == 'success' && {MAIN_ONLY} }}}}"
+    ));
     handoff.permissions = vec![("contents".into(), "read".into())];
     handoff.timeout_minutes = Some(5);
     handoff.steps.push(Step::run(

@@ -1554,6 +1554,26 @@ fn a_destination_the_pinned_release_tool_cannot_run_is_refused_in_every_spelling
 }
 
 #[test]
+fn a_release_dispatch_off_main_starts_no_job_that_writes() {
+    let root = releasing(BINARY_TOML);
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/release.yml");
+    let main = "github.ref == 'refs/heads/main'";
+    // The first job stops a dispatch on any other branch; `upload` and `promote` (the job token's release write) say it themselves.
+    for id in ["preflight", "upload", "promote", "handoff"] {
+        let text = job(&workflow, id);
+        let condition = text
+            .lines()
+            .find(|line| line.trim_start().starts_with("if:"))
+            .unwrap_or_else(|| panic!("{id} has no condition:\n{text}"));
+        assert!(condition.contains(main), "{id}: {condition}");
+    }
+    // Every other job is chained to them: a job that needs a skipped job does not run.
+    assert!(job(&workflow, "build").contains("needs: [preflight]"));
+    assert!(job(&workflow, "upload").contains("needs: [build]"));
+}
+
+#[test]
 fn the_start_command_is_a_key_that_defaults_to_systemctl_and_the_release_handoff_runs_on_main_only()
 {
     let root = releasing(BINARY_TOML);

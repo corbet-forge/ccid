@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The rendered `release.yml` limits `preflight`, `upload` and `promote` to `github.ref == 'refs/heads/main'` (as `handoff` already was): a dispatch on another branch no longer starts the jobs that hold the job token's release write; `build` and the legs follow from `needs`.
 - Release and delivery are jobs of the repository's pipeline, and no publishing credential is an Actions secret. A manifest with
   a `[publish]` table and a `.ci/release.toml` renders `.forgejo/workflows/release.yml` (or `release-<program>.yml`): `preflight`,
   `build`, `upload`, one leg per declared OS on its own label, `promote` (stage, seal, promote) and `handoff`; a `[deliver]`

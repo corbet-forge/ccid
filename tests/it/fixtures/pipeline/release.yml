@@ -14,6 +14,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   preflight:
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: linux
     permissions:
       contents: read
@@ -274,6 +275,7 @@ jobs:
           if-no-files-found: error
   upload:
     needs: [build]
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: linux
     permissions:
       contents: write
@@ -663,7 +665,7 @@ jobs:
           "$CIDR_BIN" release leg put macos --repo . --program 'tool' --work "$RUNNER_TEMP/leg"
   promote:
     needs: [upload, leg-windows, leg-macos]
-    if: ${{ !cancelled() && needs.upload.result == 'success' && (needs.leg-windows.result == 'success' || needs.leg-windows.result == 'skipped') && (needs.leg-macos.result == 'success' || needs.leg-macos.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.upload.result == 'success' && (needs.leg-windows.result == 'success' || needs.leg-windows.result == 'skipped') && (needs.leg-macos.result == 'success' || needs.leg-macos.result == 'skipped') && github.ref == 'refs/heads/main' }}
     runs-on: linux
     permissions:
       contents: write
