@@ -1026,6 +1026,7 @@ read_secret = "FORGE_READ_TOKEN"
 crates_secret = "CRATES_IO_TOKEN"
 npm_secret = "NPM_PUBLISH_TOKEN"
 pypi_secret = "PYPI_PUBLISH_TOKEN"
+jsr_secret = "JSR_PUBLISH_TOKEN"
 "#;
 
 const BINARY_TOML: &str = r#"schema = 1
@@ -1051,6 +1052,7 @@ const LIBRARIES_TOML: &str = r#"schema = 1
 name = "cvlib"
 kind = "crate"
 version = "Cargo.toml"
+channels = ["forge", "jsr"]
 
 [[program]]
 name = "cvpkg"
@@ -1234,6 +1236,25 @@ fn a_library_release_publishes_to_its_registry_with_that_registrys_token_only() 
     }
     assert!(job(&crate_flow, "publish-crates").contains("needs: [promote]"));
     assert!(job(&npm_flow, "publish-npm").contains("needs: [promote]"));
+    // JSR: the same shape, the key as a file (never a command line), its own secret in that step only; a crate that goes to both
+    // registries has one job each, and neither job holds the other's token.
+    let jsr = script(&crate_flow, "publish-jsr", "Publish to jsr");
+    assert!(
+        jsr.contains("release publish jsr --repo . --program 'cvlib' --token-file \"$token_file\""),
+        "{jsr}"
+    );
+    assert!(
+        !jsr.contains("JSR_PUBLISH_TOKEN"),
+        "the secret is in the env block, not in the script"
+    );
+    assert!(steps(job(&crate_flow, "publish-jsr"))
+        .last()
+        .unwrap()
+        .2
+        .contains("CHANNEL_TOKEN: ${{ secrets.JSR_PUBLISH_TOKEN }}"));
+    assert_eq!(crate_flow.matches("JSR_PUBLISH_TOKEN").count(), 1);
+    assert_eq!(crate_flow.matches("CRATES_IO_TOKEN").count(), 1);
+    assert!(!npm_flow.contains("publish-jsr"));
     // One job per destination: a crate program has no npm job and the other way round.
     assert!(!crate_flow.contains("publish-npm") && !npm_flow.contains("publish-crates"));
     let publish = steps(job(&crate_flow, "publish-crates"));

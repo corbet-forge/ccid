@@ -37,17 +37,21 @@ pub(crate) enum Channel {
     Crates,
     Npm,
     Pypi,
+    /// JSR, through its HTTP API with the credential read from a file (the command line of `deno publish` cannot carry it).
+    Jsr,
 }
 
 impl Channel {
     /// The names a `channels = [...]` entry may use, in the order the jobs are rendered.
-    pub(crate) const ALL: [Channel; 3] = [Channel::Crates, Channel::Npm, Channel::Pypi];
+    pub(crate) const ALL: [Channel; 4] =
+        [Channel::Crates, Channel::Npm, Channel::Pypi, Channel::Jsr];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Channel::Crates => "crates",
             Channel::Npm => "npm",
             Channel::Pypi => "pypi",
+            Channel::Jsr => "jsr",
         }
     }
 
@@ -57,12 +61,18 @@ impl Channel {
             .find(|channel| channel.name() == name)
     }
 
+    /// A channel of libraries: a program that is a binary does not go to it.
+    fn libraries_only(self) -> bool {
+        matches!(self, Channel::Jsr)
+    }
+
     /// The kind whose package this channel carries, for a channel that is a registry of one kind of library.
     fn own_kind(self) -> Option<Kind> {
         match self {
             Channel::Crates => Some(Kind::Crate),
             Channel::Npm => Some(Kind::Npm),
             Channel::Pypi => Some(Kind::Pypi),
+            Channel::Jsr => None,
         }
     }
 }
@@ -239,6 +249,13 @@ pub(crate) fn release(repo: &Path) -> Result<Option<Vec<Program>>> {
             channels.push(own);
         }
         for channel in &channels {
+            if channel.libraries_only() && kind == Kind::Binary {
+                return Err(failure(format!(
+                    "{RELEASE_FILE}: program {} is a binary and cannot go to {}, a channel of libraries",
+                    program.name,
+                    channel.name()
+                )));
+            }
             if let Some(own) = channel.own_kind() {
                 if own != kind {
                     return Err(failure(format!(
@@ -379,7 +396,7 @@ mod tests {
         )]);
         let error = release(repo.path()).unwrap_err().to_string();
         assert!(
-            error.contains("gopher") && error.contains("crates, npm, pypi"),
+            error.contains("gopher") && error.contains("crates, npm, pypi, jsr"),
             "{error}"
         );
     }

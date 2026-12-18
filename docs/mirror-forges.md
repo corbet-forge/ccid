@@ -46,8 +46,8 @@ no repository carries the files any more; from then on a check at every schema n
 
 - `ccid job-run --mirror`, the entry point of the pull-request and merge-request check, and the manifest keys
   `mirror` and `mirror_reason` of a verdict job are gone. A manifest that still names the keys is refused.
-- `registries = ["jsr"]` in `[release]` is refused: nothing publishes to JSR until it can be done from our side
-  (R46). The other registries are unchanged ([release.md](release.md)).
+- `registries = ["jsr"]` in `[release]` was refused until JSR could be published from our side (R46); it is a declared registry
+  now, published with the key read from a file ([release.md](release.md), [pipeline.md](pipeline.md)).
 - The report of `ccid render` no longer has a `forge_only` list.
 - Remote jobs (`scheduler = "remote"`) are retired the same way: nothing dispatches a provider workflow on a copy any
   more. At schemas 1 and 2 `render` does not record them in `.ci/jobs.json` and `render --check` accepts the declaration

@@ -26,6 +26,10 @@
   `pypi` kind joins `crate` and `npm`); `channels = [...]` adds destinations. Each channel is one `publish-<channel>` job after
   `promote`, with its own secret in `[publish]` (`pypi_secret`, and the new optional `package_secret`) in one holder step, as a
   file. An Intel macOS platform is refused (the macos runner is Apple silicon).
+- JSR is a channel. `registries = ["jsr"]` in `[release]` is accepted (declared like `aur`: nothing is packed for it), and
+  `channels = ["jsr"]` of a library program renders `publish-jsr` with `[publish] jsr_secret`, the key handed to the release tool as
+  a file. The old refusal came from the publisher host, where `deno publish` takes the token only as an argument, which a key never
+  is allowed to be there.
 - Releases are jobs of the repository's pipeline. A manifest with a `[publish]` table (`read_secret`, `crates_secret`,
   `npm_secret`) and a `.ci/release.toml` renders `.forgejo/workflows/release.yml` (or `release-<program>.yml`): `preflight`,
   `build`, `upload`, one leg per declared OS on its own label, `promote` (stage, seal, promote) and one `publish-<registry>`

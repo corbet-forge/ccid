@@ -119,6 +119,7 @@ read_secret   = "FORGE_READ_TOKEN"      # optional: Actions secret of a read-onl
 crates_secret = "CRATES_IO_TOKEN"       # required when a program is a crate
 npm_secret    = "NPM_PUBLISH_TOKEN"     # required when a program is an npm package
 pypi_secret   = "PYPI_PUBLISH_TOKEN"    # required when a program is a Python package
+jsr_secret    = "JSR_PUBLISH_TOKEN"     # required when a program lists the channel jsr
 package_secret = "FORGE_PACKAGE_TOKEN"  # optional: a token that can write generic packages (the job token cannot)
 ```
 
@@ -129,6 +130,10 @@ one `publish-<channel>` job after `promote` with one holder step: the tool's `re
 it as a file (`--token-file`) that exists for that step only, and that channel's secret (`[publish] <channel>_secret`) mapped
 into that step alone. A destination that is deferred or stopped leaves the others green, and re-running its job reads the journal
 and the destination and builds nothing.
+
+JSR (`channels = ["jsr"]`, a channel of libraries) was refused by ccid and failed on the publisher host: `deno publish` takes the token
+only as `--token <value>`, and a key never goes into a command line. Here the key is a file the release tool reads and sends in
+the `Authorization` header of JSR's HTTP API; the table also accepts `jsr` in `[release] registries` now.
 
 `platforms` and `supported` of a program are the tool's to validate, with one exception: an Intel macOS platform is refused (the
 `macos` label is an Apple-silicon machine, and an Intel build is never made on it).

@@ -199,6 +199,8 @@ pub enum Registry {
     Npm,
     Pypi,
     Aur,
+    /// Declared, never packed: its files are the library's own, and the key goes to JSR as a file, not through a command line.
+    Jsr,
 }
 
 /// `[release]`: absent means no release surface is rendered.
@@ -572,7 +574,7 @@ impl Config {
             .registries
             .iter()
             .copied()
-            .filter(|registry| *registry != Registry::Aur)
+            .filter(|registry| !matches!(registry, Registry::Aur | Registry::Jsr))
             .collect();
         if let Some(registry) = packed.iter().find(|r| !published.contains(r)) {
             return Err(failure(format!(
@@ -1024,16 +1026,13 @@ mod tests {
     fn registries_are_a_closed_set() {
         let ok = config("kind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"p\"]\nregistries = [\"crates\", \"npm\"]\n");
         assert_eq!(ok.registries, vec![Registry::Crates, Registry::Npm]);
-        // JSR accepts a publish from a GitHub workflow only (OIDC): CI on a mirror forge, which the operating model
-        // rules out (R6, R7, R46). It is not a registry of this set until it can be published from our side.
-        for unknown in ["homebrew", "jsr"] {
-            assert!(
-                toml::from_str::<Config>(&format!(
-                    "kind = \"library\"\nversion = \"Cargo.toml\"\nregistries = [\"{unknown}\"]\n"
-                ))
-                .is_err(),
-                "{unknown}"
-            );
-        }
+        // JSR is declared like AUR (nothing is packed for it); it is published from our side, with the key read from a file.
+        let jsr = config("kind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"p\"]\nregistries = [\"crates\", \"jsr\"]\n");
+        assert_eq!(jsr.registries, vec![Registry::Crates, Registry::Jsr]);
+        // Homebrew is a tap the pipeline generates, not a registry of this table.
+        assert!(toml::from_str::<Config>(
+            "kind = \"library\"\nversion = \"Cargo.toml\"\nregistries = [\"homebrew\"]\n"
+        )
+        .is_err());
     }
 }

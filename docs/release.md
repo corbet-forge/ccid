@@ -18,7 +18,7 @@ legs = { windows = "release-windows", macos = "release-macos" }   # the check ea
 seal = ["release-seal"]              # checks promotion runs on the complete draft to derive the manifests
 manifests = ["manifest.json"]        # the only files promotion may replace (besides SHA256SUMS)
 scratch = ["macos-tests-*"]           # draft-only: deleted by promotion before the seal, never in SHA256SUMS
-registries = ["crates"]              # crates | npm | pypi | aur
+registries = ["crates"]              # crates | npm | pypi | aur | jsr
 notes = "CHANGELOG.md"               # optional: the text of the release (default: one generated line)
 ```
 
@@ -173,8 +173,8 @@ build = ["pack"]
 The rules, all refused when the manifest is read (`render --check`, `release version`, `preflight`) or before any
 tool runs:
 
-- The keys name exactly the registries of `registries` without `aur`: a registry with no key is "published, never
-  packed", a key with no registry is "packed, never published". `jsr` is not a registry (R46). A native wheel is a
+- The keys name exactly the registries of `registries` without `aur` and `jsr`: a registry with no key is "published, never
+  packed", a key with no registry is "packed, never published". A native wheel is a
   binary with platforms (R21), not a library pack: any file other than the two above is refused by name.
 - The pack check belongs to `build` and is the only one. It is never a check of a job: a commit's verify does not pack
   (A8), and a pack is never cached, because the release run makes its files from the commit.
@@ -204,10 +204,13 @@ committed; advisories stay a check on every commit, so a vulnerable lock is red 
 
 ## JSR
 
-`jsr` is not a registry of the table. JSR accepts a publish only from a GitHub workflow (OIDC), which would be CI on
-a mirror forge (operating model R6, R7); R46 has such a registry published from our side with a key that needs no
-renewal, or not at all. Nothing publishes to JSR until that key exists, so `registries = ["jsr"]` is refused. The
-workflow `.github/workflows/jsr-publish.yml` that earlier releases rendered is retired
+`jsr` is a registry of the table, declared like `aur`: nothing is packed for it (its files are the library's own, in the release's
+source archive), so a pack check has no key for it. Until 2026-12 it was refused, and an upload failed on the publisher host:
+`deno publish` takes the token only as `--token <value>`, and a key never goes into a command line there, so the release
+tool's publication of JSR is dry-run only. The repair is not in the table: the upload goes through JSR's HTTP API with the
+credential read from a file (the `Authorization` header from a file for `curl`), which the pipeline's `publish-jsr` job
+([pipeline.md](pipeline.md)) hands to the release tool as `--token-file`. The workflow
+`.github/workflows/jsr-publish.yml` that earlier releases rendered (GitHub's OIDC) stays retired
 ([mirror-forges.md](mirror-forges.md)).
 
 ## Copies on other forges
