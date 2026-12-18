@@ -45,11 +45,15 @@ pub(crate) enum Channel {
     Typst,
     /// Debian packages, to the package registry the owner names.
     Deb,
+    /// The Homebrew tap: the formula is generated from the release's versions and checksums and written to the tap.
+    Homebrew,
+    /// The Scoop bucket: the manifest is generated the same way.
+    Scoop,
 }
 
 impl Channel {
     /// The names a `channels = [...]` entry may use, in the order the jobs are rendered.
-    pub(crate) const ALL: [Channel; 7] = [
+    pub(crate) const ALL: [Channel; 9] = [
         Channel::Crates,
         Channel::Npm,
         Channel::Pypi,
@@ -57,6 +61,8 @@ impl Channel {
         Channel::Aur,
         Channel::Typst,
         Channel::Deb,
+        Channel::Homebrew,
+        Channel::Scoop,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -68,6 +74,8 @@ impl Channel {
             Channel::Aur => "aur",
             Channel::Typst => "typst",
             Channel::Deb => "deb",
+            Channel::Homebrew => "homebrew",
+            Channel::Scoop => "scoop",
         }
     }
 
@@ -82,9 +90,22 @@ impl Channel {
         matches!(self, Channel::Jsr | Channel::Typst)
     }
 
+    /// The tool's command for the channel: a tap is written (`release tap`), everything else is published.
+    pub(crate) fn command(self) -> &'static str {
+        match self {
+            Channel::Homebrew | Channel::Scoop => "tap",
+            _ => "publish",
+        }
+    }
+
+    /// The job that feeds the channel.
+    pub(crate) fn job(self) -> String {
+        format!("{}-{}", self.command(), self.name())
+    }
+
     /// A channel of tools: only a binary goes to it (a Debian package carries the program).
     fn binaries_only(self) -> bool {
-        matches!(self, Channel::Deb)
+        matches!(self, Channel::Deb | Channel::Homebrew | Channel::Scoop)
     }
 
     /// The kind whose package this channel carries, for a channel that is a registry of one kind of library.
@@ -93,7 +114,12 @@ impl Channel {
             Channel::Crates => Some(Kind::Crate),
             Channel::Npm => Some(Kind::Npm),
             Channel::Pypi => Some(Kind::Pypi),
-            Channel::Jsr | Channel::Aur | Channel::Typst | Channel::Deb => None,
+            Channel::Jsr
+            | Channel::Aur
+            | Channel::Typst
+            | Channel::Deb
+            | Channel::Homebrew
+            | Channel::Scoop => None,
         }
     }
 }
@@ -144,6 +170,11 @@ struct RawProgram {
     /// The destinations besides the forge release (`channels = ["jsr"]`).
     #[serde(default)]
     channels: Vec<String>,
+    /// A tap is declared by its table (`[program.homebrew]`, `[program.scoop]`: what a formula or manifest needs besides the release).
+    #[serde(default)]
+    homebrew: Option<toml::Value>,
+    #[serde(default)]
+    scoop: Option<toml::Value>,
     #[serde(default)]
     platforms: Vec<String>,
     #[serde(default)]
@@ -261,6 +292,14 @@ pub(crate) fn release(repo: &Path) -> Result<Option<Vec<Program>>> {
                 ))
             })?;
             channels.push(channel);
+        }
+        for (declared, channel) in [
+            (program.homebrew.is_some(), Channel::Homebrew),
+            (program.scoop.is_some(), Channel::Scoop),
+        ] {
+            if declared {
+                channels.push(channel);
+            }
         }
         // The registry of the program's own kind is a channel of it.
         if let Some(own) = Channel::ALL
@@ -424,7 +463,8 @@ mod tests {
         )]);
         let error = release(repo.path()).unwrap_err().to_string();
         assert!(
-            error.contains("gopher") && error.contains("crates, npm, pypi, jsr, aur, typst, deb"),
+            error.contains("gopher")
+                && error.contains("crates, npm, pypi, jsr, aur, typst, deb, homebrew, scoop"),
             "{error}"
         );
     }
@@ -440,7 +480,11 @@ mod tests {
             )]);
             release(repo.path())
         };
-        assert!(one("binary", "deb").is_ok() && one("binary", "aur").is_ok());
+        assert!(
+            one("binary", "deb").is_ok()
+                && one("binary", "aur").is_ok()
+                && one("binary", "homebrew").is_ok()
+        );
         assert!(
             one("crate", "aur").is_ok()
                 && one("npm", "typst").is_ok()

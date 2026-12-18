@@ -31,6 +31,8 @@ fn secret_of(config: &Publish, channel: Channel) -> (&Option<String>, &'static s
         Channel::Aur => (&config.aur_secret, "aur_secret"),
         Channel::Typst => (&config.typst_secret, "typst_secret"),
         Channel::Deb => (&config.deb_secret, "deb_secret"),
+        Channel::Homebrew => (&config.homebrew_secret, "homebrew_secret"),
+        Channel::Scoop => (&config.scoop_secret, "scoop_secret"),
     }
 }
 
@@ -46,6 +48,8 @@ fn validate(config: &Publish, programs: &[&Program]) -> Result<()> {
         ("aur_secret", &config.aur_secret),
         ("typst_secret", &config.typst_secret),
         ("deb_secret", &config.deb_secret),
+        ("homebrew_secret", &config.homebrew_secret),
+        ("scoop_secret", &config.scoop_secret),
     ] {
         if let Some(name) = value {
             secret_name(&format!("[publish] {key}"), name)?;
@@ -275,7 +279,7 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
     // channel reaches the step that publishes to it and no other; it is handed to the tool in a file that exists for that step only.
     for channel in &program.channels {
         let (secret, _) = secret_of(config, *channel);
-        let id = format!("publish-{}", channel.name());
+        let id = channel.job();
         let mut publish = base_job(&id, RUNNER, false);
         publish.needs = vec!["promote".into()];
         publish.permissions = vec![
@@ -286,7 +290,15 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
         publish.steps.push(tool(RUNNER));
         publish.steps.push(source_step());
         let mut step = Step::run(
-            &format!("Publish to {}", channel.name()),
+            &format!(
+                "{} {}",
+                if channel.command() == "tap" {
+                    "Write the tap of"
+                } else {
+                    "Publish to"
+                },
+                channel.name()
+            ),
             Role::Holder,
             format!(
                 "set -eu\n\
@@ -295,7 +307,8 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
                  trap 'rm -f \"$token_file\"' EXIT\n\
                  printf '%s' \"$CHANNEL_TOKEN\" > \"$token_file\"\n\
                  unset CHANNEL_TOKEN\n\
-                 \"$CIDR_BIN\" release publish {} --repo . {which} --token-file \"$token_file\"\n",
+                 \"$CIDR_BIN\" release {} {} --repo . {which} --token-file \"$token_file\"\n",
+                channel.command(),
                 channel.name()
             ),
         )

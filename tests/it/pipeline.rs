@@ -1030,6 +1030,8 @@ jsr_secret = "JSR_PUBLISH_TOKEN"
 aur_secret = "AUR_SSH_KEY"
 typst_secret = "TYPST_PR_TOKEN"
 deb_secret = "DEB_REGISTRY_TOKEN"
+homebrew_secret = "TAP_HOMEBREW_TOKEN"
+scoop_secret = "TAP_SCOOP_TOKEN"
 "#;
 
 const BINARY_TOML: &str = r#"schema = 1
@@ -1044,6 +1046,16 @@ channels = ["forge", "aur", "deb"]
 legs = { macos = ["sh", ".ci/leg-macos.sh"], windows = ["sh", ".ci/leg-windows.sh"] }
 seal = ["sh", ".ci/seal.sh"]
 manifests = ["manifest.json"]
+
+[program.homebrew]
+description = "A tool"
+homepage = "https://example.test/tool"
+license = "MIT"
+
+[program.scoop]
+description = "A tool"
+homepage = "https://example.test/tool"
+license = "MIT"
 
 [[program]]
 name = "wheel"
@@ -1104,9 +1116,26 @@ fn a_binary_release_renders_the_flow_of_the_release_tool_as_the_golden() {
             "leg-macos",
             "promote",
             "publish-aur",
-            "publish-deb"
+            "publish-deb",
+            "tap-homebrew",
+            "tap-scoop"
         ]
     );
+    // The taps are written, not published: `release tap <name>`, each with the token of its own repository.
+    for (id, name, secret) in [
+        ("tap-homebrew", "homebrew", "TAP_HOMEBREW_TOKEN"),
+        ("tap-scoop", "scoop", "TAP_SCOOP_TOKEN"),
+    ] {
+        let text = script(&workflow, id, &format!("Write the tap of {name}"));
+        assert!(
+            text.contains(&format!(
+                "release tap {name} --repo . --program 'tool' --token-file \"$token_file\""
+            )),
+            "{text}"
+        );
+        assert_eq!(workflow.matches(secret).count(), 1, "{secret}");
+        assert!(job(&workflow, id).contains("needs: [promote]"));
+    }
     // The recipe's key and the package registry's token: one job each, one secret each, as files, in that step only.
     for (id, name, secret) in [
         ("publish-aur", "aur", "AUR_SSH_KEY"),

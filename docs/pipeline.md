@@ -123,6 +123,8 @@ jsr_secret    = "JSR_PUBLISH_TOKEN"     # required when a program lists the chan
 aur_secret    = "AUR_SSH_KEY"           # channel aur: the key that pushes the recipe (a file for the tool)
 typst_secret  = "TYPST_PR_TOKEN"        # channel typst: the GitHub credential that opens the pull request, used only there
 deb_secret    = "DEB_REGISTRY_TOKEN"    # channel deb: the package registry's token
+homebrew_secret = "TAP_HOMEBREW_TOKEN"  # channel homebrew: the token that writes the tap repository
+scoop_secret  = "TAP_SCOOP_TOKEN"       # channel scoop: the token that writes the bucket repository
 package_secret = "FORGE_PACKAGE_TOKEN"  # optional: a token that can write generic packages (the job token cannot)
 ```
 
@@ -140,6 +142,7 @@ and the destination and builds nothing.
 | `jsr`, `typst` | libraries (Typst Universe is a paced pull request to the packages repository; GitHub is used only there) | `release publish <channel>` |
 | `aur` | any program (the recipe is checked and pushed over ssh) | `release publish aur` |
 | `deb` | binaries (the `.deb` is an asset of the build) | `release publish deb` |
+| `homebrew`, `scoop` | binaries; declared by the program's table `[program.homebrew]` / `[program.scoop]` (description, homepage, license, ...) | `release tap <channel>`: the formula or manifest is GENERATED from the release's versions and checksums and written to the tap repository; nobody edits it by hand. Job `tap-<channel>` |
 
 JSR (`channels = ["jsr"]`, a channel of libraries) was refused by ccid and failed on the publisher host: `deno publish` takes the token
 only as `--token <value>`, and a key never goes into a command line. Here the key is a file the release tool reads and sends in

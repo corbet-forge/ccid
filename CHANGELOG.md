@@ -32,6 +32,9 @@
   is allowed to be there.
 - The channels `aur`, `typst` (libraries) and `deb` (binaries) render `publish-aur`, `publish-typst` and `publish-deb` with
   `[publish] aur_secret`, `typst_secret` and `deb_secret`, each in its own job and step, as a file.
+- The Homebrew tap and the Scoop bucket are channels of a binary program, declared by its `[program.homebrew]` and
+  `[program.scoop]` tables: `tap-homebrew` and `tap-scoop` jobs run `release tap <channel>` (the file is generated from the
+  release's versions and checksums), with `[publish] homebrew_secret` and `scoop_secret`.
 - Releases are jobs of the repository's pipeline. A manifest with a `[publish]` table (`read_secret`, `crates_secret`,
   `npm_secret`) and a `.ci/release.toml` renders `.forgejo/workflows/release.yml` (or `release-<program>.yml`): `preflight`,
   `build`, `upload`, one leg per declared OS on its own label, `promote` (stage, seal, promote) and one `publish-<registry>`

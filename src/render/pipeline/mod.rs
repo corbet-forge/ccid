@@ -73,6 +73,10 @@ pub struct Publish {
     pub typst_secret: Option<String>,
     /// The Actions secret of the Debian package registry token (channel `deb`).
     pub deb_secret: Option<String>,
+    /// The Actions secret of the token that writes the Homebrew tap (channel `homebrew`, declared by `[program.homebrew]`).
+    pub homebrew_secret: Option<String>,
+    /// The Actions secret of the token that writes the Scoop bucket (channel `scoop`, declared by `[program.scoop]`).
+    pub scoop_secret: Option<String>,
 }
 
 /// An Actions secret name: plain uppercase token, none of the prefixes the forge or ccid own.
