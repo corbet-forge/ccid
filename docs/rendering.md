@@ -235,7 +235,7 @@ submodules = false                      # default true: the checkout fetches the
 checks = ["test"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]  # the only command a Forgejo job takes
-paths = ["src/**", "Cargo.toml"]        # optional push path filter (all jobs of the workflow)
+paths = ["src/**", "Cargo.toml"]        # optional path filter of push and pull_request (all jobs of the workflow; never on pull requests for a workflow with a gating job)
 events = ["push", "pull_request"]       # optional; default push, pull_request and manual
 push_branches = ["main"]                # optional; default main
 siblings = { cdate = "main", cink = "<40-hex commit>" }  # optional; see below
