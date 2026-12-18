@@ -76,6 +76,15 @@ The tool's own deadline bounds the wait for the new version.
 (`awaiting the permit`, `awaiting first activation`). The job stays green, so the last step of each delivery job, `Show the
 delivery status`, reads the commit's statuses and prints that description into the log and the run summary.
 
+### The job token and packages
+
+On the forge these workflows run on (Forgejo 17.0.2, tested in throwaway repositories) the job token cannot write generic
+packages (401, in a user namespace and in an organisation, with `permissions: packages: write` set); it can write commit statuses
+and releases, read the repository and read an existing private package of its owner. The release files and the delivery journal
+are generic packages, so `[deliver]` takes an optional `package_secret`, the Actions secret of a token that can write them; it
+replaces the job token in the `release` job's publish step and in the delivery and rollback steps. Without it the job token is used
+and those steps fail with 401.
+
 ### Assumptions about the runner and the forge
 
 | Assumption | Where it matters |
@@ -162,6 +171,12 @@ job has no checkout and no `code` step; no step traces its commands (`set -x`); 
 `persist-credentials: false`. The source step does not use a checkout action at all: it passes the job token to ONE `git`
 command with `-c http.extraHeader=...`, so nothing is written to the repository's configuration and no later step finds a
 credential in `.git`.
+
+This is a rule about the workflows ccid renders, not a boundary: a branch can replace the workflow file, map the secret
+anywhere and print it, because a run of a push to any branch (and of a same-repository pull request) receives the repository's
+secrets and the forge has no way to scope a secret to a branch, a tag or an environment. A credential a branch must not obtain
+lives where a branch cannot run: in a protected repository whose own runner serves that repository alone, or in a host unit. The
+analysis is in the architecture notes (`SECRET-ENFORCEMENT`); ccid renders the workflow of such a repository the same way.
 
 A violation in the committed file makes `ccid render --check` fail with the job, the step and what it exposes
 (`...exposes a credential to code that must not hold one: job build, step Build site: runs repository code and is given a

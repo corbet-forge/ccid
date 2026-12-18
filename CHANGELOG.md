@@ -10,6 +10,9 @@
   `job-run` does for `fetch_keys` (`GIT_SSH_COMMAND`, key files, `CCID_FETCH_KEY_*` removed) for one command, with no
   checkout and no manifest. The channel may carry other tools as members (`tools.<name>`). `.ci/release.toml` and
   `.ci/delivery.toml` are data files of the `render_schema = 3` surface. See `docs/pipeline.md`.
+- `[deliver]` takes an optional `package_secret`: the Actions secret of a token that can write generic packages, which the job
+  token cannot (the forge answers 401). It replaces the job token in the steps that publish the release files and run the
+  delivery tool. `docs/pipeline.md` says what the isolation rule is and is not (a branch can replace the workflow file).
 - Forgejo jobs can read private crates from the forge's cargo registry with `fetch_tokens = ["example-crates"]` (cargo registry
   names). The renderer maps the Actions secret `CARGO_REGISTRIES_<NAME>_TOKEN` into the `job-run` step as
   `CCID_FETCH_TOKEN_<NAME>`; `job-run` runs `cargo fetch --locked` with `CARGO_REGISTRIES_<NAME>_TOKEN` in that process

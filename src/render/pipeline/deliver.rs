@@ -38,6 +38,14 @@ pub(super) fn timeout_minutes(deadline_secs: u64) -> u32 {
 
 fn validate(config: &Deliver, known_hosts: &[String], targets: &[Target]) -> Result<()> {
     super::secret_name("[deliver] secret", &config.secret)?;
+    if let Some(name) = &config.package_secret {
+        super::secret_name("[deliver] package_secret", name)?;
+        if *name == config.secret || config.fetch_keys.contains(name) {
+            return Err(failure(
+                "[deliver] package_secret names an Actions secret that has another purpose here",
+            ));
+        }
+    }
     ssh_url("[deliver] permit_repo", &config.permit_repo)?;
     if config.fetch_keys.is_empty() {
         return Err(failure(
@@ -111,7 +119,7 @@ fn build_job(programs: &[&str]) -> Job {
 }
 
 /// The release job: the files of the build are published to the forge's generic package registry with the job token.
-fn release_job(programs: &[&str]) -> Job {
+fn release_job(config: &Deliver, programs: &[&str]) -> Job {
     let mut job = Job::new("release", RUNNER);
     job.needs = vec!["build".into()];
     job.condition = Some(PUSH_MAIN.to_owned());
@@ -141,7 +149,7 @@ fn release_job(programs: &[&str]) -> Job {
                     quote(program)
                 ),
             )
-            .env("CIDR_FORGE_TOKEN", "${{ github.token }}")
+            .env("CIDR_FORGE_TOKEN", &super::package_token(&config.package_secret))
             .env("FORGE_OWNER", "${{ github.repository_owner }}"),
         );
     }
@@ -192,7 +200,10 @@ fn secret_env(step: Step, config: &Deliver) -> Step {
             "CIDD_CLOUDFLARE_TOKEN",
             &format!("${{{{ secrets.{} }}}}", config.secret),
         )
-        .env("CIDD_FORGE_TOKEN", "${{ github.token }}");
+        .env(
+            "CIDD_FORGE_TOKEN",
+            &super::package_token(&config.package_secret),
+        );
     for key in &config.fetch_keys {
         step = step.env(
             &format!("CCID_FETCH_KEY_{key}"),
@@ -318,7 +329,7 @@ pub(super) fn render(
         }
     }
     let used: Vec<&str> = used.into_iter().collect();
-    let mut jobs = vec![build_job(&used), release_job(&used)];
+    let mut jobs = vec![build_job(&used), release_job(config, &used)];
     for target in targets {
         jobs.push(deliver_job(config, known_hosts, target));
     }

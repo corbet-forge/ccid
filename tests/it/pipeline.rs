@@ -1538,3 +1538,48 @@ fn the_acceptance_probe_shows_nothing_in_every_step_that_runs_the_repositorys_co
         );
     }
 }
+
+#[test]
+fn a_package_secret_replaces_the_job_token_where_packages_are_written() {
+    // The job token cannot write generic packages (the forge answers 401), so a repository can name the secret of a token that can.
+    let manifest = format!("{MANIFEST}{DELIVER}package_secret = \"FORGE_PACKAGE_TOKEN\"\n");
+    let root = repository(
+        &manifest,
+        &[
+            (".ci/release.toml", RELEASE_TOML),
+            (".ci/delivery.toml", DELIVERY_TOML),
+        ],
+    );
+    render(root.path(), false).unwrap();
+    render(root.path(), true).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
+    let secret = "${{ secrets.FORGE_PACKAGE_TOKEN }}";
+    let of = |id: &str, step: &str| {
+        steps(job(&workflow, id))
+            .into_iter()
+            .find(|(name, _, _)| name == step)
+            .unwrap()
+            .2
+    };
+    assert!(of("release", "Publish site").contains(&format!("CIDR_FORGE_TOKEN: {secret}")));
+    assert!(of("deliver-site", "Deliver site").contains(&format!("CIDD_FORGE_TOKEN: {secret}")));
+    assert!(of("rollback-site", "Roll site back").contains(&format!("CIDD_FORGE_TOKEN: {secret}")));
+    assert_eq!(workflow.matches(secret).count(), 3);
+    // Only holder steps carry it: the audit passes, and the default workflow carries no such secret.
+    let default = delivering();
+    render(default.path(), false).unwrap();
+    assert!(!read(default.path(), ".forgejo/workflows/deliver.yml").contains("FORGE_PACKAGE_TOKEN"));
+    // It is a secret of its own, not one of the others.
+    let clash = manifest.replace("FORGE_PACKAGE_TOKEN", "CLOUDFLARE_DEPLOY_TOKEN");
+    let root = repository(
+        &clash,
+        &[
+            (".ci/release.toml", RELEASE_TOML),
+            (".ci/delivery.toml", DELIVERY_TOML),
+        ],
+    );
+    assert!(render(root.path(), false)
+        .unwrap_err()
+        .to_string()
+        .contains("package_secret"));
+}

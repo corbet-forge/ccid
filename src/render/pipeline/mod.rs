@@ -39,6 +39,11 @@ pub struct Deliver {
     /// Seconds the new version has to answer before it is rolled back (default 120).
     #[serde(default = "default_deadline")]
     pub deadline_secs: u64,
+    /// The Actions secret of a token that can write generic packages. The job token cannot (the forge answers 401), and the
+    /// release files and the delivery journal are generic packages; with it set, the steps that write packages and the delivery
+    /// step use it instead of the job token. Absent: the job token.
+    #[serde(default)]
+    pub package_secret: Option<String>,
 }
 
 fn default_deadline() -> u64 {
@@ -51,6 +56,9 @@ fn default_deadline() -> u64 {
 pub struct Publish {
     /// The Actions secret of a read-only forge token: the draft is read with it in the steps that fetch the draft.
     pub read_secret: Option<String>,
+    /// The Actions secret of a token that can write generic packages (the job token cannot): the publish jobs write their
+    /// journal with it. Absent: the job token.
+    pub package_secret: Option<String>,
     /// The Actions secret of the crates.io token (required when a program is a crate).
     pub crates_secret: Option<String>,
     /// The Actions secret of the npm token (required when a program is an npm package).
@@ -60,6 +68,14 @@ pub struct Publish {
 /// An Actions secret name: plain uppercase token, none of the prefixes the forge or ccid own.
 pub(crate) fn secret_name(what: &str, name: &str) -> Result<()> {
     crate::jobs::validate_fetch_key_name(name).map_err(|error| failure(format!("{what}: {error}")))
+}
+
+/// The expression of the token that writes packages: the declared secret, else the job token.
+pub(crate) fn package_token(secret: &Option<String>) -> String {
+    match secret {
+        Some(name) => format!("${{{{ secrets.{name} }}}}"),
+        None => "${{ github.token }}".to_owned(),
+    }
 }
 
 /// `ssh://host[:port]/owner/name.git` made of plain characters only (it ends up in a shell word).
