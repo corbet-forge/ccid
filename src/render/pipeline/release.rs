@@ -170,6 +170,12 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
 
     // The promotion: stage the draft, seal it (the repository's command, no credential), make it public.
     let mut promote = base_job("promote", RUNNER, true);
+    // `release promote` records the digest of the public `SHA256SUMS` as the commit status `release-sums` (once; the publish
+    // unit and cidd require it), so this job, and only this one, may write statuses. It keeps the main-only condition below.
+    promote.permissions = vec![
+        ("contents".into(), "write".into()),
+        ("statuses".into(), "write".into()),
+    ];
     promote.needs = vec!["upload".into()];
     promote.needs.extend(before.iter().cloned());
     let finished: Vec<String> = before.iter().map(|b| format!(" && {}", done(b))).collect();

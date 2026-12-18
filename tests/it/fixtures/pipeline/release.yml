@@ -669,7 +669,7 @@ jobs:
     runs-on: linux
     permissions:
       contents: write
-      statuses: read
+      statuses: write
     env:
       CI_COMMIT_SHA: ${{ github.sha }}
     steps:

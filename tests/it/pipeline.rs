@@ -1574,6 +1574,33 @@ fn a_release_dispatch_off_main_starts_no_job_that_writes() {
 }
 
 #[test]
+fn only_the_promotion_may_write_commit_statuses_and_it_keeps_the_main_only_condition() {
+    // `release promote` records the digest of SHA256SUMS as the commit status `release-sums`; no other job writes statuses.
+    let root = releasing(BINARY_TOML);
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/release.yml");
+    let promote = job(&workflow, "promote");
+    assert!(promote.contains("statuses: write"), "{promote}");
+    assert!(promote.contains("contents: write"), "{promote}");
+    assert!(
+        promote.contains("github.ref == 'refs/heads/main'"),
+        "{promote}"
+    );
+    for id in [
+        "preflight",
+        "build",
+        "upload",
+        "leg-macos",
+        "leg-windows",
+        "handoff",
+    ] {
+        let text = job(&workflow, id);
+        assert!(!text.contains("statuses: write"), "{id}:\n{text}");
+    }
+    assert_eq!(workflow.matches("statuses: write").count(), 1);
+}
+
+#[test]
 fn the_start_command_is_a_key_that_defaults_to_systemctl_and_the_release_handoff_runs_on_main_only()
 {
     let root = releasing(BINARY_TOML);

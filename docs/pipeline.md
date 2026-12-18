@@ -120,7 +120,7 @@ preflight -> build -> upload -> leg-windows -> leg-macos -> promote -> handoff
 | `build` | tools, source, the leg plan, `release build --out` (the repository's code), the build handed over as an artifact | none |
 | `upload` | tools, source, the build of this run, `release upload --from` (the draft of the exact commit, every file checked by size) | the job token |
 | `leg-<os>` | on that OS label, only when the version holds a platform of it (the `build` job says so in its outputs), one after the other: `leg fetch`, `leg run` (the leg's command), `leg put` | the job token, except `leg run`: none |
-| `promote` | `stage`, `seal` (the repository's seal command: none), `promote`: the draft becomes the public release | the job token, except `seal`: none |
+| `promote` | `stage`, `seal` (the repository's seal command: none), `promote`: the draft becomes the public release, then the commit status `release-sums` (the digest of its `SHA256SUMS`, written once; the publish unit and cidd compare it) | the job token (`statuses: write`, only this job), except `seal`: none |
 | `handoff` | after `promote`, on main only: writes `REPO=<owner/name>` to the request directory and starts `<unit>@<commit>.service` | nothing |
 
 The release workflow ends in the hand-off like the delivery: `handoff` holds no key, and what the run builds before it is the CI check
