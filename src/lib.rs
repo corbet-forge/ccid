@@ -100,6 +100,7 @@ mod heavy_lock;
 #[cfg(unix)]
 pub mod job_run;
 pub mod jobs;
+mod kache_metrics;
 pub mod lock_refresh;
 mod narrowing;
 mod pack;
@@ -868,9 +869,19 @@ fn run_checks_inner(
         .map(|scratch| scratch.path().to_owned())
         .or_else(|| _scratch.as_ref().map(|scratch| scratch.path().to_owned()));
     let scratch_for_profile = scratch_for_kache.clone();
-    if let Some(scratch) = scratch_for_kache {
-        cache::prepare_kache_runtime(&mut environment, &scratch);
-    }
+    // The job's compile-cache metrics are written when the job ends, before the scratch (declared above) goes: declared after it, so it
+    // drops first. It needs a sink named by the runner, and never fails the job.
+    let _kache_metrics = match scratch_for_kache {
+        Some(scratch) => {
+            cache::prepare_kache_runtime(&mut environment, &scratch);
+            Some(kache_metrics::JobMetrics::new(
+                &environment,
+                &scratch,
+                &selected.join(","),
+            ))
+        }
+        None => None,
+    };
     compile_cache::prepare_go(&mut environment);
     let _compiler_cache = compile_cache::CompilerCache::prepare(&root, &mut environment);
     let mut runner = {

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Compile-cache metrics: when the runner names a directory in `CCID_KACHE_METRICS_DIR`, ccid reads kache's `events.jsonl` from the
+  job's scratch just before dropping it and writes one small JSON file there (checks, repository, commit, event counts by `result`,
+  bytes), renamed into place; nothing is written and nothing fails without events. See `docs/kache-metrics.md`.
 - Delivery is a job of the repository's own pipeline. A manifest with a `[deliver]` table (`secret`, `permit_repo`,
   `fetch_keys`, optional `deadline_secs`) and a `.ci/delivery.toml` renders `.forgejo/workflows/deliver.yml`: `build` (the
   repository's code, no credential), `release` (the files to the forge's generic package registry), `deliver-<target>`
