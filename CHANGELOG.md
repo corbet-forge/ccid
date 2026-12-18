@@ -4,8 +4,9 @@
 
 - The channels follow the release tool as it is: a job is rendered only for a channel the tool has a command for. Today that is the
   Homebrew tap and the Scoop bucket (`tap-<channel>`: `release tap <channel> --tap OWNER/NAME`, `[publish] homebrew_tap` /
-  `scoop_tap`, the optional `homebrew_secret` / `scoop_secret` as `CIDR_TAP_TOKEN`). The registries and the other channels are
-  declared and validated, render nothing, and the workflow's header lists them as waiting for `release publish`.
+  `scoop_tap`, the optional `homebrew_secret` / `scoop_secret` as `CIDR_TAP_TOKEN`). A program that goes to a channel the tool has no
+  command for (every registry, JSR, Typst Universe, the AUR, Debian) is REFUSED at `ccid render`, naming the missing
+  `release publish <channel>`: a job that can only fail at run time is never rendered.
 - Compile-cache metrics: when the runner names a directory in `CCID_KACHE_METRICS_DIR`, ccid reads kache's `events.jsonl` from the
   job's scratch just before dropping it and writes one small JSON file there (checks, repository, commit, event counts by `result`,
   bytes), renamed into place; nothing is written and nothing fails without events. See `docs/kache-metrics.md`.

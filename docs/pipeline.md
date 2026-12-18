@@ -136,22 +136,23 @@ rebuilding. The forge release is every program's. The registry of the program's 
 the release tool refuses keys it does not know, so a repository can use it once the tool has it), and a tap is declared by the
 program's table `[program.homebrew]` or `[program.scoop]` (what a formula or manifest needs beside the release record).
 
-ccid renders a job for a channel only when the release tool has the command for it, and says which are waiting:
+ccid renders a job for a channel only when the release tool has the command for it, and REFUSES the declaration of one the tool lacks (a job that can only fail at run time is never rendered):
 
 | Channel | For | The tool's command | State |
 |---|---|---|---|
 | forge release | every program | `build`, `upload`, legs, `stage`, `seal`, `promote` | rendered |
 | `homebrew`, `scoop` | binaries | `release tap <channel> --tap OWNER/NAME` (the formula or manifest is GENERATED from the release record and written to the tap repository; nobody edits it by hand; the credential is `CIDR_TAP_TOKEN`, else the job token) | rendered as `tap-<channel>`: `[publish] homebrew_tap` / `scoop_tap` name the repository, `homebrew_secret` / `scoop_secret` the optional token |
-| `crates`, `npm`, `pypi` | implied by the kind | `release publish <channel>` | declared and validated, NOT rendered: the tool has no `publish` yet |
-| `jsr`, `typst` | libraries (Typst Universe is a paced pull request to the packages repository) | `release publish <channel>` | not rendered, as above |
-| `aur` | any program | `release publish aur` | not rendered, as above |
-| `deb` | binaries (the `.deb` is an asset of the build) | `release publish deb` | not rendered, as above |
+| `crates`, `npm`, `pypi` | implied by the kind | `release publish <channel>` | refused: the tool has no `release publish` yet |
+| `jsr`, `typst` | libraries (Typst Universe is a paced pull request to the packages repository) | `release publish <channel>` | refused, as above |
+| `aur` | any program | `release publish aur` | refused, as above |
+| `deb` | binaries (the `.deb` is an asset of the build) | `release publish deb` | refused, as above |
 
-A workflow with waiting channels says so in its header (`Declared and not rendered, the release tool has no command for them yet:
-crates, jsr.`). The generator for them exists and is tested (the credential a file for that step only, `--token-file`, the job after
-`promote`, its secret in that step alone, `[publish] <channel>_secret` required); it turns on per channel in one place
-(`Channel::rendered`) when the tool has the command. A destination that is deferred or stopped leaves the others green, and
-re-running its job reads the journal and the destination and builds nothing.
+The refusal names the program, the channel and the command the tool lacks (`program p goes to crates, but the release tool has no
+`release publish crates` yet`), so a repository learns at `ccid render` what the tool cannot do yet. The generator for the publish
+jobs exists and is tested with the commands switched on (the credential a file for that step only, `--token-file`, the job after
+`promote`, its secret in that step alone, `[publish] <channel>_secret` required); `Channel::rendered` is the one place that turns a
+channel on when the tool has its command. A destination that is deferred or stopped leaves the others green, and re-running its job
+reads the journal and the destination and builds nothing.
 
 JSR was refused by ccid and failed on the publisher host: `deno publish` takes the token only as `--token <value>`, and a key never
 goes into a command line. The table accepts `jsr` in `[release] registries` now, and the pipeline's job hands the key to the release
@@ -160,9 +161,10 @@ tool as a file; the upload through JSR's HTTP API (the `Authorization` header re
 `platforms` and `supported` of a program are the tool's to validate, with one exception: an Intel macOS platform is refused (the
 `macos` label is an Apple-silicon machine, and an Intel build is never made on it).
 
-The programs are the file's: `kind = "binary"`, `"crate"` or `"npm"` programs get a workflow each (`release.yml`, or
+The programs are the file's: `kind = "binary"`, `"crate"`, `"npm"` or `"pypi"` programs get a workflow each (`release.yml`, or
 `release-<program>.yml` when the file declares several). Programs of every other kind (Worker bundles belong to
-`[deliver]`; PyPI, JSR, AUR, taps, Typst Universe and Debian packages are not rendered here) are neither rendered nor removed.
+`[deliver]`) are neither rendered nor removed. Today only a binary can be released: the release tool has no command to publish a
+library to a registry, so a crate, npm or PyPI program is refused (see the channel table).
 `[publish]` and the older `[release]` table both render `release.yml`; a repository has one of them.
 
 A release is cut by a deliberate dispatch on `main`, as ever; a push does not release.

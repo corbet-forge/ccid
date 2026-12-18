@@ -1044,7 +1044,6 @@ kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64", "macos-arm64", "windows-x86_64"]
 build = ["sh", ".ci/build.sh"]
-channels = ["forge", "aur", "deb"]
 legs = { macos = ["sh", ".ci/leg-macos.sh"], windows = ["sh", ".ci/leg-windows.sh"] }
 seal = ["sh", ".ci/seal.sh"]
 manifests = ["manifest.json"]
@@ -1121,12 +1120,6 @@ fn a_binary_release_renders_the_flow_of_the_release_tool_as_the_golden() {
             "tap-scoop"
         ]
     );
-    // The AUR and Debian channels are declared and validated, and render nothing until the release tool has `release publish`:
-    // the workflow says so in its header.
-    assert!(workflow.contains(
-        "# Declared and not rendered, the release tool has no command for them yet: aur, deb.\n"
-    ));
-    assert!(!workflow.contains("AUR_SSH_KEY") && !workflow.contains("DEB_REGISTRY_TOKEN"));
     // The taps are written (`release tap <manager> --tap OWNER/NAME`), each with the token of its own repository in
     // `CIDR_TAP_TOKEN` (the tool's own variable: the credential of the package-manager repository, never the job token).
     for (id, name, secret, tap) in [
@@ -1267,59 +1260,33 @@ fn only_the_steps_of_the_release_tool_that_publish_upload_or_fetch_hold_a_token(
 }
 
 #[test]
-fn a_library_release_declares_its_channels_and_renders_the_jobs_the_release_tool_has_commands_for()
-{
-    let root = releasing(LIBRARIES_TOML);
-    let report = render(root.path(), false).unwrap();
-    // Three programs: one workflow each; no leg, no seal.
-    for file in [
-        ".forgejo/workflows/release-cvlib.yml",
-        ".forgejo/workflows/release-cvpkg.yml",
-        ".forgejo/workflows/release-cvwheel.yml",
+fn a_channel_the_release_tool_has_no_command_for_is_refused_never_rendered() {
+    // The release tool has `release tap` and no `release publish <channel>`: a program that goes to a registry, JSR, Typst Universe,
+    // the AUR or Debian is refused with the missing command named, because a job for it could only fail at run time.
+    let release = |program: &str| format!("schema = 1\n\n[[program]]\nname = \"p\"\n{program}\n");
+    for (program, channel) in [
+        ("kind = \"crate\"\nversion = \"Cargo.toml\"", "crates"),
+        ("kind = \"npm\"\nversion = \"package.json\"", "npm"),
+        ("kind = \"pypi\"\nversion = \"pyproject.toml\"", "pypi"),
+        // A library's own registry is refused first; JSR and Typst Universe after it.
+        ("kind = \"crate\"\nchannels = [\"jsr\"]", "crates"),
+        ("kind = \"npm\"\nchannels = [\"typst\"]", "npm"),
+        ("kind = \"binary\"\nchannels = [\"aur\"]", "aur"),
+        ("kind = \"binary\"\nchannels = [\"deb\"]", "deb"),
     ] {
-        assert!(report.files.contains(&file.into()), "{file}");
-    }
-    assert!(!root.path().join(".forgejo/workflows/release.yml").exists());
-    let crate_flow = read(root.path(), ".forgejo/workflows/release-cvlib.yml");
-    let npm_flow = read(root.path(), ".forgejo/workflows/release-cvpkg.yml");
-    let wheel_flow = read(root.path(), ".forgejo/workflows/release-cvwheel.yml");
-    golden("release-cvlib.yml", &crate_flow);
-    golden("release-cvwheel.yml", &wheel_flow);
-    assert!(
-        crate_flow.contains("name: release-cvlib\n") && npm_flow.contains("name: release-cvpkg\n")
-    );
-    for flow in [&crate_flow, &npm_flow, &wheel_flow] {
-        assert!(!flow.contains("leg-") && !flow.contains("\"$CIDR_BIN\" release seal"));
-        assert!(job(flow, "promote").contains("needs: [upload]"));
-        // Registries have no command in the release tool yet: no job, no credential, and the header says what is waiting.
-        assert!(!flow.contains("publish-") && !flow.contains("CHANNEL_TOKEN"));
-        assert!(!flow.contains("_TOKEN") || flow.contains("CIDR_FORGE_TOKEN"));
-    }
-    for (flow, waiting) in [
-        (&crate_flow, "crates, jsr"),
-        (&npm_flow, "npm, typst"),
-        (&wheel_flow, "pypi"),
-    ] {
+        let toml = release(program);
+        let root = releasing(&toml);
+        let error = render(root.path(), false).unwrap_err().to_string();
         assert!(
-            flow.contains(&format!("# Declared and not rendered, the release tool has no command for them yet: {waiting}.\n")),
-            "{waiting}\n{flow}"
+            error.contains(&format!(
+                "goes to {channel}, but the release tool has no `release publish {channel}` yet"
+            )),
+            "{channel}: {error}"
         );
+        assert!(!root.path().join(".forgejo/workflows/release.yml").exists());
     }
-    for secret in [
-        "CRATES_IO_TOKEN",
-        "NPM_PUBLISH_TOKEN",
-        "PYPI_PUBLISH_TOKEN",
-        "JSR_PUBLISH_TOKEN",
-        "TYPST_PR_TOKEN",
-    ] {
-        for flow in [&crate_flow, &npm_flow, &wheel_flow] {
-            assert!(
-                !flow.contains(secret),
-                "{secret} reaches no workflow while nothing publishes"
-            );
-        }
-    }
-    render(root.path(), true).unwrap();
+    // A binary with no channel but the forge and the taps renders.
+    render(releasing(BINARY_TOML).path(), false).unwrap();
 }
 
 #[test]

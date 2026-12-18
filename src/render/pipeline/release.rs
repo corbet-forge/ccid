@@ -96,6 +96,19 @@ fn validate(config: &Publish, programs: &[&Program], rendered: fn(Channel) -> bo
             repository_name(&format!("[publish] {key}"), repository)?;
         }
     }
+    // A channel the release tool has no command for is refused, never rendered as a job that can only fail at run time.
+    for program in programs {
+        if let Some(channel) = program.channels.iter().find(|c| !rendered(**c)) {
+            return Err(failure(format!(
+                "program {} goes to {}, but the release tool has no `release {} {}` yet: ccid renders no job for it and refuses the declaration until the tool has the command (remove {} from the program to release without it)",
+                program.name,
+                channel.name(),
+                channel.command(),
+                channel.name(),
+                channel.name()
+            )));
+        }
+    }
     for program in programs {
         for channel in program.channels.iter().filter(|c| rendered(**c)) {
             if let Some((tap, key)) = tap_of(config, *channel) {
@@ -183,13 +196,7 @@ fn base_job(id: &str, runs_on: &str, writes: bool) -> Job {
     job
 }
 
-fn workflow(
-    marker: &str,
-    config: &Publish,
-    program: &Program,
-    several: bool,
-    rendered: fn(Channel) -> bool,
-) -> String {
+fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) -> String {
     let which = format!("--program {}", quote(&program.name));
     let tool = |os: &str| tools_step(&["cidr"], os);
     let mut jobs: Vec<Job> = Vec::new();
@@ -329,12 +336,7 @@ fn workflow(
     // The channels: after the public release, each destination is a job of its own (a destination that is deferred or stopped
     // leaves the others green, and re-running it reads the journal and the destination and builds nothing). The credential of a
     // channel reaches the step that publishes to it and no other; it is handed to the tool in a file that exists for that step only.
-    let mut waiting: Vec<&str> = Vec::new();
     for channel in &program.channels {
-        if !rendered(*channel) {
-            waiting.push(channel.name());
-            continue;
-        }
         let id = channel.job();
         let mut publish = base_job(&id, RUNNER, false);
         publish.needs = vec!["promote".into()];
@@ -403,18 +405,12 @@ fn workflow(
         "release".to_owned()
     };
     let group = format!("ccid-{name}-${{{{ github.ref }}}}");
-    let mut comments = vec![
+    let comments = vec![
             "The release of this repository (.ci/release.toml), cut by the release tool. One run holds the whole release:".into(),
             "`upload` makes ONE draft of the exact commit, the platform legs test it on their own runners, `promote` makes it the public release.".into(),
             "Dispatch it on main; that is the one deliberate act. A newer dispatch waits for the run that holds the draft.".into(),
             "Steps that run the repository's code hold no credential; steps that hold one run only our own binary (see docs/pipeline.md).".into(),
     ];
-    if !waiting.is_empty() {
-        comments.push(format!(
-            "Declared and not rendered, the release tool has no command for them yet: {}.",
-            waiting.join(", ")
-        ));
-    }
     let wf = Workflow {
         comments,
         name,
@@ -458,7 +454,7 @@ fn render_with(
         .map(|program| {
             (
                 path(program, several),
-                workflow(marker, config, program, several, rendered),
+                workflow(marker, config, program, several),
             )
         })
         .collect())
@@ -519,20 +515,18 @@ mod tests {
         );
         // The result obeys the isolation rule, like everything ccid renders.
         crate::render::pipeline::audit::check(text).unwrap();
-        // With the real predicate the same table renders no publish job and says what waits.
-        let files = render_with(MARKER, &secrets(), &programs, Channel::rendered).unwrap();
-        let text = files.values().next().unwrap();
+        // With the real predicate the same table is refused, naming the command the tool lacks: no job that can only fail at run time.
+        let error = render_with(MARKER, &secrets(), &programs, Channel::rendered)
+            .unwrap_err()
+            .to_string();
         assert!(
-            !text.contains("publish-")
-                && text.contains(
-                    "not rendered, the release tool has no command for them yet: crates, jsr, aur."
-                )
+            error.contains("program lib goes to crates, but the release tool has no `release publish crates` yet"),
+            "{error}"
         );
         // A channel that renders needs its secret; one that does not needs none.
         let error = render_with(MARKER, &Publish::default(), &programs, all)
             .unwrap_err()
             .to_string();
         assert!(error.contains("[publish] needs crates_secret"), "{error}");
-        render_with(MARKER, &Publish::default(), &programs, Channel::rendered).unwrap();
     }
 }

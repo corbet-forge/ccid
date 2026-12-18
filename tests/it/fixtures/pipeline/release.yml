@@ -3,7 +3,6 @@
 # `upload` makes ONE draft of the exact commit, the platform legs test it on their own runners, `promote` makes it the public release.
 # Dispatch it on main; that is the one deliberate act. A newer dispatch waits for the run that holds the draft.
 # Steps that run the repository's code hold no credential; steps that hold one run only our own binary (see docs/pipeline.md).
-# Declared and not rendered, the release tool has no command for them yet: aur, deb.
 name: release
 on:
   workflow_dispatch:
