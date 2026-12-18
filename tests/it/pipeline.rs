@@ -1027,6 +1027,9 @@ crates_secret = "CRATES_IO_TOKEN"
 npm_secret = "NPM_PUBLISH_TOKEN"
 pypi_secret = "PYPI_PUBLISH_TOKEN"
 jsr_secret = "JSR_PUBLISH_TOKEN"
+aur_secret = "AUR_SSH_KEY"
+typst_secret = "TYPST_PR_TOKEN"
+deb_secret = "DEB_REGISTRY_TOKEN"
 "#;
 
 const BINARY_TOML: &str = r#"schema = 1
@@ -1037,6 +1040,7 @@ kind = "binary"
 version = "Cargo.toml"
 platforms = ["linux-x86_64", "macos-arm64", "windows-x86_64"]
 build = ["sh", ".ci/build.sh"]
+channels = ["forge", "aur", "deb"]
 legs = { macos = ["sh", ".ci/leg-macos.sh"], windows = ["sh", ".ci/leg-windows.sh"] }
 seal = ["sh", ".ci/seal.sh"]
 manifests = ["manifest.json"]
@@ -1058,6 +1062,7 @@ channels = ["forge", "jsr"]
 name = "cvpkg"
 kind = "npm"
 version = "package.json"
+channels = ["typst"]
 
 [[program]]
 name = "cvwheel"
@@ -1097,9 +1102,30 @@ fn a_binary_release_renders_the_flow_of_the_release_tool_as_the_golden() {
             "upload",
             "leg-windows",
             "leg-macos",
-            "promote"
+            "promote",
+            "publish-aur",
+            "publish-deb"
         ]
     );
+    // The recipe's key and the package registry's token: one job each, one secret each, as files, in that step only.
+    for (id, name, secret) in [
+        ("publish-aur", "aur", "AUR_SSH_KEY"),
+        ("publish-deb", "deb", "DEB_REGISTRY_TOKEN"),
+    ] {
+        let text = script(&workflow, id, &format!("Publish to {name}"));
+        assert!(
+            text.contains(&format!(
+                "release publish {name} --repo . --program 'tool' --token-file \"$token_file\""
+            )),
+            "{text}"
+        );
+        assert_eq!(workflow.matches(secret).count(), 1, "{secret}");
+        assert!(steps(job(&workflow, id))
+            .last()
+            .unwrap()
+            .2
+            .contains(&format!("CHANNEL_TOKEN: ${{{{ secrets.{secret} }}}}")));
+    }
     // A release is a deliberate dispatch, never a push.
     assert!(workflow.contains("on:\n  workflow_dispatch:\nconcurrency:\n  group: ccid-release-${{ github.ref }}\n  cancel-in-progress: false\n"));
     // The program of another kind (a tap) is neither rendered nor mentioned.
@@ -1255,6 +1281,11 @@ fn a_library_release_publishes_to_its_registry_with_that_registrys_token_only() 
     assert_eq!(crate_flow.matches("JSR_PUBLISH_TOKEN").count(), 1);
     assert_eq!(crate_flow.matches("CRATES_IO_TOKEN").count(), 1);
     assert!(!npm_flow.contains("publish-jsr"));
+    // Typst Universe: a channel of the npm-packaged library, its GitHub credential in that one step.
+    assert!(script(&npm_flow, "publish-typst", "Publish to typst")
+        .contains("release publish typst --repo . --program 'cvpkg' --token-file"));
+    assert_eq!(npm_flow.matches("TYPST_PR_TOKEN").count(), 1);
+    assert!(job(&npm_flow, "publish-typst").contains("needs: [promote]"));
     // One job per destination: a crate program has no npm job and the other way round.
     assert!(!crate_flow.contains("publish-npm") && !npm_flow.contains("publish-crates"));
     let publish = steps(job(&crate_flow, "publish-crates"));

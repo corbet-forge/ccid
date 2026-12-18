@@ -39,12 +39,25 @@ pub(crate) enum Channel {
     Pypi,
     /// JSR, through its HTTP API with the credential read from a file (the command line of `deno publish` cannot carry it).
     Jsr,
+    /// The Arch User Repository: the recipe is checked and pushed over ssh with the key as a file.
+    Aur,
+    /// Typst Universe: a paced pull request to the packages repository, with a GitHub credential used only there.
+    Typst,
+    /// Debian packages, to the package registry the owner names.
+    Deb,
 }
 
 impl Channel {
     /// The names a `channels = [...]` entry may use, in the order the jobs are rendered.
-    pub(crate) const ALL: [Channel; 4] =
-        [Channel::Crates, Channel::Npm, Channel::Pypi, Channel::Jsr];
+    pub(crate) const ALL: [Channel; 7] = [
+        Channel::Crates,
+        Channel::Npm,
+        Channel::Pypi,
+        Channel::Jsr,
+        Channel::Aur,
+        Channel::Typst,
+        Channel::Deb,
+    ];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -52,6 +65,9 @@ impl Channel {
             Channel::Npm => "npm",
             Channel::Pypi => "pypi",
             Channel::Jsr => "jsr",
+            Channel::Aur => "aur",
+            Channel::Typst => "typst",
+            Channel::Deb => "deb",
         }
     }
 
@@ -63,7 +79,12 @@ impl Channel {
 
     /// A channel of libraries: a program that is a binary does not go to it.
     fn libraries_only(self) -> bool {
-        matches!(self, Channel::Jsr)
+        matches!(self, Channel::Jsr | Channel::Typst)
+    }
+
+    /// A channel of tools: only a binary goes to it (a Debian package carries the program).
+    fn binaries_only(self) -> bool {
+        matches!(self, Channel::Deb)
     }
 
     /// The kind whose package this channel carries, for a channel that is a registry of one kind of library.
@@ -72,7 +93,7 @@ impl Channel {
             Channel::Crates => Some(Kind::Crate),
             Channel::Npm => Some(Kind::Npm),
             Channel::Pypi => Some(Kind::Pypi),
-            Channel::Jsr => None,
+            Channel::Jsr | Channel::Aur | Channel::Typst | Channel::Deb => None,
         }
     }
 }
@@ -256,6 +277,13 @@ pub(crate) fn release(repo: &Path) -> Result<Option<Vec<Program>>> {
                     channel.name()
                 )));
             }
+            if channel.binaries_only() && kind != Kind::Binary {
+                return Err(failure(format!(
+                    "{RELEASE_FILE}: program {} is not a binary and cannot go to {}, a channel of tools",
+                    program.name,
+                    channel.name()
+                )));
+            }
             if let Some(own) = channel.own_kind() {
                 if own != kind {
                     return Err(failure(format!(
@@ -396,9 +424,40 @@ mod tests {
         )]);
         let error = release(repo.path()).unwrap_err().to_string();
         assert!(
-            error.contains("gopher") && error.contains("crates, npm, pypi, jsr"),
+            error.contains("gopher") && error.contains("crates, npm, pypi, jsr, aur, typst, deb"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn libraries_and_tools_keep_to_their_own_channels() {
+        let one = |kind: &str, channel: &str| {
+            let repo = repo_with(&[(
+                RELEASE_FILE,
+                &format!(
+                    "[[program]]\nname = \"p\"\nkind = \"{kind}\"\nchannels = [\"{channel}\"]\n"
+                ),
+            )]);
+            release(repo.path())
+        };
+        assert!(one("binary", "deb").is_ok() && one("binary", "aur").is_ok());
+        assert!(
+            one("crate", "aur").is_ok()
+                && one("npm", "typst").is_ok()
+                && one("crate", "jsr").is_ok()
+        );
+        assert!(one("crate", "deb")
+            .unwrap_err()
+            .to_string()
+            .contains("a channel of tools"));
+        assert!(one("binary", "jsr")
+            .unwrap_err()
+            .to_string()
+            .contains("a channel of libraries"));
+        assert!(one("binary", "typst")
+            .unwrap_err()
+            .to_string()
+            .contains("a channel of libraries"));
     }
 
     #[test]

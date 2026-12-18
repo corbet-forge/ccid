@@ -120,6 +120,9 @@ crates_secret = "CRATES_IO_TOKEN"       # required when a program is a crate
 npm_secret    = "NPM_PUBLISH_TOKEN"     # required when a program is an npm package
 pypi_secret   = "PYPI_PUBLISH_TOKEN"    # required when a program is a Python package
 jsr_secret    = "JSR_PUBLISH_TOKEN"     # required when a program lists the channel jsr
+aur_secret    = "AUR_SSH_KEY"           # channel aur: the key that pushes the recipe (a file for the tool)
+typst_secret  = "TYPST_PR_TOKEN"        # channel typst: the GitHub credential that opens the pull request, used only there
+deb_secret    = "DEB_REGISTRY_TOKEN"    # channel deb: the package registry's token
 package_secret = "FORGE_PACKAGE_TOKEN"  # optional: a token that can write generic packages (the job token cannot)
 ```
 
@@ -130,6 +133,13 @@ one `publish-<channel>` job after `promote` with one holder step: the tool's `re
 it as a file (`--token-file`) that exists for that step only, and that channel's secret (`[publish] <channel>_secret`) mapped
 into that step alone. A destination that is deferred or stopped leaves the others green, and re-running its job reads the journal
 and the destination and builds nothing.
+
+| Channel | For | The tool's command |
+|---|---|---|
+| `crates`, `npm`, `pypi` | implied by the kind `crate`, `npm`, `pypi` | `release publish <channel>` |
+| `jsr`, `typst` | libraries (Typst Universe is a paced pull request to the packages repository; GitHub is used only there) | `release publish <channel>` |
+| `aur` | any program (the recipe is checked and pushed over ssh) | `release publish aur` |
+| `deb` | binaries (the `.deb` is an asset of the build) | `release publish deb` |
 
 JSR (`channels = ["jsr"]`, a channel of libraries) was refused by ccid and failed on the publisher host: `deno publish` takes the token
 only as `--token <value>`, and a key never goes into a command line. Here the key is a file the release tool reads and sends in

@@ -67,6 +67,12 @@ pub struct Publish {
     pub pypi_secret: Option<String>,
     /// The Actions secret of the JSR token (required when a program lists the channel `jsr`).
     pub jsr_secret: Option<String>,
+    /// The Actions secret of the AUR ssh key (required when a program lists the channel `aur`).
+    pub aur_secret: Option<String>,
+    /// The Actions secret of the GitHub credential used only to open the Typst Universe pull request (channel `typst`).
+    pub typst_secret: Option<String>,
+    /// The Actions secret of the Debian package registry token (channel `deb`).
+    pub deb_secret: Option<String>,
 }
 
 /// An Actions secret name: plain uppercase token, none of the prefixes the forge or ccid own.
