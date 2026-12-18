@@ -471,3 +471,119 @@ fn job_run_fetches_with_the_declared_registry_token_and_runs_the_job_offline_wit
     assert!(String::from_utf8_lossy(&output.stderr).contains("dependency fetch"));
     assert!(!root.join("out.order").exists());
 }
+
+/// `fetch_job_tokens` reads a registry of the job's own organisation with the job token, and `fetch_rewrites` fetches an https git
+/// dependency over ssh with the read-only key: both in the dependency fetch alone, then the job runs offline.
+#[test]
+fn job_run_fetches_with_the_job_token_and_rewrites_git_addresses_in_the_fetch_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".ci")).unwrap();
+    fs::write(
+        repo.join(".ci/ccid.toml"),
+        "schema = 1\nproject = 'fixture'\nknown_hosts = [\"[git.example.test]:2222 ssh-rsa c3NoLXJzYSB0ZXN0\"]\n\
+         [render]\nrender_schema = 2\n\
+         [checks.test]\nkind = 'commands'\ncommands = [['true']]\n\
+         [jobs.verify]\nscheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\n\
+         command = ['sh', '.ci/run.sh']\nfetch_keys = ['READ_KEY']\nfetch_job_tokens = ['example-crates']\n\
+         fetch_rewrites = [['https://git.example.test/owner/', 'ssh://git@git.example.test:2222/owner/']]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".ci/run.sh"),
+        "set -eu\nenv > \"$OUT.env\"\necho job >> \"$OUT.order\"\n",
+    )
+    .unwrap();
+    ccid::render::render(&repo, Path::new(".ci/ccid.toml"), false).unwrap();
+    // The job token needs no secret: the workflow maps only the fetch key.
+    let workflow = fs::read_to_string(repo.join(".forgejo/workflows/ci.yml")).unwrap();
+    assert!(
+        workflow.contains("CCID_FETCH_KEY_READ_KEY") && !workflow.contains("CCID_FETCH_TOKEN_")
+    );
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let cargo = bin.join("cargo");
+    fs::write(
+        &cargo,
+        "#!/bin/sh\n{ echo \"args: $*\"; env; } > \"$OUT.fetch\"\necho fetch >> \"$OUT.order\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = root.join("out");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_ccid"))
+        .current_dir(&repo)
+        .args(["job-run", "--local", "--source"])
+        .arg(&repo)
+        .args([
+            "--sha",
+            &"0".repeat(40),
+            "--job",
+            "verify",
+            "--repository",
+            "fixtures/repo",
+            "--server-url",
+            "https://forge.example",
+            "--owner",
+            "fixtures",
+        ])
+        .env("CCID_FORGE_TOKEN", "job-token-value")
+        .env("CCID_FETCH_KEY_READ_KEY", "dGVzdC1rZXktMQ==")
+        .env("RUNNER_TEMP", root.join("runner-temp"))
+        .env("PATH", &path)
+        .env("OUT", &out)
+        .env_remove("CCID_PLACEMENT_FILE")
+        .env_remove("GIT_SSH_COMMAND")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("CARGO_NET_OFFLINE")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("out.order")).unwrap(),
+        "fetch\njob\n"
+    );
+    let fetch = fs::read_to_string(root.join("out.fetch")).unwrap();
+    let has = |text: &str, line: &str| text.lines().any(|l| l == line);
+    assert!(fetch.starts_with("args: fetch --locked\n"), "{fetch}");
+    assert!(
+        has(
+            &fetch,
+            "CARGO_REGISTRIES_EXAMPLE_CRATES_TOKEN=job-token-value"
+        ),
+        "{fetch}"
+    );
+    assert!(has(&fetch, "GIT_CONFIG_COUNT=1"));
+    assert!(has(
+        &fetch,
+        "GIT_CONFIG_KEY_0=url.ssh://git@git.example.test:2222/owner/.insteadOf"
+    ));
+    assert!(has(
+        &fetch,
+        "GIT_CONFIG_VALUE_0=https://git.example.test/owner/"
+    ));
+    assert!(has(&fetch, "CARGO_NET_GIT_FETCH_WITH_CLI=true"));
+    assert!(fetch
+        .lines()
+        .any(|l| l.starts_with("GIT_SSH_COMMAND=ssh -o IdentitiesOnly=yes")));
+    // The job command: offline, no registry token, no rewrite.
+    let environment = fs::read_to_string(root.join("out.env")).unwrap();
+    assert!(has(&environment, "CARGO_NET_OFFLINE=true"));
+    assert!(
+        !environment.contains("CARGO_REGISTRIES_")
+            && !environment.contains("GIT_CONFIG_")
+            && !environment.contains("CARGO_NET_GIT_FETCH_WITH_CLI"),
+        "{environment}"
+    );
+}

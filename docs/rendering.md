@@ -107,6 +107,34 @@ who owns it is the forge's declaration of Actions secrets, not the repository. `
 4. runs the job command with `CARGO_NET_OFFLINE=true` and none of the secrets: the build, its scripts and its tests read the
    crates the fetch left in the cargo home and never see the token.
 
+#### The job token, and a private git dependency
+
+What the forge lets the job token do was tested on 2026-12-18 in throwaway repositories (Forgejo 17.0.2; all deleted):
+
+| What | Result |
+|---|---|
+| read a private cargo crate of the repository's OWN organisation with the job token (`cargo generate-lockfile`, `cargo fetch --locked`, then `CARGO_NET_OFFLINE=true cargo fetch --locked`) | works; the token is accepted as `Authorization: <token>` and as `Bearer <token>` |
+| read ANOTHER private repository of the same organisation with the job token (git over https, or the API) | does not work: the API answers 404, git fails; the job token is bound to its own repository |
+| the runner's git configuration routes the forge's address to a local copy that does not hold a new repository yet | the fetch of a new repository failed ("correct access rights"); the source step of the pipeline workflows falls back to the forge itself, as the check shim does |
+
+So a private REGISTRY crate of the same organisation needs no secret: `fetch_job_tokens = ["example-crates"]` reads it with the job
+token (the shim already maps `CCID_FORGE_TOKEN`), with the same fetch first, offline after, as `fetch_tokens`. A crate of another
+organisation needs a token that can read it (`fetch_tokens`, a secret). A private GIT dependency cannot be read with the job
+token, so it is fetched over ssh with the read-only key of `fetch_keys`:
+
+```toml
+[jobs.verify]
+fetch_keys = ["READ_KEY"]       # the read-only deploy key; known_hosts names the host
+fetch_rewrites = [["https://git.example.test/owner/", "ssh://git@git.example.test:2222/owner/"]]
+```
+
+The manifest of the dependent keeps the dependency's https address (`git = "https://git.example.test/owner/dep.git"`); in the
+dependency fetch only, git rewrites that prefix to the ssh address (`url.<ssh>.insteadOf <https>` in the fetch's own environment,
+appended to any git configuration the job already has, and `CARGO_NET_GIT_FETCH_WITH_CLI=true`, since cargo's own git client does
+not read it). The job command gets neither the rewrite nor an extra credential. Cargo's `credential-provider = ["cargo:token"]`
+(its built-in provider, which runs no program) is allowed in the checkout's cargo configuration; every other provider, process or
+alias still stops the fetch.
+
 The registry's `index` is the repository's own (`.cargo/config.toml` or `CARGO_REGISTRIES_<NAME>_INDEX` of the runner): a
 branch that points a registry elsewhere could send the token there, the same accepted exposure as a branch that edits its own
 workflow (pipeline.md, "The secret-isolation rule").

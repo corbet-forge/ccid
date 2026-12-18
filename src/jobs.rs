@@ -87,6 +87,17 @@ pub struct Job {
     /// then runs the job offline (`CARGO_NET_OFFLINE`) without it. Empty by default.
     #[serde(default)]
     fetch_tokens: Vec<String>,
+    /// Forgejo jobs only: cargo registries of the job's OWN organisation, read with the job token itself (no secret): the forge's
+    /// job token reads the private packages of its repository's owner, and nothing of another owner. Same fetch-first,
+    /// offline-after behaviour as `fetch_tokens`. Empty by default.
+    #[serde(default)]
+    fetch_job_tokens: Vec<String>,
+    /// Forgejo jobs only, with `fetch_keys`: `[from, to]` pairs of git address prefixes, `["https://host/owner/",
+    /// "ssh://git@host:2222/owner/"]`. In the dependency fetch only (never in the job), git rewrites `from` to `to`, so a git
+    /// dependency declared over https is fetched over ssh with the read-only key. The forge's job token cannot read another
+    /// repository, even of the same organisation, so this is how a private git dependency is fetched. Empty by default.
+    #[serde(default)]
+    fetch_rewrites: Vec<(String, String)>,
     /// Forgejo jobs only: the runner label the job asks for. Absent selects
     /// the forge's lightweight default label.
     #[serde(default)]
@@ -172,6 +183,12 @@ pub struct Plan {
     /// Cargo registry names whose READ token the fetch step receives; skipped when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fetch_tokens: Vec<String>,
+    /// Cargo registry names read with the job token; skipped when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fetch_job_tokens: Vec<String>,
+    /// Git address prefixes rewritten in the dependency fetch only; skipped when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fetch_rewrites: Vec<(String, String)>,
     /// Forgejo runner label; skipped when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runs_on: Option<String>,
@@ -501,12 +518,23 @@ pub(crate) fn plan_parsed(
             ));
         }
     }
-    if job.has_fetch_tokens() {
+    if job.has_fetch_tokens() || !job.fetch_job_tokens.is_empty() || !job.fetch_rewrites.is_empty()
+    {
         if effective != Scheduler::Forgejo {
-            return Err(failure("Jobs with fetch_tokens must run on Forgejo"));
+            return Err(failure(
+                "Jobs with fetch_tokens, fetch_job_tokens or fetch_rewrites must run on Forgejo",
+            ));
+        }
+        if !job.fetch_rewrites.is_empty() && !job.has_fetch_keys() {
+            return Err(failure(
+                "fetch_rewrites fetch over ssh with the job's fetch_keys: declare them",
+            ));
+        }
+        for (from, to) in &job.fetch_rewrites {
+            validate_rewrite(from, to)?;
         }
         let mut seen = std::collections::BTreeSet::new();
-        for name in &job.fetch_tokens {
+        for name in job.fetch_tokens.iter().chain(&job.fetch_job_tokens) {
             validate_fetch_token_name(name)?;
             if !seen.insert(fetch_token_suffix(name)) {
                 return Err(failure(format!(
@@ -582,6 +610,8 @@ pub(crate) fn plan_parsed(
         fetch_keys: job.fetch_keys.clone(),
         known_hosts: manifest.known_hosts.clone(),
         fetch_tokens: job.fetch_tokens.clone(),
+        fetch_job_tokens: job.fetch_job_tokens.clone(),
+        fetch_rewrites: job.fetch_rewrites.clone(),
         runs_on: job.runs_on.clone(),
         paths: job.paths.clone(),
         events: job.events.clone(),
@@ -662,6 +692,27 @@ fn validate_fetch_token_name(name: &str) -> Result<()> {
     if !plain {
         return Err(failure(format!(
             "Job fetch_tokens must name a cargo registry (lowercase letters, digits, - and _): {name:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// One `fetch_rewrites` pair: an https address prefix and the ssh prefix that replaces it, both ending in `/`, of plain characters
+/// (they end up in a git configuration).
+fn validate_rewrite(from: &str, to: &str) -> Result<()> {
+    let plain = |text: &str, scheme: &str| {
+        text.strip_prefix(scheme).is_some_and(|rest| {
+            !rest.is_empty()
+                && rest.ends_with('/')
+                && !rest.contains("..")
+                && rest
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._~:@/-".contains(&c))
+        })
+    };
+    if !plain(from, "https://") || !plain(to, "ssh://") {
+        return Err(failure(format!(
+            "Job fetch_rewrites must be [\"https://host/owner/\", \"ssh://git@host:port/owner/\"] (plain characters, each ending in /): [{from:?}, {to:?}]"
         )));
     }
     Ok(())
@@ -1434,6 +1485,64 @@ mod tests {
             assert!(
                 plan(root.path(), Path::new("ci.toml"), "verify", None).is_err(),
                 "{names}"
+            );
+        }
+    }
+
+    #[test]
+    fn job_token_registries_and_git_rewrites_are_validated() {
+        let job = |extra: &str| {
+            format!(
+                "scheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\ncommand = ['ccid:run-declared-checks']\n{extra}"
+            )
+        };
+        let rewrite = "fetch_keys = ['READ_KEY']\nfetch_rewrites = [['https://git.example.test/owner/', 'ssh://git@git.example.test:2222/owner/']]";
+        let root = fetch_repository(
+            &job(&format!("{rewrite}\nfetch_job_tokens = ['example-crates']")),
+            Some(HOST_LINE),
+        );
+        let planned = plan(root.path(), Path::new("ci.toml"), "verify", None).unwrap();
+        assert_eq!(planned.fetch_job_tokens, ["example-crates"]);
+        assert_eq!(planned.fetch_rewrites.len(), 1);
+        let inventory = serde_json::to_value(&planned).unwrap();
+        assert_eq!(
+            inventory["fetch_rewrites"],
+            serde_json::json!([[
+                "https://git.example.test/owner/",
+                "ssh://git@git.example.test:2222/owner/"
+            ]])
+        );
+        // A rewrite needs the key it fetches with; the registry is named once; the addresses are plain https and ssh prefixes.
+        for (extra, host) in [
+            (
+                "fetch_rewrites = [['https://h/o/', 'ssh://git@h/o/']]",
+                Some(HOST_LINE),
+            ),
+            ("fetch_tokens = ['a']\nfetch_job_tokens = ['a']", None),
+            (
+                &rewrite.to_string().replace(
+                    "https://git.example.test/owner/",
+                    "http://git.example.test/owner/",
+                ),
+                Some(HOST_LINE),
+            ),
+            (
+                &rewrite
+                    .to_string()
+                    .replace("ssh://git@git.example.test:2222/owner/", "ssh://git@h/o"),
+                Some(HOST_LINE),
+            ),
+            (
+                &rewrite
+                    .to_string()
+                    .replace("owner/', 'ssh", "owner/'; rm', 'ssh"),
+                Some(HOST_LINE),
+            ),
+        ] {
+            let root = fetch_repository(&job(extra), host);
+            assert!(
+                plan(root.path(), Path::new("ci.toml"), "verify", None).is_err(),
+                "{extra}"
             );
         }
     }

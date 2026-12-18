@@ -17,6 +17,11 @@
 - `[deliver]` takes an optional `package_secret`: the Actions secret of a token that can write generic packages, which the job
   token cannot (the forge answers 401). It replaces the job token in the steps that publish the release files and run the
   delivery tool. `docs/pipeline.md` says what the isolation rule is and is not (a branch can replace the workflow file).
+- Private dependencies without a secret where the forge allows it, from tests on the forge itself: `fetch_job_tokens = ["registry"]`
+  reads a private cargo registry of the job's own organisation with the job token, and `fetch_rewrites = [[https prefix, ssh
+  prefix]]` (with `fetch_keys`) fetches a private git dependency over ssh in the dependency fetch only (the job token cannot read
+  another repository). Both use the fetch-first, offline-after path of `fetch_tokens`. Cargo's built-in `cargo:token` provider no
+  longer stops the fetch.
 - Forgejo jobs can read private crates from the forge's cargo registry with `fetch_tokens = ["example-crates"]` (cargo registry
   names). The renderer maps the Actions secret `CARGO_REGISTRIES_<NAME>_TOKEN` into the `job-run` step as
   `CCID_FETCH_TOKEN_<NAME>`; `job-run` runs `cargo fetch --locked` with `CARGO_REGISTRIES_<NAME>_TOKEN` in that process

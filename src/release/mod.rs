@@ -168,6 +168,8 @@ pub(crate) fn job_plan(
         environment: BTreeMap::new(),
         fetch_keys: Vec::new(),
         fetch_tokens: Vec::new(),
+        fetch_job_tokens: Vec::new(),
+        fetch_rewrites: Vec::new(),
         known_hosts: Vec::new(),
         runs_on: Some(label.to_owned()),
         paths: Vec::new(),

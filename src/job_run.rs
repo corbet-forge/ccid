@@ -882,8 +882,9 @@ fn remove_fetch_key_variables(command: &mut Command, extra: &BTreeMap<String, St
     }
 }
 
-/// The READ tokens a job declares in `fetch_tokens`, as `(CARGO_REGISTRIES_<NAME>_TOKEN, value)`: the value is the secret the
-/// shim maps into `CCID_FETCH_TOKEN_<NAME>`. A missing or empty secret fails naming the secret, never a value.
+/// The READ tokens a job declares, as `(CARGO_REGISTRIES_<NAME>_TOKEN, value)`: `fetch_tokens` take the secret the shim maps into
+/// `CCID_FETCH_TOKEN_<NAME>`, `fetch_job_tokens` the job token itself (`CCID_FORGE_TOKEN`). A missing or empty value fails naming
+/// the variable, never a value.
 fn fetch_token_values(
     plan: &jobs::Plan,
     lookup: &dyn Fn(&str) -> Option<String>,
@@ -903,7 +904,51 @@ fn fetch_token_values(
             })?;
         tokens.push((jobs::fetch_token_variable(registry), value));
     }
+    for registry in &plan.fetch_job_tokens {
+        let value = lookup("CCID_FORGE_TOKEN")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                failure(format!(
+                    "Job {} reads the registry {registry} with the job token, but CCID_FORGE_TOKEN is missing or empty",
+                    plan.job
+                ))
+            })?;
+        tokens.push((jobs::fetch_token_variable(registry), value));
+    }
     Ok(tokens)
+}
+
+/// The git configuration of the dependency fetch alone: each `fetch_rewrites` pair as `url.<to>.insteadOf = <from>`, appended after
+/// the entries the environment already carries, and the git command line for cargo (cargo's own git client does not read them).
+fn rewrite_environment(
+    plan: &jobs::Plan,
+    environment: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    if plan.fetch_rewrites.is_empty() {
+        return Vec::new();
+    }
+    let base: usize = environment
+        .get("GIT_CONFIG_COUNT")
+        .cloned()
+        .or_else(|| std::env::var("GIT_CONFIG_COUNT").ok())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0);
+    let mut out = vec![
+        (
+            "GIT_CONFIG_COUNT".to_owned(),
+            (base + plan.fetch_rewrites.len()).to_string(),
+        ),
+        ("CARGO_NET_GIT_FETCH_WITH_CLI".to_owned(), "true".to_owned()),
+    ];
+    for (index, (from, to)) in plan.fetch_rewrites.iter().enumerate() {
+        out.push((
+            format!("GIT_CONFIG_KEY_{}", base + index),
+            format!("url.{to}.insteadOf"),
+        ));
+        out.push((format!("GIT_CONFIG_VALUE_{}", base + index), from.clone()));
+    }
+    out
 }
 
 /// A repository's cargo configuration that would run a program where the token is: a credential provider or process, or an alias
@@ -918,13 +963,26 @@ fn refuse_credential_programs(root: &Path) -> Result<()> {
                 } else {
                     format!("{path}.{key}")
                 };
-                if matches!(
+                // `cargo:token` is cargo's own built-in provider (it reads the token from the environment): no program runs.
+                let builtin = matches!(
                     key.as_str(),
-                    "credential-provider"
-                        | "credential-process"
-                        | "global-credential-providers"
-                        | "credential-alias"
-                ) {
+                    "credential-provider" | "global-credential-providers"
+                ) && match inner {
+                    toml::Value::Array(items) => items
+                        .iter()
+                        .all(|item| item.as_str() == Some("cargo:token")),
+                    toml::Value::String(item) => item == "cargo:token",
+                    _ => false,
+                };
+                if !builtin
+                    && matches!(
+                        key.as_str(),
+                        "credential-provider"
+                            | "credential-process"
+                            | "global-credential-providers"
+                            | "credential-alias"
+                    )
+                {
                     found.push(here.clone());
                 }
                 walk(inner, &here, found);
@@ -1464,11 +1522,18 @@ fn execute_job(
     if let Some(command) = fetch_command {
         extra.insert("GIT_SSH_COMMAND".into(), command);
     }
-    // Registry READ tokens (`fetch_tokens`): the dependencies are fetched first, with the token in the fetch process alone; the
-    // job then runs offline, so the build, its scripts and its tests never see it.
-    if !plan.fetch_tokens.is_empty() {
-        let tokens = fetch_token_values(&plan, &|name| std::env::var(name).ok())?;
-        refuse_credential_programs(Path::new("."))?;
+    // Registry READ tokens (`fetch_tokens`, `fetch_job_tokens`) and git rewrites (`fetch_rewrites`): the dependencies are fetched
+    // first, with the credential in the fetch process alone; the job then runs offline, so the build, its scripts and its tests
+    // never see the token (the ssh key of `fetch_keys` stays what it always was for the job command).
+    if !plan.fetch_tokens.is_empty()
+        || !plan.fetch_job_tokens.is_empty()
+        || !plan.fetch_rewrites.is_empty()
+    {
+        let mut secret_environment = fetch_token_values(&plan, &|name| std::env::var(name).ok())?;
+        if !secret_environment.is_empty() {
+            refuse_credential_programs(Path::new("."))?;
+        }
+        secret_environment.extend(rewrite_environment(&plan, &extra));
         let fetch_argv: Vec<std::ffi::OsString> = ["cargo", "fetch", "--locked"]
             .into_iter()
             .map(Into::into)
@@ -1481,7 +1546,7 @@ fn execute_job(
                 command
             }
         };
-        run_token_fetch(fetch, &extra, &tokens)?;
+        run_token_fetch(fetch, &extra, &secret_environment)?;
         extra.insert("CARGO_NET_OFFLINE".into(), "true".into());
     }
     // The job command as one argv, so the rendered check-shell can run it as a
@@ -2420,7 +2485,7 @@ mod tests {
         fs::create_dir_all(dir.path().join(".cargo")).unwrap();
         for (text, named) in [
             (
-                "[registry]\nglobal-credential-providers = [\"cargo:token\"]\n",
+                "[registry]\nglobal-credential-providers = [\"cargo:token-from-stdout\", \"cargo:token\"]\n",
                 "registry.global-credential-providers",
             ),
             (
@@ -2435,9 +2500,10 @@ mod tests {
                 .to_string();
             assert!(error.contains(named), "{error}");
         }
+        // cargo's own token provider runs no program: the usual registry configuration passes.
         fs::write(
             dir.path().join(".cargo/config.toml"),
-            "[registries.x]\nindex = \"sparse+https://forge.example/api/packages/o/cargo/\"\n[net]\nretry = 2\n",
+            "[registries.x]\nindex = \"sparse+https://forge.example/api/packages/o/cargo/\"\ncredential-provider = [\"cargo:token\"]\n[net]\nretry = 2\n",
         )
         .unwrap();
         assert!(refuse_credential_programs(dir.path()).is_ok());
