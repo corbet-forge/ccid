@@ -951,8 +951,8 @@ fn rewrite_environment(
     out
 }
 
-/// A repository's cargo configuration that would run a program where the token is: a credential provider or process, or an alias
-/// of one. `cargo fetch` reads `.cargo/config.toml` from the checkout, so a declared token is never given to a fetch while
+/// A repository's cargo configuration that would run a program where the token is: a credential provider or process, an alias
+/// of one, or an `include` of further configuration the check cannot read. `cargo fetch` reads `.cargo/config.toml` from the checkout, so a declared token is never given to a fetch while
 /// the checkout names one.
 fn refuse_credential_programs(root: &Path) -> Result<()> {
     fn walk(value: &toml::Value, path: &str, found: &mut Vec<String>) {
@@ -981,6 +981,8 @@ fn refuse_credential_programs(root: &Path) -> Result<()> {
                             | "credential-process"
                             | "global-credential-providers"
                             | "credential-alias"
+                            // `include` loads further configuration files, which this check cannot read: a provider there would bypass it.
+                            | "include"
                     )
                 {
                     found.push(here.clone());
@@ -2493,6 +2495,7 @@ mod tests {
                 "registries.x.credential-process",
             ),
             ("[credential-alias]\nfoo = \"bar\"\n", "credential-alias"),
+            ("include = [\"extra.toml\"]\n", "include"),
         ] {
             fs::write(dir.path().join(".cargo/config.toml"), text).unwrap();
             let error = refuse_credential_programs(dir.path())

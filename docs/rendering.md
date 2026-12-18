@@ -134,7 +134,7 @@ dependency fetch only, git rewrites that prefix to the ssh address (`url.<ssh>.i
 appended to any git configuration the job already has, and `CARGO_NET_GIT_FETCH_WITH_CLI=true`, since cargo's own git client does
 not read it). The job command gets neither the rewrite nor an extra credential. Cargo's `credential-provider = ["cargo:token"]`
 (its built-in provider, which runs no program) is allowed in the checkout's cargo configuration; every other provider, process or
-alias still stops the fetch.
+alias, and an `include` of further configuration (which this check cannot read), still stops the fetch.
 
 The registry's `index` is the repository's own (`.cargo/config.toml` or `CARGO_REGISTRIES_<NAME>_INDEX` of the runner): a
 branch that points a registry elsewhere could send the token there, the same accepted exposure as a branch that edits its own
