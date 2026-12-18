@@ -10,6 +10,12 @@
   `job-run` does for `fetch_keys` (`GIT_SSH_COMMAND`, key files, `CCID_FETCH_KEY_*` removed) for one command, with no
   checkout and no manifest. The channel may carry other tools as members (`tools.<name>`). `.ci/release.toml` and
   `.ci/delivery.toml` are data files of the `render_schema = 3` surface. See `docs/pipeline.md`.
+- The secret-isolation rule for the pipeline workflows. Every step carries a role (`code`, `fetch`, `holder`); `ccid render
+  --check` fails a pipeline workflow in which a credential reaches a step that runs repository or dependency code, a
+  fetching step gets a secret, a job holds a credential at job level, a holder is not one of our binaries, a delivery job
+  has a checkout, a step traces its commands, or a checkout action keeps the credential. Steps that run repository code
+  start by removing every variable named like a credential; the source is fetched with the token passed to one git
+  command, so no credential is left in `.git`.
 
 - Crow is retired from ccid. Removed: the `crow-ci` subcommand and the `ci-job`
   subcommand with the whole `submission` module behind them (the Crow API client,

@@ -777,3 +777,225 @@ fn step_run_gives_the_command_the_ssh_command_and_none_of_the_key_material() {
     bad[3] = "not a host key line";
     assert!(!run(&[], &bad).status.success());
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// The secret-isolation rule: `render --check` refuses a workflow that exposes a credential, and a step that runs the
+// repository's code sees none.
+
+#[test]
+fn a_credential_injected_into_a_step_that_runs_repository_code_is_refused_by_check() {
+    let root = delivering();
+    render(root.path(), false).unwrap();
+    let path = ".forgejo/workflows/deliver.yml";
+    let workflow = read(root.path(), path);
+    render(root.path(), true).unwrap();
+    let leak = "        env:\n          LEAK: ${{ secrets.CLOUDFLARE_DEPLOY_TOKEN }}\n";
+    for (what, edited, expected) in [
+        (
+            "the build step",
+            workflow.replace("      - name: Build site\n", &format!("      - name: Build site\n{leak}")),
+            "job build, step Build site: runs repository code and is given a credential (secrets.)",
+        ),
+        (
+            "the job token in the build step",
+            workflow.replace(
+                "      - name: Build site\n",
+                "      - name: Build site\n        env:\n          X: ${{ github.token }}\n",
+            ),
+            "job build, step Build site: runs repository code and is given a credential (github.token)",
+        ),
+        (
+            "the job level",
+            workflow.replace(
+                "  build:\n    if:",
+                "  build:\n    env:\n      LEAK: ${{ secrets.CLOUDFLARE_DEPLOY_TOKEN }}\n    if:",
+            ),
+            "job build holds a credential at job level (secrets.)",
+        ),
+        (
+            "a fetching step",
+            workflow.replacen(
+                "      - name: Fetch the source without keeping a credential\n",
+                &format!("      - name: Fetch the source without keeping a credential\n{leak}"),
+                1,
+            ),
+            "fetches and is given a secret",
+        ),
+        (
+            "the delivery job gaining a checkout",
+            workflow.replacen(
+                "      - name: Show the delivery status\n",
+                "      - name: Show the delivery status\n        uses: actions/checkout@v4\n",
+                1,
+            ),
+            "persist-credentials",
+        ),
+        (
+            "a step without a role",
+            workflow.replacen("      # ccid-role: holder\n", "", 1),
+            "no role",
+        ),
+    ] {
+        assert_ne!(edited, workflow, "{what}: the edit did not apply");
+        write(root.path(), path, &edited);
+        let error = render(root.path(), true).unwrap_err().to_string();
+        assert!(
+            error.contains("exposes a credential") && error.contains(expected),
+            "{what}: {error}"
+        );
+    }
+    // A plain render repairs the file; the check passes again.
+    render(root.path(), false).unwrap();
+    render(root.path(), true).unwrap();
+    assert_eq!(read(root.path(), path), workflow);
+}
+
+/// A bare repository `owner/name.git` under the returned directory with one commit; the commit's id.
+fn forge_with_one_commit() -> (tempfile::TempDir, String) {
+    let forge = tempfile::tempdir().unwrap();
+    let bare = forge.path().join("o/r.git");
+    let work = forge.path().join("work");
+    fs::create_dir_all(&bare).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    git(&bare, &["init", "-q", "--bare"]);
+    git(&work, &["init", "-q"]);
+    fs::write(work.join("file"), "x\n").unwrap();
+    git(&work, &["add", "file"]);
+    git(&work, &["commit", "-q", "-m", "one"]);
+    git(
+        &work,
+        &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+    let sha = git(&work, &["rev-parse", "HEAD"]);
+    (forge, sha)
+}
+
+#[cfg(unix)]
+#[test]
+fn the_acceptance_probe_in_build_position_prints_nothing_and_zero() {
+    // The probe the release reviewer asked for: a throwaway step where the build runs, after the source step, that prints the
+    // git credential configuration and counts the variables named like a credential. Both must show nothing.
+    let root = delivering();
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
+    let (forge, sha) = forge_with_one_commit();
+    let substitute = |text: String| {
+        text.replace(
+            "${{ github.server_url }}",
+            &format!("file://{}", forge.path().display()),
+        )
+        .replace("${{ github.repository }}", "o/r")
+        .replace("${{ github.sha }}", &sha)
+    };
+    let source = substitute(script(
+        &workflow,
+        "build",
+        "Fetch the source without keeping a credential",
+    ));
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let path = std::env::var("PATH").unwrap();
+    // What the runner gives every step, and what the job maps into the source step.
+    let runner = [
+        ("PATH", path.as_str()),
+        ("HOME", home.path().to_str().unwrap()),
+        ("GITHUB_TOKEN", "s3cr3t-job-token"),
+        ("GITEA_TOKEN", "s3cr3t-job-token"),
+        ("FORGEJO_TOKEN", "s3cr3t-job-token"),
+        ("ACTIONS_RUNTIME_TOKEN", "s3cr3t-runtime"),
+        ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "s3cr3t-id"),
+        ("CCID_FORGE_TOKEN", "s3cr3t-job-token"),
+        ("CIDR_FORGE_TOKEN", "s3cr3t-job-token"),
+        ("CIDR_FORGE_READ_TOKEN_FILE", "/run/credentials/read"),
+        ("CREDENTIALS_DIRECTORY", "/run/credentials"),
+        ("DEPLOY_PASSWORD", "s3cr3t-password"),
+        ("SIGNING_PRIVATE_KEY", "s3cr3t-key"),
+        ("SERVICE_API_KEY", "s3cr3t-api"),
+        ("CIDR_BIN", "/bin/true"),
+        // The runner's account holds no git credential (its duty): this machine's own system configuration is not read.
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ];
+    let run = |text: &str, envs: &[(&str, &str)]| {
+        let mut command = Command::new("bash");
+        command
+            .args(["-ec", text])
+            .env_clear()
+            .current_dir(workspace.path());
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        command.output().unwrap()
+    };
+    let output = run(&source, &runner);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        workspace.path().join("file").exists(),
+        "the commit is checked out"
+    );
+    // The credential was handed to one git command: nothing of it is in the repository.
+    let found = Command::new("grep")
+        .args(["-r", "-l", "s3cr3t", ".git"])
+        .current_dir(workspace.path())
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&found.stdout).is_empty(),
+        "{}",
+        String::from_utf8_lossy(&found.stdout)
+    );
+    // The build step, with its last line (the build) replaced by the probe.
+    let build = script(&workflow, "build", "Build site");
+    let (prelude, _) = build.rsplit_once("exec \"$CIDR_BIN\"").unwrap();
+    let probe = "git config --get-regexp 'extraheader|credential' || true\nenv | grep -ci -E 'token|secret|password|credential' || true\n";
+    let output = run(&format!("{prelude}{probe}"), &runner);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "0\n",
+        "the step printed {:?}",
+        output
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // The probe has teeth: without the step's own preparation the same environment shows the credentials.
+    let output = run(probe, &runner);
+    let count: usize = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(count >= 10, "{count}");
+}

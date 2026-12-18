@@ -636,6 +636,16 @@ pub fn render(repo: &Path, manifest: &Path, check: bool) -> Result<Report> {
                 )));
             }
             let actual = fs::read_to_string(path)?;
+            // A pipeline workflow must keep the secret-isolation rule, whatever else differs: `--check` names the exposure.
+            if check && pipeline::is_pipeline_file(relative) && owned(relative, &actual) {
+                if let Err(problems) = pipeline::audit::check(&actual) {
+                    return Err(failure(format!(
+                        "{} exposes a credential to code that must not hold one: {}",
+                        relative.display(),
+                        problems.join("; ")
+                    )));
+                }
+            }
             if !owned(relative, &actual) && !replaced.contains(&relative.as_path()) {
                 return Err(failure(format!(
                     "Refusing to overwrite foreign adapter: {}",

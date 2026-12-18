@@ -100,3 +100,44 @@ channel, `tools.<name>`, with the same `default` and `classes`:
 A tool's own variables (`CIDR_TOOL_ROOT`, `CIDR_TOOL_URL`, `CIDR_CHANNEL_URL`, and the same for `CIDD_`) win over the
 `CCID_*` names the runner already provides; the `CCID_*` names are read for one release cycle more. The step exports
 `CCID_BIN`, `CIDR_BIN`, `CIDD_BIN` and `CIDR_CHANNEL_FILE`.
+
+## The secret-isolation rule
+
+The risk that matters is code we did not write running where a credential is: a dependency's build script that arrives
+through an automatic dependency update. The rendered workflows close it by construction, and `ccid render --check` enforces
+it on the file in the repository, whoever wrote it. Every step carries its role as a comment above it (`# ccid-role:`):
+
+| Role | Steps | May hold | Must |
+|---|---|---|---|
+| `code` | everything that builds, tests or runs repository or dependency code (`worker build`, a build, a leg, the seal) | no credential at all | start by removing every variable whose name contains TOKEN, SECRET, PASSWORD, CREDENTIAL, PRIVATE_KEY or API_KEY (any case); never be an action |
+| `fetch` | our tools, the source, an artifact, the status summary | the job token | never run a build, leg or seal command; never get a secret |
+| `holder` | publish, upload, deliver, rollback: our own binary on files whose sums it checks | the job token and secrets | run `$CIDR_BIN`, `$CIDD_BIN` or `ccid step-run`; never a build, leg or seal command; never an action |
+
+Beyond the roles: no job holds a credential at job level (not in `env`, not anywhere above `steps`); a delivery or rollback
+job has no checkout and no `code` step; no step traces its commands (`set -x`); a checkout action must say
+`persist-credentials: false`. The source step does not use a checkout action at all: it passes the job token to ONE `git`
+command with `-c http.extraHeader=...`, so nothing is written to the repository's configuration and no later step finds a
+credential in `.git`.
+
+A violation in the committed file makes `ccid render --check` fail with the job, the step and what it exposes
+(`...exposes a credential to code that must not hold one: job build, step Build site: runs repository code and is given a
+credential (secrets.)`); a plain `ccid render` writes the file again. A violation in what ccid itself would render is a
+defect of ccid and fails the render.
+
+A `code` step removes the credential variables instead of blanking them: the release tool refuses to start while one is
+non-empty, and an unset variable shows in no environment listing. What it cannot remove is what the runner's account keeps
+on disk (`~/.netrc`, `~/.git-credentials`, a git credential helper in the system or user configuration): a runner account
+that holds none is the runner's duty. The acceptance probe below shows whether a step sees any.
+
+### The acceptance probe
+
+A throwaway step in the position of the build, after the source step, must print nothing and `0`:
+
+```sh
+git config --get-regexp 'extraheader|credential'
+env | grep -ci -E 'token|secret|password|credential'
+```
+
+`tests/it/pipeline.rs` runs the rendered source step against a local repository and then the rendered build step with its
+last line replaced by this probe, in an environment that carries every credential a runner gives a step; the same probe
+without the step's preparation counts them.

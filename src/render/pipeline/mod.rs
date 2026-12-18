@@ -3,10 +3,12 @@
 //! that run our own tools (the release tool and the delivery tool) and never the repository's own code in a step that holds a
 //! credential; see `docs/pipeline.md`.
 //!
+//! * `audit` the rule about where a credential may appear, read back from the text of a workflow (`render --check`).
 //! * `yaml` the workflow as a value and as text; every step carries its role.
 //! * `decl` what is read from the two tool declarations.
 //! * `tools` the one step that finds our tools through the central channel, by digest.
 
+pub(crate) mod audit;
 mod decl;
 mod deliver;
 mod tools;
@@ -75,6 +77,11 @@ pub(crate) fn tools_step(names: &[&str], class: &str) -> Step {
         .env("CCID_FORGE_TOKEN", "${{ github.token }}")
 }
 
+/// Whether `relative` is a workflow this module renders (and so is audited).
+pub(crate) fn is_pipeline_file(relative: &Path) -> bool {
+    relative == Path::new(deliver::WORKFLOW)
+}
+
 /// The files the pipeline renders: nothing for a repository without `[deliver]` and `[publish]`.
 pub(crate) fn outputs(
     repo: &Path,
@@ -109,6 +116,16 @@ pub(crate) fn outputs(
                 deliver::render(marker, config, &parsed.known_hosts, &targets, &programs)?,
             );
         }
+    }
+    // What this renderer writes obeys the rule it enforces on the committed file; a violation here is a defect of ccid.
+    for (path, text) in &outputs {
+        audit::check(text).map_err(|problems| {
+            failure(format!(
+                "ccid would render {} against the secret-isolation rule: {}",
+                path.display(),
+                problems.join("; ")
+            ))
+        })?;
     }
     Ok(outputs)
 }
