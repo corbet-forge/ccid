@@ -1220,3 +1220,45 @@ fn a_cached_check_that_needs_the_jobs_ssh_fetch_is_refused_by_render_and_check()
     render(uncached.path(), false).unwrap();
     render(uncached.path(), true).unwrap();
 }
+
+#[test]
+fn the_ssh_refusal_decides_per_check_not_from_the_jobs_fetch_keys() {
+    // A job with fetch_keys: one cached check that fetches nothing (it must render) and one that fetches over ssh (it is refused).
+    let hosts = "[git.example.test]:2222 ssh-rsa c3NoLXJzYSB0ZXN0";
+    let manifest = |lint: &str| {
+        forgejo_manifest("fetch_keys=['READ_KEY']\n")
+            .replace(&format!("tool_revision='{PIN}'"), "render_schema=2")
+            .replace(
+                "project='fixture'\n",
+                &format!("project='fixture'\nknown_hosts = [\"{hosts}\"]\n"),
+            )
+            .replace(
+                "[checks.test]\nkind='commands'\ncommands=[['true']]\n",
+                "[checks.test]\nkind='commands'\ncommands=[['cargo','metadata','--locked']]\n",
+            )
+            .replace(
+                "[checks.lint]\nkind='commands'\ncommands=[['true']]\n",
+                &format!("[checks.lint]\n{lint}\n"),
+            )
+    };
+    // Neither check fetches: the job's keys alone refuse nothing.
+    let quiet = forgejo_repository(&manifest(
+        "kind='commands'\ncommands=[['cargo','fmt','--check']]",
+    ));
+    render(quiet.path(), false).unwrap();
+    render(quiet.path(), true).unwrap();
+    // The second check fetches over ssh and is cached: refused by name; the first is not mentioned.
+    let fetching = "kind='commands'\ncommands=[['sh','-c','git clone ssh://git@git.example.test:2222/o/sibling.git']]";
+    let mixed = forgejo_repository(&manifest(fetching));
+    for check in [false, true] {
+        let error = render(mixed.path(), check).unwrap_err().to_string();
+        assert!(
+            error.contains("check lint is cached but uses ssh"),
+            "{error}"
+        );
+        assert!(!error.contains("check test"), "{error}");
+    }
+    // The same job with the fetching check uncached renders.
+    let fixed = forgejo_repository(&manifest(&format!("{fetching}\ncache=false")));
+    render(fixed.path(), false).unwrap();
+}
