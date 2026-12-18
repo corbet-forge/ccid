@@ -53,6 +53,22 @@ crate in the repository's `Cargo.lock`. The current pin has `wasm-bindgen-cli` 0
 | a newer nixpkgs pin that has `wasm-bindgen-cli_0_2_130` | `NIXPKGS_REVISION` and `NIXPKGS_NAR_HASH` of the runtime and the check-shell, with a declared template transition for the check-shell | every repository's shell and tools move with it: one reviewed fleet bump |
 | an exact-version tool built from its source hash | a `[runtime]` key for nixpkgs' `buildWasmBindgenCli` (version, source hash, cargo hash) | one derivation per version, built once on the build host and kept in the binary cache; the job only substitutes it |
 
+The second way, as a `[runtime]` key (described, not built; no pin is bumped by it):
+
+```toml
+[runtime.wasm_bindgen]            # an exact-version tool, built from its source by nixpkgs' own builder
+version    = "0.2.130"            # must equal the wasm-bindgen crate of Cargo.lock
+src_hash   = "sha256-..."         # the hash of the crate source (what `fetchCrate` verifies)
+cargo_hash = "sha256-..."         # the hash of its vendored dependencies (what `fetchCargoVendor` verifies)
+```
+
+The runtime would build `buildWasmBindgenCli { src = fetchCrate { pname = "wasm-bindgen-cli"; inherit version; hash = src_hash; };
+cargoDeps = rustPlatform.fetchCargoVendor { inherit src; inherit (src) pname version; hash = cargo_hash; }; }` at the SAME nixpkgs
+pin (the builder exists there), put its `bin` on `PATH` like a `tools` entry, and fail the job when the declared version is not the
+`wasm-bindgen` version of `Cargo.lock` (so the CLI and the crate cannot drift). The two hashes are the only new data; a build on
+the build host fills the binary cache, so a runner substitutes it. The key needs a parser, the nix expression, the lock check and
+tests, and a decision that exact-version tools belong in the manifest, which is why it is not a change to `tools`.
+
 Neither is a small extension of `tools`; until one is chosen a repository that needs an exact version the pin lacks keeps the
 check that needs it manual.
 
