@@ -484,7 +484,7 @@ fn render_outputs(
         outputs.insert(
             PathBuf::from(format!("{FORGEJO_DIRECTORY}/{workflow}.yml")),
             if central {
-                forgejo_workflow_central(templates, workflow, plans)
+                forgejo_workflow_central(templates, workflow, plans, &gating)
             } else {
                 forgejo_workflow(
                     templates,
@@ -492,6 +492,7 @@ fn render_outputs(
                     config.tool_sha256.as_deref(),
                     workflow,
                     plans,
+                    &gating,
                 )
             },
         );
@@ -1040,6 +1041,7 @@ fn forgejo_workflow(
     tool_sha256: Option<&str>,
     workflow: &str,
     plans: &[&jobs::Plan],
+    gating: &[String],
 ) -> String {
     let mut branches: Vec<&str> = plans
         .iter()
@@ -1053,6 +1055,22 @@ fn forgejo_workflow(
     // Jobs of one workflow share its triggers (checked by the caller), so the first job speaks for all.
     let events = &plans[0].events;
     let wants = |event: &str| events.is_empty() || events.iter().any(|e| e == event);
+    // One path list for the workflow, written only when EVERY job of it declares paths (otherwise some job must run on any change).
+    let path_lines = if plans.iter().all(|plan| !plan.paths.is_empty()) {
+        let mut paths: Vec<&str> = plans
+            .iter()
+            .flat_map(|plan| plan.paths.iter().map(String::as_str))
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        let mut lines = String::from("    paths:\n");
+        for path in paths {
+            lines.push_str(&format!("      - \"{path}\"\n"));
+        }
+        lines
+    } else {
+        String::new()
+    };
     let mut out = String::from(GENERATED_MARKER);
     out.push_str("# Forgejo Actions adapter: runs of the declared checks.\n");
     out.push_str("# A newer run of the same ref cancels the older one.\n");
@@ -1062,21 +1080,15 @@ fn forgejo_workflow(
             "  push:\n    branches: [{}]\n",
             branches.join(", ")
         ));
-        if plans.iter().all(|plan| !plan.paths.is_empty()) {
-            let mut paths: Vec<&str> = plans
-                .iter()
-                .flat_map(|plan| plan.paths.iter().map(String::as_str))
-                .collect();
-            paths.sort_unstable();
-            paths.dedup();
-            out.push_str("    paths:\n");
-            for path in paths {
-                out.push_str(&format!("      - \"{path}\"\n"));
-            }
-        }
+        out.push_str(&path_lines);
     }
     if wants("pull_request") {
         out.push_str("  pull_request:\n");
+        // A pull request head starts only the workflows whose paths it touches, except a workflow that holds a gating job: its verdict
+        // is the check a proposal needs to land, and a check that does not start blocks the proposal for good.
+        if !plans.iter().any(|plan| gating.contains(&plan.job)) {
+            out.push_str(&path_lines);
+        }
     }
     if wants("manual") {
         out.push_str("  workflow_dispatch:\n");
@@ -1196,8 +1208,9 @@ fn forgejo_workflow_central(
     templates: &Templates,
     workflow: &str,
     plans: &[&jobs::Plan],
+    gating: &[String],
 ) -> String {
-    forgejo_workflow(templates, "", None, workflow, plans)
+    forgejo_workflow(templates, "", None, workflow, plans, gating)
 }
 
 /// The jobs that gate landing: the manifest's `[verdict] jobs`, else `verify`

@@ -220,8 +220,52 @@ fn forgejo_workflows_filter_paths_only_when_every_job_declares_them() {
     let root = forgejo_repository(&manifest);
     render(root.path(), false).unwrap();
     let text = fs::read_to_string(root.path().join(".forgejo/workflows/ci.yml")).unwrap();
-    assert!(text
-        .contains("    paths:\n      - \"Cargo.toml\"\n      - \"docs/**\"\n      - \"src/**\"\n"));
+    let list = "    paths:\n      - \"Cargo.toml\"\n      - \"docs/**\"\n      - \"src/**\"\n";
+    assert!(text.contains(list));
+    // The workflow holds the gating job `verify`: its verdict is what a proposal needs to land, so a pull request always starts it
+    // (a required check that does not start blocks the proposal for good). Only the push is filtered.
+    assert!(
+        text.contains("  pull_request:\n  workflow_dispatch:\n"),
+        "{text}"
+    );
+    assert!(!text.contains(&format!("  pull_request:\n{list}")));
+}
+
+#[test]
+fn a_workflow_without_a_gating_job_filters_pull_requests_by_the_same_paths() {
+    // No `verify` and no [verdict]: nothing gates landing here, so a pull request head that touches none of the paths starts nothing.
+    let manifest = forgejo_manifest("paths=['src/**','Cargo.toml']\n")
+        .replace("[jobs.docs]\n", "[jobs.docs]\npaths=['docs/**']\n")
+        .replace("[jobs.verify]", "[jobs.lint]");
+    let root = forgejo_repository(&manifest);
+    render(root.path(), false).unwrap();
+    render(root.path(), true).unwrap();
+    let text = fs::read_to_string(root.path().join(".forgejo/workflows/ci.yml")).unwrap();
+    let list = "    paths:\n      - \"Cargo.toml\"\n      - \"docs/**\"\n      - \"src/**\"\n";
+    assert!(
+        text.contains(&format!(
+            "    branches: [main]\n{list}  pull_request:\n{list}  workflow_dispatch:\n"
+        )),
+        "{text}"
+    );
+    // A job without paths in the workflow lifts the filter from both triggers.
+    let open = forgejo_manifest("paths=['src/**']\n").replace("[jobs.verify]", "[jobs.lint]");
+    let root = forgejo_repository(&open);
+    render(root.path(), false).unwrap();
+    let text = fs::read_to_string(root.path().join(".forgejo/workflows/ci.yml")).unwrap();
+    assert!(!text.contains("paths:"), "{text}");
+    // A [verdict] job named in the manifest gates too, whatever it is called.
+    let named = forgejo_manifest("paths=['src/**']\n")
+        .replace("[jobs.docs]\n", "[jobs.docs]\npaths=['docs/**']\n")
+        .replace("[jobs.verify]", "[jobs.lint]")
+        .replace("[checks.test]", "[verdict]\njobs=['docs']\n[checks.test]");
+    let root = forgejo_repository(&named);
+    render(root.path(), false).unwrap();
+    let text = fs::read_to_string(root.path().join(".forgejo/workflows/ci.yml")).unwrap();
+    assert!(
+        text.contains("  pull_request:\n  workflow_dispatch:\n"),
+        "{text}"
+    );
 }
 
 #[test]

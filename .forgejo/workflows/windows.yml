@@ -13,6 +13,13 @@ on:
       - "src/**"
       - "tests/**"
   pull_request:
+    paths:
+      - ".ci/ccid.toml"
+      - "Cargo.*"
+      - "build.rs"
+      - "profiles/**"
+      - "src/**"
+      - "tests/**"
   workflow_dispatch:
 concurrency:
   group: ccid-windows-${{ github.ref }}

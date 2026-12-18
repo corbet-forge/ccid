@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A workflow whose jobs all declare `paths` filters its `pull_request` trigger by the same list as its `push` (a docs-only pull
+  request used to start every workflow). A workflow that holds a gating job (`[verdict] jobs`, else `verify`) is never filtered on
+  pull requests: its verdict is the check a proposal needs to land, and a required check that does not start blocks the proposal.
 - The channels follow the release tool as it is: a job is rendered only for a channel the tool has a command for. Today that is the
   Homebrew tap and the Scoop bucket (`tap-<channel>`: `release tap <channel> --tap OWNER/NAME`, `[publish] homebrew_tap` /
   `scoop_tap`, the optional `homebrew_secret` / `scoop_secret` as `CIDR_TAP_TOKEN`). A program that goes to a channel the tool has no
