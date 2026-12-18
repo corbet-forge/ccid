@@ -2,101 +2,152 @@
 
 A repository that declares its releases in `.ci/release.toml` (the release tool) and its deliveries in `.ci/delivery.toml`
 (the delivery tool) gets native Forgejo Actions workflows for them, rendered by `ccid render` like every other CI file
-(`render_schema` 2 or 3). There is no delivery host, no service unit and no second mode: the job runs where the
-repository's other jobs run.
+(`render_schema` 2 or 3).
 
-| Declaration | Table in `.ci/ccid.toml` | Workflow | Tool |
+| Declaration | Table in `.ci/ccid.toml` | Workflow |
+|---|---|---|
+| `.ci/delivery.toml` (targets) and `.ci/release.toml` (the worker programs they deliver) | `[deliver]` | `.forgejo/workflows/deliver.yml` |
+| `.ci/release.toml` (binary, crate, npm and pypi programs) | `[publish]` | `.forgejo/workflows/release.yml` (or `release-<program>.yml`) |
+
+Neither table, nor either declaration file, changes anything for a repository that does not use them. A repository that has
+`.ci/delivery.toml` but no `[deliver]` (or the other way round), or a program to release in `.ci/release.toml` but no `[publish]`,
+is refused, so a delivery or a release is never silently missing.
+
+## Publication and delivery are host units
+
+No registry, provider or signing credential is an Actions secret, ever. A run of a push to ANY branch, and of a pull request of the
+same repository, receives the repository's secrets, and the forge cannot scope a secret to a branch, a tag or an environment; the
+runners are host runners, with no isolation between jobs. So the keys live where a branch cannot reach them: in a HOST UNIT on the
+build host that holds them as systemd credentials. A job can only START the unit (the runner account may start exactly its
+templates, for a 40-hex instance), and the unit checks every gate again from its own fetch: the commit is signed by an allowed key
+and is on main, the CI statuses are green, the release record's hashes hold. The workflows therefore do everything up to the built,
+recorded release with the JOB TOKEN alone, and their LAST job only hands a request to the unit:
+
+| | Job | Starts | Request file (in `$CCID_RELEASE_REQUEST_DIR` or `$HOME/requests/release`; `$CCID_DELIVERY_REQUEST_DIR` or `$HOME/requests/delivery`) |
 |---|---|---|---|
-| `.ci/delivery.toml` (targets) and `.ci/release.toml` (the worker programs they deliver) | `[deliver]` | `.forgejo/workflows/deliver.yml` | the delivery tool, through `ccid step-run` |
-| `.ci/release.toml` (binary, crate and npm programs) | `[publish]` | `.forgejo/workflows/release.yml` (or `release-<program>.yml`) | the release tool |
+| release | `handoff` after `promote` | `<unit>@<commit>.service`, default unit `release-publish` | named `<commit>`: `REPO=<owner/name>` |
+| delivery | `deliver-<target>` after `build` | `<unit>@<commit>.<target>.service`, default unit `delivery` | named `<commit>.<target>`: `REPO`, `TARGET`, `RUN=<run id>-<attempt>` |
+| rollback | `rollback-<target>` (dispatch on main) | `<unit>@<commit>.<target>.rollback-<run id>.service` | as a delivery, plus `ROLLBACK_TO=<version id>` (a plain version id: letters, digits, `.`, `_`, `-`) |
 
-Neither table, nor either declaration file, changes anything for a repository that does not use them. A repository
-that has `.ci/delivery.toml` but no `[deliver]` (or the other way round), or a binary, crate or npm program in
-`.ci/release.toml` but no `[publish]`, is refused, so a delivery or a release is never silently missing.
+The unit's name is the `unit` key of `[publish]` / `[deliver]` (a lowercase name with digits and hyphens). The command is
+`/run/current-system/sw/bin/systemctl start --no-block`, the one the build host's own hand-off has always used; the job returns at
+once and the unit queues its own runs. The release unit exists on the build host today (`release-publish@`); the delivery unit is
+not deployed yet, and its request shape above is the proposal it is built to. ccid refuses the keys earlier releases of it took
+(`secret`, `package_secret`, `permit_repo`, `fetch_keys`, `deadline_secs` of `[deliver]`; `read_secret`, `package_secret`,
+`*_secret` and the tap repositories of `[publish]`), naming this route.
 
 ## Delivery: `[deliver]`
 
 ```toml
-known_hosts = ["[git.example.test]:2222 ssh-ed25519 AAAA..."]   # top level, as for fetch_keys
-
 [deliver]
-secret      = "PROVIDER_DEPLOY_TOKEN"                            # the Actions secret that holds the provider's deploy token
-permit_repo = "ssh://git@git.example.test:2222/owner/declarations.git"
-fetch_keys  = ["DECLARATIONS_READ_KEY"]                          # read-only deploy key of that repository (an Actions secret)
-deadline_secs = 120                                              # optional, 10 to 3600, default 120
+unit = "delivery"      # optional: the template of the host unit that holds the provider's token
 ```
 
 The targets are the file's: every `[[target]]` of `.ci/delivery.toml` must use the `cloudflare-worker` driver and name a
 `kind = "worker"` program of `.ci/release.toml`.
 
-### The jobs
+```text
+push to main:   build (no credential) -> deliver-<target> (starts the unit)
+dispatch:       rollback-<target>      (starts the unit with the rollback request)
+```
+
+* `build` runs the repository's code (the release tool's `worker build`) in a job that holds no credential. It shows that the
+  release builds and hands the bundle and its `SHA256SUMS` over as artifacts of the run.
+* `deliver-<target>` and `rollback-<target>` hold nothing and run on `linux`: one `handoff` step. The unit reads the permit from
+  the product family's private declarations repository with its own read key, builds and publishes the release itself without the
+  provider's token, runs the delivery tool with it, and sets the commit status `delivery/<target>` (`pending` with `awaiting the
+  permit` or `awaiting first activation` when the permit says so).
+* `deliver-<target>` of a newer push waits for the one running (`concurrency: deliver-<target>`, no cancel); the delivery tool ends
+  "superseded" through its own comparison with the live version.
+
+Why the unit builds again instead of taking the job's bundle: the job token cannot write generic packages on the forge these
+workflows run on (see below), and a host unit is the one place that may hold a credential that can.
+
+## Release: `[publish]`
+
+```toml
+[publish]
+unit = "release-publish"   # optional: the template of the host unit that publishes the channels
+```
+
+The programs are the file's: `kind = "binary"`, `"crate"`, `"npm"` or `"pypi"` programs get a workflow each (`release.yml`, or
+`release-<program>.yml` when the file declares several). Programs of every other kind (Worker bundles belong to `[deliver]`) are
+neither rendered nor removed. `[publish]` and the older `[release]` table both render `release.yml`; a repository has one.
+
+A release is cut by a deliberate dispatch on `main`, as ever; a push does not release.
 
 ```text
-push to main:   build (no credential) -> release (job token) -> deliver-<target> (the one job with the provider token)
-dispatch:       rollback-<target>   (inputs: target, version)
+preflight -> build -> upload -> leg-windows -> leg-macos -> promote -> handoff
 ```
 
-| Job | Runs | Holds |
+| Job | Steps | Credential |
 |---|---|---|
-| `build` | the repository's code: the release tool's `worker build`, per program, in a step that has no credential in its environment; hands the files and their `SHA256SUMS` over as artifacts of the run | the job token only in the steps that fetch the tools and the source |
-| `release` | our own tool: `worker publish` to the forge's generic package registry (it checks the sums first) | the job token |
-| `deliver-<target>` | our own tool: `deliver`, with no checkout. The sums are the artifact of the `build` job of THIS run, never the registry's copy (the tool requires the two to be byte-identical, which proves nothing if both come from the registry) | the provider token and the fetch key, in the one `Deliver <target>` step |
-| `rollback-<target>` | our own tool: `rollback --to-version`, on a dispatch on `main` | as `deliver` |
+| `preflight` | tools, source, `release preflight` (the source is main, the version is free, no red verdict) | the job token |
+| `build` | tools, source, the leg plan, `release build --out` (the repository's code), the build handed over as an artifact | none |
+| `upload` | tools, source, the build of this run, `release upload --from` (the draft of the exact commit, every file checked by size) | the job token |
+| `leg-<os>` | on that OS label, only when the version holds a platform of it (the `build` job says so in its outputs), one after the other: `leg fetch`, `leg run` (the leg's command), `leg put` | the job token, except `leg run`: none |
+| `promote` | `stage`, `seal` (the repository's seal command: none), `promote`: the draft becomes the public release | the job token, except `seal`: none |
+| `handoff` | writes `REPO=<owner/name>` to the request directory and starts `<unit>@<commit>.service` | nothing |
 
-Every job runs on the `linux` label. `build`, `release` and `deliver-<target>` run on a push to `main` only; the
-`deliver-<target>` of a newer push waits for the one running (`concurrency: deliver-<target>`, no cancel) and then ends
-"superseded" through the tool's own comparison with the live version.
+Every step of the tool runs with the run's commit in `CI_COMMIT_SHA`. The legs fetch the tool for their own label
+(`CCID_TOOL_TRIPLE` of the runner); the release tool's names (`CIDR_*`) win over the old `CCID_*` ones, which are read for one
+release cycle more. The read-only credential the release tool uses for the draft is the runner's own
+(`$CREDENTIALS_DIRECTORY/forgejo-ci-read`, or the guest's on the macOS and Windows clones), never a workflow secret.
 
-### Starting the delivery tool: `ccid step-run`
+### The channels are declared, and published by the unit
 
-The delivery tool reads the permit from a private repository over ssh and needs `GIT_SSH_COMMAND` for that, which
-`ccid job-run` prepares from `fetch_keys`. The deliver job has no checkout and no manifest, so `job-run` (which fetches
-the commit and plans a declared job) does not fit; `ccid step-run` is the same preparation without them:
+One release table names every channel a program goes to: the forge release is every program's, the registry of the program's own
+kind (`crate` to crates.io, `npm` to npm, `pypi` to PyPI) is implied, and further destinations are a `channels = [...]` list of the
+program in `.ci/release.toml` (`jsr`, `typst`, `aur`, `deb`; a design key, the release tool refuses keys it does not know) and the
+program's tables `[program.homebrew]` / `[program.scoop]`. ccid reads and validates them (a crate does not go to PyPI; JSR and Typst
+Universe are for libraries, a Debian package and the taps for binaries; an unknown name is refused with the known ones) and lists
+them in the workflow's header (`Declared channels: ...`), but renders no job for any of them: the unit publishes each one with a
+journal per destination.
 
-```sh
-exec "$CCID_BIN" step-run --fetch-key DECLARATIONS_READ_KEY --known-host '<host key line>' \
-  -- timeout --signal=TERM --kill-after=30 360 "$CIDD_BIN" deliver ...
-```
+JSR was refused by ccid and failed on the publisher host: `deno publish` takes the token only as `--token <value>`, and a key never
+goes into a command line. The table accepts `jsr` in `[release] registries` now; the upload through JSR's HTTP API (the
+`Authorization` header read from a file) is the unit's.
 
-It decodes `CCID_FETCH_KEY_<NAME>` into a 0600 file in a 0700 directory, writes the host key lines (never accepted on first
-use), sets `GIT_SSH_COMMAND` to use only those, removes every `CCID_FETCH_KEY_*` variable from the command's environment
-and execs the command (it is the process afterwards and receives the runner's signals itself). It refuses a pre-set
-`GIT_SSH_COMMAND`, a missing secret and a malformed host key line.
+`platforms` and `supported` of a program are the tool's to validate, with one exception: an Intel macOS platform is refused (the
+`macos` label is an Apple-silicon machine, and an Intel build is never made on it).
 
-### Timeout and signals
+## What the job token can and cannot do
 
-The job's `timeout-minutes` is the delivery deadline plus 300 s, rounded up to whole minutes (7 for the default 120 s).
-Inside it `timeout` is a backstop: SIGTERM at the deadline plus 240 s, SIGKILL 30 s later, so the runner never kills the
-tool first (a hard kill between promote and the end of verification would leave the new version live and unverified).
-The tool's own deadline bounds the wait for the new version.
+Tested on the forge these workflows run on (Forgejo 17.0.2, throwaway repositories, deleted):
 
-### A delivery that waits
+| Can | Cannot |
+|---|---|
+| read its repository; write commit statuses; dispatch workflows of its own repository; write releases and assets; read an existing private package of its owner, and a private cargo crate of its owner's registry | write generic packages (401 with every authentication form, in a user namespace and in an organisation, with `permissions: packages: write`); write repository contents; read another repository, even of the same organisation (404); read the secrets API |
 
-`not_permitted` and `not_activated` end the tool with exit 0 and a pending commit status `delivery/<target>`
-(`awaiting the permit`, `awaiting first activation`). The job stays green, so the last step of each delivery job, `Show the
-delivery status`, reads the commit's statuses and prints that description into the log and the run summary.
+That is why a credential that writes packages, or anything a branch must not get, is the host unit's and not a secret of a job.
 
-### The job token and packages
+### The source step
 
-On the forge these workflows run on (Forgejo 17.0.2, tested in throwaway repositories) the job token cannot write generic
-packages (401, in a user namespace and in an organisation, with `permissions: packages: write` set); it can write commit statuses
-and releases, read the repository and read an existing private package of its owner. The release files and the delivery journal
-are generic packages, so `[deliver]` takes an optional `package_secret`, the Actions secret of a token that can write them; it
-replaces the job token in the `release` job's publish step and in the delivery and rollback steps. Without it the job token is used
-and those steps fail with 401.
+The source step passes the job token to ONE `git` command (`-c http.extraHeader=...`), so nothing is written to the repository's
+configuration. The runner's git configuration may route the forge's address to a local copy that lags or does not hold a new
+repository (a real run found this); the step asks again and then the forge itself with the system configuration off, like the check
+shim.
+
+### Starting a tool with the read-only fetch keys: `ccid step-run`
+
+`ccid step-run --fetch-key NAME --known-host LINE -- COMMAND` is the preparation `job-run` does for `fetch_keys` (key files, host
+keys never accepted on first use, `GIT_SSH_COMMAND`, every `CCID_FETCH_KEY_*` removed from the command's environment) for one
+command, with no checkout and no manifest; the command is exec'd. No rendered workflow uses it at the moment (the delivery tool
+runs in the host unit); it remains for a job that has to start a tool that reads a private repository over ssh.
 
 ### Assumptions about the runner and the forge
 
 | Assumption | Where it matters |
 |---|---|
-| `actions/upload-artifact@v3` and `actions/download-artifact@v3` resolve on the runner | passing the files and the sums between jobs |
-| `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` are set (the step fails loudly otherwise, so a journal name is never reused) | the tool's `--run`: unique per attempt |
-| the job token may write commit statuses and generic packages of the organisation, and read the repository (the jobs say so in `permissions:`) | status, journal, release files |
-| `CCID_CHANNEL_URL`, `CCID_TOOL_ROOT` and, per tool, `CIDR_TOOL_URL` / `CIDD_TOOL_URL` (the package base of that tool's releases) | the tools step |
+| `actions/upload-artifact@v3` and `actions/download-artifact@v3` resolve on the runner | passing the build between jobs |
+| `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` are set (the step fails loudly otherwise) | the delivery request |
+| `$GITHUB_OUTPUT` works, `bash` exists on the windows and macos labels, the runner's account may start the unit templates (a polkit rule of the build host) | the leg plan, the legs, the hand-off |
+| `CCID_CHANNEL_URL`, `CCID_TOOL_ROOT` and, per tool, `CIDR_TOOL_URL` (the package base of that tool's releases) | the tools step |
+| `CCID_RELEASE_REQUEST_DIR`, `CCID_DELIVERY_REQUEST_DIR` (or the default under `$HOME`) name a directory the runner account may write | the hand-off |
 
 ### The tools step
 
-Every job starts with `Fetch our tools`, the logic of the check shim for more than one tool: the channel file names a
+Every job that runs the release tool starts with `Fetch our tools`, the logic of the check shim for more than one tool: the channel file names a
 revision and a sha256 per runner class, the binary is fetched by that digest into the runner's tool root and its digest
 is checked on every run. `ccid` is the channel's own release (`default`, `classes`); any other tool is a member of the
 channel, `tools.<name>`, with the same `default` and `classes`:
@@ -111,91 +162,6 @@ A tool's own variables (`CIDR_TOOL_ROOT`, `CIDR_TOOL_URL`, `CIDR_CHANNEL_URL`, a
 `CCID_*` names the runner already provides; the `CCID_*` names are read for one release cycle more. The step exports
 `CCID_BIN`, `CIDR_BIN`, `CIDD_BIN` and `CIDR_CHANNEL_FILE`.
 
-## Release: `[publish]`
-
-```toml
-[publish]
-read_secret   = "FORGE_READ_TOKEN"      # optional: Actions secret of a read-only forge token (reads the draft)
-crates_secret = "CRATES_IO_TOKEN"       # required when a program is a crate
-npm_secret    = "NPM_PUBLISH_TOKEN"     # required when a program is an npm package
-pypi_secret   = "PYPI_PUBLISH_TOKEN"    # required when a program is a Python package
-jsr_secret    = "JSR_PUBLISH_TOKEN"     # required when a program lists the channel jsr
-aur_secret    = "AUR_SSH_KEY"           # channel aur: the key that pushes the recipe (a file for the tool)
-typst_secret  = "TYPST_PR_TOKEN"        # channel typst: the GitHub credential that opens the pull request, used only there
-deb_secret    = "DEB_REGISTRY_TOKEN"    # channel deb: the package registry's token
-homebrew_tap  = "owner/homebrew-tap"    # channel homebrew: the package-manager repository, on the same forge
-homebrew_secret = "TAP_HOMEBREW_TOKEN"  # optional: the token that writes it (CIDR_TAP_TOKEN); else the job token
-scoop_tap     = "owner/scoop-bucket"
-scoop_secret  = "TAP_SCOOP_TOKEN"
-package_secret = "FORGE_PACKAGE_TOKEN"  # optional: a token that can write generic packages (the job token cannot)
-```
-
-One release table names every channel a program goes to, and the release feeds all of them from the same built files, never
-rebuilding. The forge release is every program's. The registry of the program's own kind (`crate` to crates.io, `npm` to npm,
-`pypi` to PyPI) is implied; further destinations are a `channels = [...]` list of the program in `.ci/release.toml` (a design key:
-the release tool refuses keys it does not know, so a repository can use it once the tool has it), and a tap is declared by the
-program's table `[program.homebrew]` or `[program.scoop]` (what a formula or manifest needs beside the release record).
-
-ccid renders a job for a channel only when the release tool has the command for it, and REFUSES the declaration of one the tool lacks (a job that can only fail at run time is never rendered):
-
-| Channel | For | The tool's command | State |
-|---|---|---|---|
-| forge release | every program | `build`, `upload`, legs, `stage`, `seal`, `promote` | rendered |
-| `homebrew`, `scoop` | binaries | `release tap <channel> --tap OWNER/NAME` (the formula or manifest is GENERATED from the release record and written to the tap repository; nobody edits it by hand; the credential is `CIDR_TAP_TOKEN`, else the job token) | rendered as `tap-<channel>`: `[publish] homebrew_tap` / `scoop_tap` name the repository, `homebrew_secret` / `scoop_secret` the optional token |
-| `crates`, `npm`, `pypi` | implied by the kind | `release publish <channel>` | refused: the tool has no `release publish` yet |
-| `jsr`, `typst` | libraries (Typst Universe is a paced pull request to the packages repository) | `release publish <channel>` | refused, as above |
-| `aur` | any program | `release publish aur` | refused, as above |
-| `deb` | binaries (the `.deb` is an asset of the build) | `release publish deb` | refused, as above |
-
-The refusal names the program, the channel and the command the tool lacks (`program p goes to crates, but the release tool has no
-`release publish crates` yet`), so a repository learns at `ccid render` what the tool cannot do yet. The generator for the publish
-jobs exists and is tested with the commands switched on (the credential a file for that step only, `--token-file`, the job after
-`promote`, its secret in that step alone, `[publish] <channel>_secret` required); `Channel::rendered` is the one place that turns a
-channel on when the tool has its command. A destination that is deferred or stopped leaves the others green, and re-running its job
-reads the journal and the destination and builds nothing.
-
-JSR was refused by ccid and failed on the publisher host: `deno publish` takes the token only as `--token <value>`, and a key never
-goes into a command line. The table accepts `jsr` in `[release] registries` now, and the pipeline's job hands the key to the release
-tool as a file; the upload through JSR's HTTP API (the `Authorization` header read from a file) is the tool's.
-
-`platforms` and `supported` of a program are the tool's to validate, with one exception: an Intel macOS platform is refused (the
-`macos` label is an Apple-silicon machine, and an Intel build is never made on it).
-
-The programs are the file's: `kind = "binary"`, `"crate"`, `"npm"` or `"pypi"` programs get a workflow each (`release.yml`, or
-`release-<program>.yml` when the file declares several). Programs of every other kind (Worker bundles belong to
-`[deliver]`) are neither rendered nor removed. Today only a binary can be released: the release tool has no command to publish a
-library to a registry, so a crate, npm or PyPI program is refused (see the channel table).
-`[publish]` and the older `[release]` table both render `release.yml`; a repository has one of them.
-
-A release is cut by a deliberate dispatch on `main`, as ever; a push does not release.
-
-```text
-preflight -> build -> upload -> leg-windows -> leg-macos -> promote -> publish-<channel> ...
-```
-
-| Job | Steps | Token |
-|---|---|---|
-| `preflight` | tools, source, `release preflight` (the source is main, the version is free, no red verdict) | the job token |
-| `build` | tools, source, the leg plan, `release build --out` (the repository's code), the build handed over as an artifact | none |
-| `upload` | tools, source, the build of this run, `release upload --from` (the draft of the exact commit, every file checked by size) | the job token |
-| `leg-<os>` | on that OS label, only when the version holds a platform of it (the `build` job says so in its outputs), one after the other: `leg fetch` (token), `leg run` (the leg's command: none), `leg put` (token) | per step |
-| `promote` | `stage` (token), `seal` (the repository's seal command: none), `promote` (token): the draft becomes the public release | per step |
-| `publish-<channel>` | one job per destination after `promote`; the tool publishes the release's own file, never a rebuild, and writes its journal and status | the job token (or `package_secret`) and that channel's credential, in one step |
-
-A leg's command, the seal and the build never see a token; `leg fetch`, `stage` and `promote` get the optional read-only token
-as a file (`CIDR_FORGE_READ_TOKEN_FILE`) that exists for that step only. A registry token reaches the one step that publishes
-to that registry, becomes a file there (`--token-file`), and is removed from the step's environment before the tool starts.
-Every step of the tool runs with the run's commit in `CI_COMMIT_SHA`. The legs fetch the tool for their own label
-(`CCID_TOOL_TRIPLE` of the runner), the release tool's names (`CIDR_*`) win over the old `CCID_*` ones, which are read for one
-release cycle more.
-
-### What this renders and the tool does not yet do
-
-The registry publish step follows the design of the release tool (`release publish <registry>`, the token from a file); the
-release tool's own command, its flags and the kinds `crate` and `npm` are the tool's to define, and the rendered line
-changes with them in one place (`src/render/pipeline/release.rs`). Until the tool has them, a repository declares only
-what the tool already releases (binary programs).
-
 ## The secret-isolation rule
 
 The risk that matters is code we did not write running where a credential is: a dependency's build script that arrives
@@ -205,11 +171,12 @@ it on the file in the repository, whoever wrote it. Every step carries its role 
 | Role | Steps | May hold | Must |
 |---|---|---|---|
 | `code` | everything that builds, tests or runs repository or dependency code (`worker build`, a build, a leg, the seal) | no credential at all | start by removing every variable whose name contains TOKEN, SECRET, PASSWORD, CREDENTIAL, PRIVATE_KEY or API_KEY (any case); never be an action |
-| `fetch` | our tools, the source, an artifact, the status summary | the job token | never run a build, leg or seal command; never get a secret |
-| `holder` | publish, upload, deliver, rollback: our own binary on files whose sums it checks | the job token and secrets | run `$CIDR_BIN`, `$CIDD_BIN` or `ccid step-run`; never a build, leg or seal command; never an action |
+| `fetch` | our tools, the source, an artifact | the job token | never run a build, leg or seal command; never get a secret |
+| `holder` | upload, the draft fetch and put of a leg, stage, promote: our own binary on files whose sums it checks | the job token | run `$CIDR_BIN`; never a build, leg or seal command; never an action |
+| `handoff` | the last step of a release or delivery job: write a request, start the host unit | nothing at all | contain `systemctl start --no-block`; never run repository code or an action |
 
 Beyond the roles: no job holds a credential at job level (not in `env`, not anywhere above `steps`); a delivery or rollback
-job has no checkout and no `code` step; no step traces its commands (`set -x`); a checkout action must say
+job has no checkout and no `code` step; no workflow maps a secret whose name looks like a registry, provider or signing credential (`CRATES`, `NPM`, `PYPI`, `JSR`, `CLOUDFLARE`, `PUBLISH`, `SIGNING`, `GPG`, `AUR_`, `REGISTRY`, `PROVIDER`, `TAP_`, ...; the read-only `CARGO_REGISTRIES_<NAME>_TOKEN` of `fetch_tokens` is not one) and the refusal names the host-unit route; no step traces its commands (`set -x`); a checkout action must say
 `persist-credentials: false`. The source step does not use a checkout action at all: it passes the job token to ONE `git`
 command with `-c http.extraHeader=...`, so nothing is written to the repository's configuration and no later step finds a
 credential in `.git`.

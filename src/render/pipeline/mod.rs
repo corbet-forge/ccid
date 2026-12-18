@@ -24,93 +24,149 @@ use yaml::{Role, Step};
 /// The runner label every pipeline job asks for (the tools of the pipeline are Linux binaries; a platform leg names its own).
 pub(crate) const RUNNER: &str = "linux";
 
-/// `[deliver]`: how the delivery job of `.ci/delivery.toml` is rendered. The targets are the file's; what the
-/// repository's declarations cannot say lives here.
-#[derive(Debug, Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct Deliver {
-    /// The Actions secret that holds the provider's deploy token. It reaches the delivery step and no other.
-    pub secret: String,
-    /// The product family's private declarations repository, as an `ssh://` URL: where the permit is read.
-    pub permit_repo: String,
-    /// The Actions secrets that hold read-only ssh deploy keys (the model of a job's `fetch_keys`): the permit is
-    /// read with them. Required, and the manifest's top-level `known_hosts` must list the host.
-    pub fetch_keys: Vec<String>,
-    /// Seconds the new version has to answer before it is rolled back (default 120).
-    #[serde(default = "default_deadline")]
-    pub deadline_secs: u64,
-    /// The Actions secret of a token that can write generic packages. The job token cannot (the forge answers 401), and the
-    /// release files and the delivery journal are generic packages; with it set, the steps that write packages and the delivery
-    /// step use it instead of the job token. Absent: the job token.
-    #[serde(default)]
-    pub package_secret: Option<String>,
-}
+/// Why a credential key of a table is refused: no registry, provider or signing credential is an Actions secret.
+const HOST_UNIT_ROUTE: &str = "no registry, provider or signing credential is an Actions secret (a push to any branch receives it): a job only starts the host unit that holds it (docs/pipeline.md, \"Publication and delivery are host units\")";
 
-fn default_deadline() -> u64 {
-    120
-}
-
-/// `[publish]`: the secrets of the release workflow of `.ci/release.toml`. The table itself switches the workflow on.
-#[derive(Debug, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct Publish {
-    /// The Actions secret of a read-only forge token: the draft is read with it in the steps that fetch the draft.
-    pub read_secret: Option<String>,
-    /// The Actions secret of a token that can write generic packages (the job token cannot): the publish jobs write their
-    /// journal with it. Absent: the job token.
-    pub package_secret: Option<String>,
-    /// The Actions secret of the crates.io token (required when a program is a crate).
-    pub crates_secret: Option<String>,
-    /// The Actions secret of the npm token (required when a program is an npm package).
-    pub npm_secret: Option<String>,
-    /// The Actions secret of the PyPI token (required when a program goes to PyPI).
-    pub pypi_secret: Option<String>,
-    /// The Actions secret of the JSR token (required when a program lists the channel `jsr`).
-    pub jsr_secret: Option<String>,
-    /// The Actions secret of the AUR ssh key (required when a program lists the channel `aur`).
-    pub aur_secret: Option<String>,
-    /// The Actions secret of the GitHub credential used only to open the Typst Universe pull request (channel `typst`).
-    pub typst_secret: Option<String>,
-    /// The Actions secret of the Debian package registry token (channel `deb`).
-    pub deb_secret: Option<String>,
-    /// The Actions secret of the token that writes the Homebrew tap (channel `homebrew`, declared by `[program.homebrew]`).
-    pub homebrew_secret: Option<String>,
-    /// The tap repository of the channel `homebrew`, `owner/name`, on the same forge.
-    pub homebrew_tap: Option<String>,
-    /// The bucket repository of the channel `scoop`, `owner/name`, on the same forge.
-    pub scoop_tap: Option<String>,
-    /// The Actions secret of the token that writes the Scoop bucket (channel `scoop`, declared by `[program.scoop]`).
-    pub scoop_secret: Option<String>,
-}
-
-/// An Actions secret name: plain uppercase token, none of the prefixes the forge or ccid own.
-pub(crate) fn secret_name(what: &str, name: &str) -> Result<()> {
-    crate::jobs::validate_fetch_key_name(name).map_err(|error| failure(format!("{what}: {error}")))
-}
-
-/// The expression of the token that writes packages: the declared secret, else the job token.
-pub(crate) fn package_token(secret: &Option<String>) -> String {
-    match secret {
-        Some(name) => format!("${{{{ secrets.{name} }}}}"),
-        None => "${{ github.token }}".to_owned(),
+/// The keys of `[deliver]` and `[publish]` that earlier releases of ccid took and that are refused now, with the route that replaces them.
+fn refuse_credential_keys(table: &str, keys: &[(&str, &Option<toml::Value>)]) -> Result<()> {
+    for (key, value) in keys {
+        if value.is_some() {
+            return Err(failure(format!("[{table}] {key}: {HOST_UNIT_ROUTE}")));
+        }
     }
+    Ok(())
 }
 
-/// `ssh://host[:port]/owner/name.git` made of plain characters only (it ends up in a shell word).
-pub(crate) fn ssh_url(what: &str, url: &str) -> Result<()> {
-    let rest = url.strip_prefix("ssh://").unwrap_or("");
-    let plain = !rest.is_empty()
-        && rest.contains('/')
-        && rest
+/// A systemd unit template name, `[a-z0-9-]+` (the instance is written after `@`).
+fn unit_name(what: &str, name: &str) -> Result<()> {
+    let plain = !name.is_empty()
+        && name.len() <= 48
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"@:._-/[]".contains(&b))
-        && !rest.contains("..");
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.ends_with('-');
     if plain {
         Ok(())
     } else {
         Err(failure(format!(
-            "{what} must be an ssh:// URL of plain characters, got {url:?}"
+            "{what} must be a unit name of lowercase letters, digits and hyphens, got {name:?}"
         )))
+    }
+}
+
+/// `[deliver]`: the delivery of `.ci/delivery.toml`. The targets are the file's. The job builds with the job token and then only
+/// STARTS the host unit that holds the provider's token, reads the permit, runs the delivery tool and checks every gate itself;
+/// nothing here is a credential.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct Deliver {
+    /// The template of the host unit the job starts (`<unit>@<instance>.service`); not deployed by ccid. Default `delivery`.
+    pub unit: String,
+    // The keys earlier releases took, kept only to refuse them with the route that replaces them.
+    secret: Option<toml::Value>,
+    permit_repo: Option<toml::Value>,
+    fetch_keys: Option<toml::Value>,
+    deadline_secs: Option<toml::Value>,
+    package_secret: Option<toml::Value>,
+}
+
+impl Default for Deliver {
+    fn default() -> Deliver {
+        Deliver {
+            unit: "delivery".to_owned(),
+            secret: None,
+            permit_repo: None,
+            fetch_keys: None,
+            deadline_secs: None,
+            package_secret: None,
+        }
+    }
+}
+
+impl Deliver {
+    pub(crate) fn validate(&self) -> Result<()> {
+        refuse_credential_keys(
+            "deliver",
+            &[
+                ("secret", &self.secret),
+                ("package_secret", &self.package_secret),
+                ("permit_repo", &self.permit_repo),
+                ("fetch_keys", &self.fetch_keys),
+                ("deadline_secs", &self.deadline_secs),
+            ],
+        )?;
+        unit_name("[deliver] unit", &self.unit)
+    }
+}
+
+/// `[publish]`: the release workflow of `.ci/release.toml`. The table itself switches the workflow on. The job builds and records the
+/// release with the job token and its last step only STARTS the host unit that holds the registry keys: the unit re-checks the gates
+/// and publishes every channel the release table declares.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct Publish {
+    /// The template of the host unit the job starts (`<unit>@<commit>.service`). Default `release-publish`.
+    pub unit: String,
+    // The keys earlier releases took, kept only to refuse them with the route that replaces them.
+    read_secret: Option<toml::Value>,
+    package_secret: Option<toml::Value>,
+    crates_secret: Option<toml::Value>,
+    npm_secret: Option<toml::Value>,
+    pypi_secret: Option<toml::Value>,
+    jsr_secret: Option<toml::Value>,
+    aur_secret: Option<toml::Value>,
+    typst_secret: Option<toml::Value>,
+    deb_secret: Option<toml::Value>,
+    homebrew_secret: Option<toml::Value>,
+    homebrew_tap: Option<toml::Value>,
+    scoop_secret: Option<toml::Value>,
+    scoop_tap: Option<toml::Value>,
+}
+
+impl Default for Publish {
+    fn default() -> Publish {
+        Publish {
+            unit: "release-publish".to_owned(),
+            read_secret: None,
+            package_secret: None,
+            crates_secret: None,
+            npm_secret: None,
+            pypi_secret: None,
+            jsr_secret: None,
+            aur_secret: None,
+            typst_secret: None,
+            deb_secret: None,
+            homebrew_secret: None,
+            homebrew_tap: None,
+            scoop_secret: None,
+            scoop_tap: None,
+        }
+    }
+}
+
+impl Publish {
+    pub(crate) fn validate(&self) -> Result<()> {
+        refuse_credential_keys(
+            "publish",
+            &[
+                ("read_secret", &self.read_secret),
+                ("package_secret", &self.package_secret),
+                ("crates_secret", &self.crates_secret),
+                ("npm_secret", &self.npm_secret),
+                ("pypi_secret", &self.pypi_secret),
+                ("jsr_secret", &self.jsr_secret),
+                ("aur_secret", &self.aur_secret),
+                ("typst_secret", &self.typst_secret),
+                ("deb_secret", &self.deb_secret),
+                ("homebrew_secret", &self.homebrew_secret),
+                ("scoop_secret", &self.scoop_secret),
+                // The tap repositories are the unit's to name too: the credential that writes them is.
+                ("homebrew_tap", &self.homebrew_tap),
+                ("scoop_tap", &self.scoop_tap),
+            ],
+        )?;
+        unit_name("[publish] unit", &self.unit)
     }
 }
 
@@ -123,6 +179,21 @@ pub(crate) fn quote(word: &str) -> String {
 pub(crate) fn tools_step(names: &[&str], class: &str) -> Step {
     Step::run("Fetch our tools", Role::Fetch, tools::script(names, class))
         .env("CCID_FORGE_TOKEN", "${{ github.token }}")
+}
+
+/// The Actions secrets of `workflow` whose names look like a registry, provider or signing credential, one message each.
+pub fn publishing_secrets(workflow: &str) -> Vec<String> {
+    audit::publishing_secrets(workflow)
+}
+
+/// A workflow that maps a registry, provider or signing credential as an Actions secret is refused (`audit::publishing_secrets`).
+pub(crate) fn refuse_publishing_secrets(path: &Path, text: &str) -> Result<()> {
+    let found = audit::publishing_secrets(text);
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(failure(format!("{}: {}", path.display(), found.join("; "))))
+    }
 }
 
 /// Whether `rendered` (what this ccid renders for a path) is a pipeline workflow: it carries the role of every step, and the file in the
@@ -163,7 +234,7 @@ pub(crate) fn outputs(
             })?;
             outputs.insert(
                 PathBuf::from(deliver::WORKFLOW),
-                deliver::render(marker, config, &parsed.known_hosts, &targets, programs)?,
+                deliver::render(marker, config, &targets, programs)?,
             );
         }
     }

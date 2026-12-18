@@ -32,9 +32,6 @@ command = ["ccid:run-declared-checks"]
 
 const DELIVER: &str = r#"
 [deliver]
-secret = "CLOUDFLARE_DEPLOY_TOKEN"
-permit_repo = "ssh://git@git.example.test:2222/example/declarations.git"
-fetch_keys = ["DECLARATIONS_READ_KEY"]
 "#;
 
 const RELEASE_TOML: &str = r#"schema = 1
@@ -201,44 +198,32 @@ fn a_repository_without_the_tables_renders_no_pipeline_file() {
 }
 
 #[test]
-fn the_provider_secret_reaches_the_deliver_step_and_no_other() {
+fn no_job_of_the_delivery_workflow_holds_a_secret_and_the_jobs_after_the_build_only_start_the_unit()
+{
     let root = delivering();
     render(root.path(), false).unwrap();
     let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
-    let holders: Vec<String> = workflow
-        .lines()
-        .filter(|line| line.contains("secrets."))
-        .map(str::to_owned)
-        .collect();
-    // The deploy token and the read-only fetch key, each once, nowhere else in the file.
-    assert_eq!(holders.len(), 4, "{holders:#?}"); // deliver-site and rollback-site: two secrets each
-    let mut seen = 0;
-    for id in ["build", "release", "deliver-site", "rollback-site"] {
-        for (name, role, body) in steps(job(&workflow, id)) {
-            if body.contains("secrets.") {
-                seen += 1;
-                assert!(
-                    name == "Deliver site" || name == "Roll site back",
-                    "{id}: {name}"
-                );
-                assert_eq!(role, "holder");
-                assert!(
-                    body.contains("CIDD_CLOUDFLARE_TOKEN: ${{ secrets.CLOUDFLARE_DEPLOY_TOKEN }}")
-                );
-            }
-        }
-        // Never at job level.
-        let header: String = job(&workflow, id)
-            .lines()
-            .take_while(|line| *line != "    steps:")
-            .collect::<Vec<_>>()
-            .join("\n");
+    // Not one secret, not one job token below the steps that fetch the tool and the source: a push to any branch receives a secret.
+    assert!(!workflow.contains("secrets."), "{workflow}");
+    for id in ["deliver-site", "rollback-site"] {
+        let text = job(&workflow, id);
         assert!(
-            !header.contains("secrets.") && !header.contains("env:"),
-            "{id}\n{header}"
+            !text.contains("github.token") && !text.contains("secrets."),
+            "{id}\n{text}"
         );
+        let all = steps(text);
+        assert_eq!(all.len(), 1, "{id}: one step");
+        assert_eq!(all[0].1, "handoff", "{id}");
+        // No checkout, no repository code, no tools: the step starts a unit.
+        assert!(
+            !text.contains("git init")
+                && !text.contains("actions/checkout")
+                && !text.contains("CIDD_BIN"),
+            "{id}"
+        );
+        assert!(!text.contains("set -x"), "{id}");
     }
-    assert_eq!(seen, 2);
+    assert!(!workflow.contains("set -x"));
     // The repository's code runs in `build` only, which holds no credential at all.
     for (name, role, body) in steps(job(&workflow, "build")) {
         if role == "code" {
@@ -249,119 +234,53 @@ fn the_provider_secret_reaches_the_deliver_step_and_no_other() {
             assert!(body.contains("unset \"$name\""), "{name}");
         }
     }
-}
-
-#[test]
-fn the_deliver_job_has_no_checkout_runs_no_repository_code_and_never_traces() {
-    let root = delivering();
-    render(root.path(), false).unwrap();
-    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
-    for id in ["deliver-site", "rollback-site"] {
-        let text = job(&workflow, id);
-        assert!(
-            !text.contains("git init") && !text.contains("fetch --quiet"),
-            "{id}"
-        );
-        assert!(!text.contains("actions/checkout"), "{id}");
-        assert!(!text.contains("set -x") && !text.contains("xtrace"), "{id}");
-        for (name, role, _) in steps(text) {
-            assert_ne!(role, "code", "{id}: {name}");
+    // Only the job token reaches a step, and only the steps that fetch the tool and the source.
+    for (name, role, body) in steps(job(&workflow, "build")) {
+        if body.contains("github.token") {
+            assert_eq!(role, "fetch", "{name}");
         }
     }
-    // The workflow as a whole never traces.
-    assert!(!workflow.contains("set -x"));
 }
 
 #[test]
-fn the_deliver_job_declares_fetch_keys_and_known_hosts_and_starts_the_tool_through_step_run() {
+fn a_delivery_starts_the_unit_with_a_request_that_names_the_repository_the_target_and_the_run() {
     let root = delivering();
     render(root.path(), false).unwrap();
     let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
-    let text = script(&workflow, "deliver-site", "Deliver site");
-    assert!(text.contains("exec \"$CCID_BIN\" step-run"), "{text}");
-    assert!(text.contains("--fetch-key 'DECLARATIONS_READ_KEY'"));
-    assert!(text.contains(&format!("--known-host '{HOST}'")));
-    assert!(text.contains("\"$CIDD_BIN\" deliver"));
-    let step = &steps(job(&workflow, "deliver-site"))
-        .into_iter()
-        .find(|(name, _, _)| name == "Deliver site")
-        .unwrap()
-        .2;
+    let text = script(&workflow, "deliver-site", "Hand site to the delivery unit");
     assert!(
-        step.contains("CCID_FETCH_KEY_DECLARATIONS_READ_KEY: ${{ secrets.DECLARATIONS_READ_KEY }}")
-    );
-    assert!(step.contains("CIDD_FORGE_TOKEN: ${{ github.token }}"));
-    // Without a fetch key or a host key there is no delivery job.
-    let no_key = MANIFEST.to_owned() + &DELIVER.replace("[\"DECLARATIONS_READ_KEY\"]", "[]");
-    let root = repository(
-        &no_key,
-        &[
-            (".ci/release.toml", RELEASE_TOML),
-            (".ci/delivery.toml", DELIVERY_TOML),
-        ],
-    );
-    assert!(render(root.path(), false)
-        .unwrap_err()
-        .to_string()
-        .contains("fetch_keys"));
-    let no_hosts =
-        format!("{MANIFEST}{DELIVER}").replace(&format!("known_hosts = [\"{HOST}\"]\n"), "");
-    let root = repository(
-        &no_hosts,
-        &[
-            (".ci/release.toml", RELEASE_TOML),
-            (".ci/delivery.toml", DELIVERY_TOML),
-        ],
-    );
-    assert!(render(root.path(), false)
-        .unwrap_err()
-        .to_string()
-        .contains("known_hosts"));
-}
-
-#[test]
-fn the_sums_come_from_the_build_job_of_this_run_never_from_the_registry() {
-    let root = delivering();
-    render(root.path(), false).unwrap();
-    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
-    let text = job(&workflow, "deliver-site");
-    assert!(text.contains("needs: [release]"));
-    assert!(text.contains("uses: actions/download-artifact@v3"));
-    assert!(text.contains("name: release-sums-site"));
-    assert!(text.contains("--expect-sums \"$RUNNER_TEMP/SHA256SUMS\""));
-    assert!(
-        !text.contains("api/packages"),
-        "the registry copy is never the reference"
-    );
-    // The artifact is uploaded by the build job, from the files `worker build` just wrote.
-    let build = job(&workflow, "build");
-    assert!(build.contains("name: release-sums-site") && build.contains("release/site/SHA256SUMS"));
-    // The registry is written by the release job, after the build, from the build's artifact.
-    let release = job(&workflow, "release");
-    assert!(release.contains("needs: [build]") && release.contains("name: release-site"));
-}
-
-#[test]
-fn the_run_id_names_the_attempt_and_the_job_has_a_timeout_and_a_sigterm_grace() {
-    let root = delivering();
-    render(root.path(), false).unwrap();
-    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
-    let text = script(&workflow, "deliver-site", "Deliver site");
-    assert!(
-        text.contains("--run \"${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}\""),
+        text.contains("dir=\"${CCID_DELIVERY_REQUEST_DIR:-$HOME/requests/delivery}\""),
         "{text}"
     );
-    // Deadline 120 s: the job may take 420 s (7 minutes); the backstop sends SIGTERM at 360 s and SIGKILL 30 s later.
-    assert!(job(&workflow, "deliver-site").contains("    timeout-minutes: 7\n"));
+    assert!(text.contains("instance=\"$GITHUB_SHA.site\""));
+    assert!(text.contains("printf 'REPO=%s\\nTARGET=%s\\nRUN=%s-%s\\n' \"$GITHUB_REPOSITORY\" 'site' \"${GITHUB_RUN_ID:?}\" \"${GITHUB_RUN_ATTEMPT:?}\""));
+    assert!(text.contains(
+        "/run/current-system/sw/bin/systemctl start --no-block \"delivery@$instance.service\""
+    ));
+    assert!(!text.contains("ROLLBACK_TO"));
+    // The rollback names the version and refuses anything but a plain version id before it writes anything.
+    let text = script(
+        &workflow,
+        "rollback-site",
+        "Hand the rollback of site to the delivery unit",
+    );
     assert!(
-        text.contains("timeout --signal=TERM --kill-after=30 360 \"$CIDD_BIN\""),
+        text.contains("instance=\"$GITHUB_SHA.site.rollback-${GITHUB_RUN_ID:?}\""),
         "{text}"
     );
-    assert!(text.contains("--deadline-secs 120"));
-    // A longer deadline moves all three.
-    let longer = format!("{MANIFEST}{DELIVER}deadline_secs = 600\n");
+    assert!(text.contains("ROLLBACK_TO=%s\\n") && text.contains("\"$ROLLBACK_VERSION\""));
+    assert!(text.contains("case \"${ROLLBACK_VERSION:?}\" in *[!A-Za-z0-9._-]*)"));
+    let step = &steps(job(&workflow, "rollback-site"))[0].2;
+    assert!(step.contains("ROLLBACK_VERSION: ${{ inputs.version }}") && !step.contains("secrets"));
+    // The sums of the build are still handed over as artifacts of the run (the unit rebuilds, the run's own build is the early check).
+    assert!(job(&workflow, "build").contains("name: release-sums-site"));
+}
+
+#[test]
+fn the_unit_is_a_parameter_with_a_default() {
+    let manifest = format!("{MANIFEST}\n[deliver]\nunit = \"site-delivery\"\n");
     let root = repository(
-        &longer,
+        &manifest,
         &[
             (".ci/release.toml", RELEASE_TOML),
             (".ci/delivery.toml", DELIVERY_TOML),
@@ -369,9 +288,27 @@ fn the_run_id_names_the_attempt_and_the_job_has_a_timeout_and_a_sigterm_grace() 
     );
     render(root.path(), false).unwrap();
     let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
-    assert!(job(&workflow, "deliver-site").contains("    timeout-minutes: 15\n"));
-    assert!(script(&workflow, "deliver-site", "Deliver site")
-        .contains("timeout --signal=TERM --kill-after=30 840 "));
+    assert!(
+        workflow.contains("\"site-delivery@$instance.service\"")
+            && !workflow.contains("\"delivery@")
+    );
+    for bad in ["Delivery", "a b", "x;y", "-a", "a-", ""] {
+        let manifest = format!("{MANIFEST}\n[deliver]\nunit = \"{bad}\"\n");
+        let root = repository(
+            &manifest,
+            &[
+                (".ci/release.toml", RELEASE_TOML),
+                (".ci/delivery.toml", DELIVERY_TOML),
+            ],
+        );
+        assert!(
+            render(root.path(), false)
+                .unwrap_err()
+                .to_string()
+                .contains("unit name"),
+            "{bad:?}"
+        );
+    }
 }
 
 #[test]
@@ -387,7 +324,7 @@ fn deliveries_are_serialised_per_target_and_run_on_main_only() {
             "{id}"
         );
     }
-    for id in ["build", "release", "deliver-site"] {
+    for id in ["build", "deliver-site"] {
         assert!(
             job(&workflow, id).contains(
                 "if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
@@ -395,15 +332,10 @@ fn deliveries_are_serialised_per_target_and_run_on_main_only() {
             "{id}"
         );
     }
+    // A delivery starts only after the build of the same run is green.
+    assert!(job(&workflow, "deliver-site").contains("needs: [build]"));
     let rollback = job(&workflow, "rollback-site");
     assert!(rollback.contains("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.target == 'site'"));
-    assert!(rollback.contains("ROLLBACK_VERSION: ${{ inputs.version }}"));
-    let text = script(&workflow, "rollback-site", "Roll site back");
-    assert!(
-        text.contains("rollback --forge") && text.contains("--to-version \"$ROLLBACK_VERSION\""),
-        "{text}"
-    );
-    assert!(!text.contains("--expect-sums"));
 }
 
 #[test]
@@ -455,31 +387,22 @@ fn the_delivery_tables_are_refused_where_they_cannot_work() {
         let error = render(root.path(), false).unwrap_err().to_string();
         assert!(error.contains(expected), "{error}");
     }
-    // The settings the workflow embeds are validated.
-    for (from, to, expected) in [
-        ("CLOUDFLARE_DEPLOY_TOKEN", "github_token", "secret"),
-        ("CLOUDFLARE_DEPLOY_TOKEN", "FORGEJO_TOKEN", "reserved"),
-        (
-            "ssh://git@git.example.test:2222/example/declarations.git",
-            "https://x.example/y.git",
-            "ssh://",
-        ),
-        (
-            "ssh://git@git.example.test:2222/example/declarations.git",
-            "ssh://x/y'; rm -rf ~ #",
-            "plain characters",
-        ),
+    // Every credential key of the earlier design is refused with the route that replaces it.
+    for key in [
+        "secret = \"PROVIDER_DEPLOY_TOKEN\"",
+        "package_secret = \"FORGE_PACKAGE_TOKEN\"",
+        "permit_repo = \"ssh://git@git.example.test/o/r.git\"",
+        "fetch_keys = [\"READ_KEY\"]",
+        "deadline_secs = 120",
     ] {
-        let manifest = format!("{MANIFEST}{DELIVER}").replace(from, to);
-        let root = repository(&manifest, &files);
+        let root = repository(&format!("{MANIFEST}\n[deliver]\n{key}\n"), &files);
         let error = render(root.path(), false).unwrap_err().to_string();
-        assert!(error.contains(expected), "{from} -> {to}: {error}");
+        assert!(
+            error.contains("no registry, provider or signing credential is an Actions secret")
+                && error.contains("host unit"),
+            "{key}: {error}"
+        );
     }
-    let manifest = format!("{MANIFEST}{DELIVER}deadline_secs = 5\n");
-    assert!(render(repository(&manifest, &files).path(), false)
-        .unwrap_err()
-        .to_string()
-        .contains("deadline_secs"));
 }
 
 #[test]
@@ -501,6 +424,55 @@ fn the_ccid_toml_stays_the_only_other_input_and_a_changed_target_changes_the_wor
     assert_eq!(workflow.matches("      - name: Build site\n").count(), 1);
     assert!(workflow.contains("  deliver-docs:\n") && workflow.contains("  rollback-docs:\n"));
     render(root.path(), true).unwrap();
+}
+
+#[test]
+fn a_workflow_that_maps_a_publishing_credential_is_refused_naming_the_host_unit_route() {
+    // Whatever writes it: a fetch key named like a registry token, or a committed file that gained such a secret.
+    let manifest = MANIFEST.replace(
+        "command = [\"ccid:run-declared-checks\"]\n",
+        "command = [\"ccid:run-declared-checks\"]\nfetch_keys = [\"CRATES_IO_TOKEN\"]\n",
+    );
+    let error = render(repository(&manifest, &[]).path(), false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "the secret CRATES_IO_TOKEN looks like a registry, provider or signing credential"
+        ) && error.contains("host unit"),
+        "{error}"
+    );
+    // A committed workflow that gained one is named by `--check`, whatever else differs.
+    let root = delivering();
+    render(root.path(), false).unwrap();
+    let path = ".forgejo/workflows/deliver.yml";
+    let workflow = read(root.path(), path);
+    write(
+        root.path(),
+        path,
+        &workflow.replace(
+            "      - name: Build site\n",
+            "      - name: Build site\n        env:\n          X: ${{ secrets.NPM_PUBLISH_TOKEN }}\n",
+        ),
+    );
+    let error = render(root.path(), true).unwrap_err().to_string();
+    assert!(
+        error.contains("NPM_PUBLISH_TOKEN") && error.contains("host unit"),
+        "{error}"
+    );
+    // The read-only fetch keys and read tokens a job legitimately has are not publishing credentials.
+    for ok in [
+        "DECLARATIONS_READ_KEY",
+        "CGSD_READ_KEY",
+        "CARGO_REGISTRIES_EXAMPLE_CRATES_TOKEN",
+    ] {
+        assert!(audit_names(ok).is_empty(), "{ok}");
+    }
+}
+
+fn audit_names(name: &str) -> Vec<String> {
+    // The same function `render --check` uses, on one mapped secret.
+    ccid::render::pipeline::publishing_secrets(&format!("env:\n  X: ${{{{ secrets.{name} }}}}\n"))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -539,16 +511,16 @@ fn the_tools_step_fetches_a_channel_member_by_digest_and_refuses_a_binary_that_d
     let root = delivering();
     render(root.path(), false).unwrap();
     let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
-    let tools = script(&workflow, "deliver-site", "Fetch our tools");
+    let tools = script(&workflow, "build", "Fetch our tools");
     let work = tempfile::tempdir().unwrap();
     let packages = work.path().join("packages");
-    let binary = "#!/bin/sh\necho cidd\n";
-    // `cidd` is a member of the channel; ccid is its own release. Both are served from a package base by revision.
+    let binary = "#!/bin/sh\necho cidr\n";
+    // `cidr` is a member of the channel; ccid is its own release. Both are served from a package base by revision.
     let revision = "1111111111111111111111111111111111111111";
     let ccid_revision = "2222222222222222222222222222222222222222";
     let triple = "x86_64-unknown-linux-gnu";
     for (name, rev, body) in [
-        ("cidd", revision, binary),
+        ("cidr", revision, binary),
         ("ccid", ccid_revision, "#!/bin/sh\necho ccid\n"),
     ] {
         let path = packages
@@ -561,7 +533,7 @@ fn the_tools_step_fetches_a_channel_member_by_digest_and_refuses_a_binary_that_d
     let channel = serde_json::json!({
         "default": {"revision": ccid_revision, "sha256": sha256(b"#!/bin/sh\necho ccid\n")},
         "classes": {},
-        "tools": {"cidd": {"default": {"revision": revision, "sha256": sha256(binary.as_bytes())}}}
+        "tools": {"cidr": {"default": {"revision": revision, "sha256": sha256(binary.as_bytes())}}}
     });
     let channel_path = work.path().join("channel.json");
     fs::write(&channel_path, channel.to_string()).unwrap();
@@ -587,7 +559,7 @@ fn the_tools_step_fetches_a_channel_member_by_digest_and_refuses_a_binary_that_d
                 format!("file://{}", packages.join("ccid").display()),
             ),
             (
-                "CIDD_TOOL_URL".to_owned(),
+                "CIDR_TOOL_URL".to_owned(),
                 format!("file://{}", packages.join(tool).display()),
             ),
             ("GITHUB_ENV".to_owned(), github_env.display().to_string()),
@@ -606,7 +578,7 @@ fn the_tools_step_fetches_a_channel_member_by_digest_and_refuses_a_binary_that_d
             .collect();
         bash(&tools, work.path(), &borrowed)
     };
-    let output = run("cidd");
+    let output = run("cidr");
     assert!(
         output.status.success(),
         "{}",
@@ -614,26 +586,26 @@ fn the_tools_step_fetches_a_channel_member_by_digest_and_refuses_a_binary_that_d
     );
     let exported = fs::read_to_string(&github_env).unwrap();
     assert!(
-        exported.contains("CCID_BIN=") && exported.contains("CIDD_BIN="),
+        exported.contains("CIDR_BIN=") && !exported.contains("CCID_BIN="),
         "{exported}"
     );
     assert!(exported.contains(&format!(
         "CIDR_CHANNEL_FILE={}",
         temp.join("ccid-channel.json").display()
     )));
-    let cidd = exported
+    let cidr = exported
         .lines()
-        .find_map(|line| line.strip_prefix("CIDD_BIN="))
+        .find_map(|line| line.strip_prefix("CIDR_BIN="))
         .unwrap();
     assert!(
-        cidd.contains(&format!("/cidd/{revision}/{triple}/cidd")),
-        "{cidd}"
+        cidr.contains(&format!("/cidr/{revision}/{triple}/cidr")),
+        "{cidr}"
     );
-    assert_eq!(fs::read_to_string(cidd).unwrap(), binary);
+    assert_eq!(fs::read_to_string(cidr).unwrap(), binary);
     // A binary that no longer matches the channel's digest is refused on the next run, before anything runs.
-    fs::remove_file(cidd).unwrap();
-    executable(Path::new(cidd), "#!/bin/sh\necho evil\n");
-    let output = run("cidd");
+    fs::remove_file(cidr).unwrap();
+    executable(Path::new(cidr), "#!/bin/sh\necho evil\n");
+    let output = run("cidr");
     assert_eq!(
         output.status.code(),
         Some(2),
@@ -643,8 +615,8 @@ fn the_tools_step_fetches_a_channel_member_by_digest_and_refuses_a_binary_that_d
     assert!(String::from_utf8_lossy(&output.stderr).contains("refusing to run it"));
     // A tool's own variables win over the CCID_* ones the runner already provides: its own tool root is used.
     let own_root = work.path().join("own-root");
-    let mut owned = envs("cidd");
-    owned.push(("CIDD_TOOL_ROOT".to_owned(), own_root.display().to_string()));
+    let mut owned = envs("cidr");
+    owned.push(("CIDR_TOOL_ROOT".to_owned(), own_root.display().to_string()));
     let borrowed: Vec<(&str, &str)> = owned
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -656,69 +628,17 @@ fn the_tools_step_fetches_a_channel_member_by_digest_and_refuses_a_binary_that_d
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(own_root
-        .join(format!("cidd/{revision}/{triple}/cidd"))
+        .join(format!("cidr/{revision}/{triple}/cidr"))
         .exists());
     // A channel without an entry for a requested tool selects nothing.
     let channel = serde_json::json!({"default": {"revision": ccid_revision, "sha256": sha256(b"#!/bin/sh\necho ccid\n")}});
     fs::write(&channel_path, channel.to_string()).unwrap();
     fs::remove_file(work.path().join("cache/ccid-channel/last-good.json")).unwrap();
-    let output = run("cidd");
+    let output = run("cidr");
     assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("no cidd release is selected"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no cidr release is selected"));
 }
 
-#[cfg(unix)]
-#[test]
-fn a_pending_delivery_status_is_shown_in_the_run_summary() {
-    let root = delivering();
-    render(root.path(), false).unwrap();
-    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
-    let text = script(&workflow, "deliver-site", "Show the delivery status");
-    let work = tempfile::tempdir().unwrap();
-    // A forge that answers the statuses of the commit, newest first, with other contexts around ours.
-    executable(
-        &work.path().join("bin/curl"),
-        "#!/bin/sh\ncat <<'EOF'\n[{\"context\":\"ci/verify\",\"status\":\"success\",\"description\":\"ok\"},{\"context\":\"delivery/site\",\"status\":\"pending\",\"description\":\"awaiting the permit\"},{\"context\":\"delivery/site\",\"status\":\"pending\",\"description\":\"older\"}]\nEOF\n",
-    );
-    let summary = work.path().join("summary.md");
-    let path = format!(
-        "{}:{}",
-        work.path().join("bin").display(),
-        std::env::var("PATH").unwrap()
-    );
-    let envs = [
-        ("PATH", path.as_str()),
-        ("CCID_FORGE_TOKEN", "t"),
-        ("GITHUB_SERVER_URL", "https://forge.example"),
-        ("GITHUB_REPOSITORY", "o/r"),
-        ("GITHUB_SHA", "abc"),
-        ("GITHUB_STEP_SUMMARY", summary.to_str().unwrap()),
-    ];
-    let mut command = Command::new("bash");
-    command
-        .args(["-ec", &text])
-        .env_clear()
-        .current_dir(work.path());
-    for (key, value) in envs {
-        command.env(key, value);
-    }
-    let output = command.output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "delivery/site pending: awaiting the permit\n"
-    );
-    assert_eq!(
-        fs::read_to_string(&summary).unwrap(),
-        "### delivery/site\n\npending: awaiting the permit\n"
-    );
-}
-
-#[cfg(unix)]
 #[test]
 fn step_run_gives_the_command_the_ssh_command_and_none_of_the_key_material() {
     use base64::Engine;
@@ -806,7 +726,7 @@ fn a_credential_injected_into_a_step_that_runs_repository_code_is_refused_by_che
     let path = ".forgejo/workflows/deliver.yml";
     let workflow = read(root.path(), path);
     render(root.path(), true).unwrap();
-    let leak = "        env:\n          LEAK: ${{ secrets.CLOUDFLARE_DEPLOY_TOKEN }}\n";
+    let leak = "        env:\n          LEAK: ${{ secrets.PLAIN_VALUE }}\n";
     for (what, edited, expected) in [
         (
             "the build step",
@@ -825,7 +745,7 @@ fn a_credential_injected_into_a_step_that_runs_repository_code_is_refused_by_che
             "the job level",
             workflow.replace(
                 "  build:\n    if:",
-                "  build:\n    env:\n      LEAK: ${{ secrets.CLOUDFLARE_DEPLOY_TOKEN }}\n    if:",
+                "  build:\n    env:\n      LEAK: ${{ secrets.PLAIN_VALUE }}\n    if:",
             ),
             "job build holds a credential at job level (secrets.)",
         ),
@@ -841,15 +761,15 @@ fn a_credential_injected_into_a_step_that_runs_repository_code_is_refused_by_che
         (
             "the delivery job gaining a checkout",
             workflow.replacen(
-                "      - name: Show the delivery status\n",
-                "      - name: Show the delivery status\n        uses: actions/checkout@v4\n",
+                "      - name: Hand site to the delivery unit\n",
+                "      - name: Hand site to the delivery unit\n        uses: actions/checkout@v4\n",
                 1,
             ),
             "persist-credentials",
         ),
         (
             "a step without a role",
-            workflow.replacen("      # ccid-role: holder\n", "", 1),
+            workflow.replacen("      # ccid-role: handoff\n", "", 1),
             "no role",
         ),
     ] {
@@ -1022,18 +942,6 @@ fn the_acceptance_probe_in_build_position_prints_nothing_and_zero() {
 
 const PUBLISH: &str = r#"
 [publish]
-read_secret = "FORGE_READ_TOKEN"
-crates_secret = "CRATES_IO_TOKEN"
-npm_secret = "NPM_PUBLISH_TOKEN"
-pypi_secret = "PYPI_PUBLISH_TOKEN"
-jsr_secret = "JSR_PUBLISH_TOKEN"
-aur_secret = "AUR_SSH_KEY"
-typst_secret = "TYPST_PR_TOKEN"
-deb_secret = "DEB_REGISTRY_TOKEN"
-homebrew_secret = "TAP_HOMEBREW_TOKEN"
-scoop_secret = "TAP_SCOOP_TOKEN"
-homebrew_tap = "example-org/homebrew-tap"
-scoop_tap = "example-org/scoop-bucket"
 "#;
 
 const BINARY_TOML: &str = r#"schema = 1
@@ -1116,45 +1024,28 @@ fn a_binary_release_renders_the_flow_of_the_release_tool_as_the_golden() {
             "leg-windows",
             "leg-macos",
             "promote",
-            "tap-homebrew",
-            "tap-scoop"
+            "handoff"
         ]
     );
-    // The taps are written (`release tap <manager> --tap OWNER/NAME`), each with the token of its own repository in
-    // `CIDR_TAP_TOKEN` (the tool's own variable: the credential of the package-manager repository, never the job token).
-    for (id, name, secret, tap) in [
-        (
-            "tap-homebrew",
-            "homebrew",
-            "TAP_HOMEBREW_TOKEN",
-            "example-org/homebrew-tap",
-        ),
-        (
-            "tap-scoop",
-            "scoop",
-            "TAP_SCOOP_TOKEN",
-            "example-org/scoop-bucket",
-        ),
-    ] {
-        let text = script(&workflow, id, &format!("Write the tap of {name}"));
-        assert!(
-            text.contains(&format!(
-                "release tap {name} --repo . --program 'tool' --tap '{tap}'"
-            )),
-            "{text}"
-        );
-        assert!(
-            !text.contains("--token-file"),
-            "the tap's credential is the tool's own variable"
-        );
-        assert_eq!(workflow.matches(secret).count(), 1, "{secret}");
-        assert!(steps(job(&workflow, id))
-            .last()
-            .unwrap()
-            .2
-            .contains(&format!("CIDR_TAP_TOKEN: ${{{{ secrets.{secret} }}}}")));
-        assert!(job(&workflow, id).contains("needs: [promote]"));
-    }
+    // The channels (taps here) are declared in the table and published by the host unit: no job of this workflow holds a secret, and
+    // the last job only starts the unit with the request of the commit.
+    assert!(!workflow.contains("secrets.") && !workflow.contains("CIDR_TAP_TOKEN"));
+    let handoff = script(
+        &workflow,
+        "handoff",
+        "Hand the release to the publication unit",
+    );
+    assert!(
+        handoff.contains("dir=\"${CCID_RELEASE_REQUEST_DIR:-$HOME/requests/release}\""),
+        "{handoff}"
+    );
+    assert!(
+        handoff.contains("printf 'REPO=%s\\n' \"$GITHUB_REPOSITORY\" > \"$dir/.$GITHUB_SHA.tmp\"")
+    );
+    assert!(handoff.contains("/run/current-system/sw/bin/systemctl start --no-block \"release-publish@$GITHUB_SHA.service\""));
+    assert!(job(&workflow, "handoff").contains("needs: [promote]"));
+    assert_eq!(steps(job(&workflow, "handoff"))[0].1, "handoff");
+    assert!(workflow.contains("# Declared channels: homebrew, scoop.\n"));
     // A release is a deliberate dispatch, never a push.
     assert!(workflow.contains("on:\n  workflow_dispatch:\nconcurrency:\n  group: ccid-release-${{ github.ref }}\n  cancel-in-progress: false\n"));
     // The program of another kind (a tap) is neither rendered nor mentioned.
@@ -1230,25 +1121,15 @@ fn only_the_steps_of_the_release_tool_that_publish_upload_or_fetch_hold_a_token(
             }
         }
     }
-    // The read-only token reaches only the steps that read the draft (the fetch of a leg, stage, promote).
-    let readers: Vec<String> = ["preflight", "upload", "leg-windows", "leg-macos", "promote"]
-        .iter()
-        .flat_map(|id| {
-            steps(job(&workflow, id))
-                .into_iter()
-                .filter(|(_, _, body)| body.contains("secrets.FORGE_READ_TOKEN"))
-                .map(move |(name, _, _)| format!("{id}: {name}"))
-        })
-        .collect();
-    assert_eq!(
-        readers,
-        [
-            "leg-windows: Fetch the draft for the windows leg",
-            "leg-macos: Fetch the draft for the macos leg",
-            "promote: Stage the draft",
-            "promote: Promote"
-        ]
-    );
+    // No secret anywhere: the steps that hold anything hold the job token, and the last job holds nothing.
+    assert!(!workflow.contains("secrets."), "{workflow}");
+    for (name, role, body) in steps(job(&workflow, "handoff")) {
+        assert_eq!(role, "handoff", "{name}");
+        assert!(
+            !body.contains("github.token") && !body.contains("CIDR_FORGE_TOKEN"),
+            "{name}"
+        );
+    }
     // The seal, the build and the leg commands run the repository's code: separate steps, no credential.
     let seal = steps(job(&workflow, "promote"))
         .into_iter()
@@ -1257,36 +1138,6 @@ fn only_the_steps_of_the_release_tool_that_publish_upload_or_fetch_hold_a_token(
     assert_eq!(seal.1, "code");
     // Nothing writes `set -x`, nothing keeps a checkout credential.
     assert!(!workflow.contains("set -x") && !workflow.contains("actions/checkout"));
-}
-
-#[test]
-fn a_channel_the_release_tool_has_no_command_for_is_refused_never_rendered() {
-    // The release tool has `release tap` and no `release publish <channel>`: a program that goes to a registry, JSR, Typst Universe,
-    // the AUR or Debian is refused with the missing command named, because a job for it could only fail at run time.
-    let release = |program: &str| format!("schema = 1\n\n[[program]]\nname = \"p\"\n{program}\n");
-    for (program, channel) in [
-        ("kind = \"crate\"\nversion = \"Cargo.toml\"", "crates"),
-        ("kind = \"npm\"\nversion = \"package.json\"", "npm"),
-        ("kind = \"pypi\"\nversion = \"pyproject.toml\"", "pypi"),
-        // A library's own registry is refused first; JSR and Typst Universe after it.
-        ("kind = \"crate\"\nchannels = [\"jsr\"]", "crates"),
-        ("kind = \"npm\"\nchannels = [\"typst\"]", "npm"),
-        ("kind = \"binary\"\nchannels = [\"aur\"]", "aur"),
-        ("kind = \"binary\"\nchannels = [\"deb\"]", "deb"),
-    ] {
-        let toml = release(program);
-        let root = releasing(&toml);
-        let error = render(root.path(), false).unwrap_err().to_string();
-        assert!(
-            error.contains(&format!(
-                "goes to {channel}, but the release tool has no `release publish {channel}` yet"
-            )),
-            "{channel}: {error}"
-        );
-        assert!(!root.path().join(".forgejo/workflows/release.yml").exists());
-    }
-    // A binary with no channel but the forge and the taps renders.
-    render(releasing(BINARY_TOML).path(), false).unwrap();
 }
 
 #[test]
@@ -1309,7 +1160,7 @@ fn the_publish_table_is_refused_where_it_cannot_work() {
     )
     .unwrap_err()
     .to_string();
-    assert!(error.contains("binary, crate or npm"), "{error}");
+    assert!(error.contains("binary, crate, npm or pypi"), "{error}");
     // A worker-only declaration needs no [publish]: it belongs to [deliver].
     render(repository(MANIFEST, &files(worker_only)).path(), false).unwrap();
     // Both flows at once.
@@ -1323,10 +1174,34 @@ fn the_publish_table_is_refused_where_it_cannot_work() {
         error.contains("both render the release workflow"),
         "{error}"
     );
-    // A tap without its repository, one secret for two purposes, a name that is not an Actions secret, not on the central channel.
+    // Every credential key of the earlier design is refused with the route that replaces it, and the unit is a plain name.
+    for key in [
+        "read_secret = \"FORGE_READ_TOKEN\"",
+        "package_secret = \"FORGE_PACKAGE_TOKEN\"",
+        "crates_secret = \"CRATES_IO_TOKEN\"",
+        "npm_secret = \"NPM_PUBLISH_TOKEN\"",
+        "homebrew_secret = \"TAP_HOMEBREW_TOKEN\"",
+        "homebrew_tap = \"owner/homebrew-tap\"",
+    ] {
+        let error = render(
+            repository(
+                &manifest(&format!("[publish]\n{key}\n")),
+                &files(BINARY_TOML),
+            )
+            .path(),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("no registry, provider or signing credential is an Actions secret")
+                && error.contains("host unit"),
+            "{key}: {error}"
+        );
+    }
     let error = render(
         repository(
-            &manifest("[publish]\nhomebrew_secret = \"TAP_HOMEBREW_TOKEN\"\n"),
+            &manifest("[publish]\nunit = \"Release Publish\"\n"),
             &files(BINARY_TOML),
         )
         .path(),
@@ -1334,40 +1209,7 @@ fn the_publish_table_is_refused_where_it_cannot_work() {
     )
     .unwrap_err()
     .to_string();
-    assert!(error.contains("[publish] needs homebrew_tap"), "{error}");
-    let error = render(
-        repository(
-            &manifest("[publish]\nhomebrew_tap = \"not a repository\"\n"),
-            &files(BINARY_TOML),
-        )
-        .path(),
-        false,
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("owner/name"), "{error}");
-    let error = render(
-        repository(
-            &manifest("[publish]\ncrates_secret = \"X_TOKEN\"\nnpm_secret = \"X_TOKEN\"\n"),
-            &files(LIBRARIES_TOML),
-        )
-        .path(),
-        false,
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("one secret, one purpose"), "{error}");
-    let error = render(
-        repository(
-            &manifest("[publish]\nread_secret = \"lower\"\n"),
-            &files(BINARY_TOML),
-        )
-        .path(),
-        false,
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("read_secret"), "{error}");
+    assert!(error.contains("unit name"), "{error}");
     let pinned = manifest(PUBLISH).replace(
         "render_schema = 3",
         "tool_revision = \"1234567890abcdef1234567890abcdef12345678\"",
@@ -1389,7 +1231,7 @@ fn a_release_workflow_that_exposes_a_credential_to_the_build_is_refused_by_check
             "the build step",
             workflow.replacen(
                 "      - name: Build\n",
-                "      - name: Build\n        env:\n          CRATES: ${{ secrets.CRATES_IO_TOKEN }}\n",
+                "      - name: Build\n        env:\n          CRATES: ${{ secrets.PLAIN_VALUE }}\n",
                 1,
             ),
         ),
@@ -1397,7 +1239,7 @@ fn a_release_workflow_that_exposes_a_credential_to_the_build_is_refused_by_check
             "the seal",
             workflow.replacen(
                 "      - name: Seal\n",
-                "      - name: Seal\n        env:\n          READ: ${{ secrets.FORGE_READ_TOKEN }}\n",
+                "      - name: Seal\n        env:\n          READ: ${{ secrets.PLAIN_VALUE }}\n",
                 1,
             ),
         ),
@@ -1413,7 +1255,7 @@ fn a_release_workflow_that_exposes_a_credential_to_the_build_is_refused_by_check
             "job level",
             workflow.replacen(
                 "    env:\n      CI_COMMIT_SHA: ${{ github.sha }}\n    steps:",
-                "    env:\n      CI_COMMIT_SHA: ${{ github.sha }}\n      FORGE_READ_TOKEN: ${{ secrets.FORGE_READ_TOKEN }}\n    steps:",
+                "    env:\n      CI_COMMIT_SHA: ${{ github.sha }}\n      FORGE_VALUE: ${{ secrets.PLAIN_VALUE }}\n    steps:",
                 1,
             ),
         ),
@@ -1467,47 +1309,6 @@ fn the_plan_step_names_the_legs_the_version_holds() {
     }
 }
 
-#[cfg(unix)]
-#[test]
-fn the_read_token_is_a_file_that_exists_for_one_step_and_is_not_in_the_commands_environment() {
-    let root = releasing(BINARY_TOML);
-    render(root.path(), false).unwrap();
-    let workflow = read(root.path(), ".forgejo/workflows/release.yml");
-    let stage = script(&workflow, "promote", "Stage the draft");
-    let work = tempfile::tempdir().unwrap();
-    let seen = work.path().join("seen");
-    executable(
-        &work.path().join("cidr"),
-        &format!(
-            "#!/bin/sh\n{{ cat \"$CIDR_FORGE_READ_TOKEN_FILE\"; echo; stat -c %a \"$CIDR_FORGE_READ_TOKEN_FILE\"; echo \"${{FORGE_READ_TOKEN-unset}}\"; echo \"$CIDR_FORGE_READ_TOKEN_FILE\"; }} > {}\n",
-            seen.display()
-        ),
-    );
-    let temp = work.path().join("temp");
-    fs::create_dir_all(&temp).unwrap();
-    let output = bash(
-        &stage,
-        work.path(),
-        &[
-            ("CIDR_BIN", work.path().join("cidr").to_str().unwrap()),
-            ("RUNNER_TEMP", temp.to_str().unwrap()),
-            ("FORGE_READ_TOKEN", "read-token-value"),
-            ("CIDR_FORGE_TOKEN", "job-token-value"),
-        ],
-    );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let seen = fs::read_to_string(&seen).unwrap();
-    let lines: Vec<&str> = seen.lines().collect();
-    assert_eq!(&lines[..3], ["read-token-value", "600", "unset"]);
-    // The file is gone when the step ends.
-    assert!(!Path::new(lines[3]).exists());
-}
-
-#[cfg(unix)]
 #[test]
 fn the_acceptance_probe_shows_nothing_in_every_step_that_runs_the_repositorys_code() {
     let root = releasing(BINARY_TOML);
@@ -1583,52 +1384,6 @@ fn the_acceptance_probe_shows_nothing_in_every_step_that_runs_the_repositorys_co
     }
 }
 
-#[test]
-fn a_package_secret_replaces_the_job_token_where_packages_are_written() {
-    // The job token cannot write generic packages (the forge answers 401), so a repository can name the secret of a token that can.
-    let manifest = format!("{MANIFEST}{DELIVER}package_secret = \"FORGE_PACKAGE_TOKEN\"\n");
-    let root = repository(
-        &manifest,
-        &[
-            (".ci/release.toml", RELEASE_TOML),
-            (".ci/delivery.toml", DELIVERY_TOML),
-        ],
-    );
-    render(root.path(), false).unwrap();
-    render(root.path(), true).unwrap();
-    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
-    let secret = "${{ secrets.FORGE_PACKAGE_TOKEN }}";
-    let of = |id: &str, step: &str| {
-        steps(job(&workflow, id))
-            .into_iter()
-            .find(|(name, _, _)| name == step)
-            .unwrap()
-            .2
-    };
-    assert!(of("release", "Publish site").contains(&format!("CIDR_FORGE_TOKEN: {secret}")));
-    assert!(of("deliver-site", "Deliver site").contains(&format!("CIDD_FORGE_TOKEN: {secret}")));
-    assert!(of("rollback-site", "Roll site back").contains(&format!("CIDD_FORGE_TOKEN: {secret}")));
-    assert_eq!(workflow.matches(secret).count(), 3);
-    // Only holder steps carry it: the audit passes, and the default workflow carries no such secret.
-    let default = delivering();
-    render(default.path(), false).unwrap();
-    assert!(!read(default.path(), ".forgejo/workflows/deliver.yml").contains("FORGE_PACKAGE_TOKEN"));
-    // It is a secret of its own, not one of the others.
-    let clash = manifest.replace("FORGE_PACKAGE_TOKEN", "CLOUDFLARE_DEPLOY_TOKEN");
-    let root = repository(
-        &clash,
-        &[
-            (".ci/release.toml", RELEASE_TOML),
-            (".ci/delivery.toml", DELIVERY_TOML),
-        ],
-    );
-    assert!(render(root.path(), false)
-        .unwrap_err()
-        .to_string()
-        .contains("package_secret"));
-}
-
-#[cfg(unix)]
 #[test]
 fn the_source_step_asks_the_forge_itself_when_the_runners_local_copy_lacks_the_commit() {
     // Found by a real run: the runner's git configuration routes the forge's address to a local copy that does not hold a new

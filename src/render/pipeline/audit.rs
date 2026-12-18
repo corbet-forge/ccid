@@ -8,7 +8,12 @@
 //! |---|---|---|
 //! | `code`: runs the repository's or a dependency's code | no credential at all | remove every variable named like one first; never `uses:` |
 //! | `fetch`: fetches our tool, the source or an artifact, shows a status | the job token | never run a build, leg or seal command |
-//! | `holder`: runs one of our own binaries on files whose sums it checks | the job token and secrets | run our binary (`$CIDR_BIN`, `$CIDD_BIN`, `ccid step-run`) and none of the build, leg and seal commands |
+//! | `holder`: runs one of our own binaries on files whose sums it checks | the job token and the read-only fetch credentials | run our binary (`$CIDR_BIN`, `$CIDD_BIN`, `ccid step-run`) and none of the build, leg and seal commands |
+//! | `handoff`: writes a request and starts a host unit | no credential at all | contain `systemctl start --no-block`, run no build, leg or seal command |
+//!
+//! No registry, provider or signing credential is an Actions secret, ever: a run of a push to any branch receives the repository's
+//! secrets, and the forge cannot scope a secret to a branch. Those credentials live in a HOST UNIT (a systemd credential of a unit
+//! the job can only START); [`publishing_secrets`] refuses a workflow that maps one.
 //!
 //! No job holds a credential at job level. A delivery or rollback job has no checkout and no `code` step. No step traces its
 //! commands (`set -x`), and a checkout action keeps no credential (`persist-credentials: false`).
@@ -37,6 +42,51 @@ const OUR_BINARIES: [&str; 3] = ["\"$CIDR_BIN\"", "\"$CIDD_BIN\"", "step-run"];
 fn secret_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     SECRET_WORDS.iter().any(|word| upper.contains(word))
+}
+
+/// Names that look like a registry, provider or signing credential: an Actions secret of that kind is refused in every workflow.
+const PUBLISHING_WORDS: [&str; 14] = [
+    "CRATES",
+    "NPM",
+    "PYPI",
+    "JSR",
+    "CLOUDFLARE",
+    "PUBLISH",
+    "SIGNING",
+    "GPG",
+    "PGP",
+    "AUR_",
+    "_AUR",
+    "REGISTRY",
+    "PROVIDER",
+    "TAP_",
+];
+
+/// The Actions secrets a workflow maps whose names look like a publishing credential, one message each. Empty when there is none.
+pub(crate) fn publishing_secrets(workflow: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for part in workflow.split("secrets.").skip(1) {
+        let name: String = part
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let upper = name.to_ascii_uppercase();
+        // `CARGO_REGISTRIES_<NAME>_TOKEN` is the READ token of `fetch_tokens`, the name cargo itself reads.
+        if upper.starts_with("CARGO_REGISTRIES_") && upper.ends_with("_TOKEN") {
+            continue;
+        }
+        if PUBLISHING_WORDS.iter().any(|word| upper.contains(word)) && !found.contains(&name) {
+            found.push(name);
+        }
+    }
+    found
+        .into_iter()
+        .map(|name| {
+            format!(
+                "the secret {name} looks like a registry, provider or signing credential: no such credential is an Actions secret (a push to any branch receives it); a job only starts the host unit that holds it (docs/pipeline.md, \"Publication and delivery are host units\")"
+            )
+        })
+        .collect()
 }
 
 /// A credential reference in text: an Actions secret, the job token, or a runner token variable.
@@ -217,10 +267,31 @@ pub(crate) fn check(workflow: &str) -> Result<(), Vec<String>> {
                         problems.push(format!("{at}: holds a credential and runs an action"));
                     }
                 }
+                Some("handoff") => {
+                    if let Some(found) = credential(text) {
+                        problems.push(format!("{at}: hands a request to a host unit and is given a credential ({found})"));
+                    }
+                    if let Some(variable) = env_names(text).into_iter().find(|n| secret_name(n)) {
+                        problems.push(format!(
+                            "{at}: hands a request to a host unit and maps {variable}"
+                        ));
+                    }
+                    if !text.contains("systemctl start --no-block") {
+                        problems.push(format!(
+                            "{at}: a handoff starts a host unit with systemctl start --no-block"
+                        ));
+                    }
+                    if runs_code || text.contains("        uses:") {
+                        problems.push(format!(
+                            "{at}: a handoff runs no repository code and no action"
+                        ));
+                    }
+                }
                 Some(other) => problems.push(format!("{at}: unknown role {other:?}")),
             }
         }
     }
+    problems.extend(publishing_secrets(workflow));
     if problems.is_empty() {
         Ok(())
     } else {
@@ -244,7 +315,7 @@ mod tests {
     #[test]
     fn a_clean_workflow_passes() {
         let text = workflow(&format!(
-            "      # ccid-role: code\n      - name: build\n        run: |\n{PRELUDE}          exec \"$CIDR_BIN\" worker build\n      # ccid-role: holder\n      - name: publish\n        env:\n          CIDR_FORGE_TOKEN: ${{{{ github.token }}}}\n          NPM_TOKEN: ${{{{ secrets.NPM }}}}\n        run: |\n          \"$CIDR_BIN\" release promote\n"
+            "      # ccid-role: code\n      - name: build\n        run: |\n{PRELUDE}          exec \"$CIDR_BIN\" worker build\n      # ccid-role: holder\n      - name: publish\n        env:\n          CIDR_FORGE_TOKEN: ${{{{ github.token }}}}\n          OTHER_TOKEN: ${{{{ secrets.PLAIN }}}}\n        run: |\n          \"$CIDR_BIN\" release promote\n"
         ));
         assert_eq!(check(&text), Ok(()));
     }
@@ -252,7 +323,7 @@ mod tests {
     #[test]
     fn a_credential_in_a_step_that_runs_repository_code_is_refused() {
         for injected in [
-            "          X: ${{ secrets.NPM }}\n",
+            "          X: ${{ secrets.PLAIN }}\n",
             "          X: ${{ github.token }}\n",
             "          GITHUB_TOKEN: ''\n",
         ] {
@@ -276,14 +347,14 @@ mod tests {
         );
         text = text.replace(
             "    runs-on: linux\n",
-            "    runs-on: linux\n    env:\n      NPM_TOKEN: ${{ secrets.NPM }}\n",
+            "    runs-on: linux\n    env:\n      NPM_TOKEN: ${{ secrets.PLAIN }}\n",
         );
         let problems = check(&text).unwrap_err();
         assert!(
             problems.iter().any(|p| p.contains("at job level")),
             "{problems:?}"
         );
-        let text = workflow("      # ccid-role: fetch\n      - name: tools\n        env:\n          X: ${{ secrets.NPM }}\n        run: |\n          echo\n");
+        let text = workflow("      # ccid-role: fetch\n      - name: tools\n        env:\n          X: ${{ secrets.PLAIN }}\n        run: |\n          echo\n");
         assert!(check(&text)
             .unwrap_err()
             .iter()
@@ -292,12 +363,12 @@ mod tests {
 
     #[test]
     fn a_holder_that_is_not_ours_or_runs_the_repository_is_refused() {
-        let text = workflow("      # ccid-role: holder\n      - name: publish\n        env:\n          T: ${{ secrets.NPM }}\n        run: |\n          npm publish\n");
+        let text = workflow("      # ccid-role: holder\n      - name: publish\n        env:\n          T: ${{ secrets.PLAIN }}\n        run: |\n          npm publish\n");
         assert!(check(&text)
             .unwrap_err()
             .iter()
             .any(|p| p.contains("none of our own binaries")));
-        let text = workflow("      # ccid-role: holder\n      - name: publish\n        env:\n          T: ${{ secrets.NPM }}\n        run: |\n          \"$CIDR_BIN\" release build\n");
+        let text = workflow("      # ccid-role: holder\n      - name: publish\n        env:\n          T: ${{ secrets.PLAIN }}\n        run: |\n          \"$CIDR_BIN\" release build\n");
         assert!(check(&text)
             .unwrap_err()
             .iter()
@@ -347,5 +418,69 @@ mod tests {
             .unwrap_err()
             .iter()
             .any(|p| p.contains("runs no repository code")));
+    }
+
+    #[test]
+    fn a_handoff_holds_nothing_and_starts_a_unit_without_blocking() {
+        let step = "      # ccid-role: handoff\n      - name: hand\n        run: |\n          systemctl start --no-block u@1.service\n";
+        assert_eq!(check(&workflow(step)), Ok(()));
+        let with_token = step.replace(
+            "      - name: hand\n",
+            "      - name: hand\n        env:\n          T: ${{ github.token }}\n",
+        );
+        assert!(check(&workflow(&with_token))
+            .unwrap_err()
+            .iter()
+            .any(|p| p.contains("is given a credential")));
+        let blocking = step.replace(" --no-block", "");
+        assert!(check(&workflow(&blocking))
+            .unwrap_err()
+            .iter()
+            .any(|p| p.contains("--no-block")));
+        let code = step.replace("systemctl", "\"$CIDR_BIN\" release build; systemctl");
+        assert!(check(&workflow(&code))
+            .unwrap_err()
+            .iter()
+            .any(|p| p.contains("runs no repository code")));
+    }
+
+    #[test]
+    fn a_secret_named_like_a_registry_provider_or_signing_credential_is_refused_everywhere() {
+        for name in [
+            "CRATES_IO_TOKEN",
+            "NPM_TOKEN",
+            "PYPI_PUBLISH",
+            "JSR_KEY",
+            "CLOUDFLARE_API",
+            "GPG_SIGNING_KEY",
+            "AUR_KEY",
+            "TAP_TOKEN",
+            "REGISTRY_TOKEN",
+        ] {
+            let found = publishing_secrets(&format!("x: ${{{{ secrets.{name} }}}}"));
+            assert_eq!(found.len(), 1, "{name}");
+            assert!(
+                found[0].contains(name) && found[0].contains("host unit"),
+                "{found:?}"
+            );
+        }
+        // Read-only fetch keys, the read token of fetch_tokens and ordinary secrets stay.
+        for name in [
+            "DECLARATIONS_READ_KEY",
+            "CGSD_READ_KEY",
+            "DEPLOY_READ_KEY",
+            "CARGO_REGISTRIES_EXAMPLE_CRATES_TOKEN",
+            "PLAIN",
+        ] {
+            assert!(
+                publishing_secrets(&format!("x: ${{{{ secrets.{name} }}}}")).is_empty(),
+                "{name}"
+            );
+        }
+        // One message per name, however often it is mapped.
+        assert_eq!(
+            publishing_secrets("a: ${{ secrets.NPM_TOKEN }} b: ${{ secrets.NPM_TOKEN }}").len(),
+            1
+        );
     }
 }

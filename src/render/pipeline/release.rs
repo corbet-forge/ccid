@@ -1,139 +1,30 @@
 //! `.forgejo/workflows/release.yml`: the releases of `.ci/release.toml` as jobs of the repository's pipeline, driving the
-//! release tool (`cidr release ...`): the draft, the platform legs, the seal, the promotion and the registry publishers.
+//! release tool (`cidr release ...`): the draft, the platform legs, the seal and the promotion, ending in a hand-off.
 //!
 //! ```text
 //! dispatch on main:
-//!   preflight -> build -> upload -> leg-windows -> leg-macos -> promote -> publish-<channel> (one job per channel)
-//!   (token)      (none)   (token)   (per OS label)               (stage, seal, promote)  (its credential only)
+//!   preflight -> build -> upload -> leg-windows -> leg-macos -> promote -> handoff
+//!   (token)      (none)   (token)   (per OS label)               (stage, seal, promote)  (starts the host unit; no credential)
 //! ```
 //!
 //! One workflow per program (`release.yml`, or `release-<program>.yml` when the file declares several). The release is cut
-//! by a deliberate dispatch, as ever: a push does not release. Which step may hold a credential is the rule of `audit`:
-//! `preflight`, `upload`, the draft fetch and put of a leg, `stage`, `promote` and the registry publishers hold the job token
-//! (and a read token, and a registry token) and run only our own binary; `build`, a leg's command and the seal run the
-//! repository's code and hold nothing. A leg is a job on its OS label that exists only when the version holds a platform of
-//! that OS (the `build` job says so in its outputs).
+//! by a deliberate dispatch, as ever: a push does not release. Everything up to the built, recorded release uses the JOB TOKEN
+//! alone: `preflight`, `upload`, the draft fetch and put of a leg, `stage` and `promote` hold it and run only our own binary;
+//! `build`, a leg's command and the seal run the repository's code and hold nothing. A leg is a job on its OS label that exists
+//! only when the version holds a platform of that OS (the `build` job says so in its outputs).
+//!
+//! The channels the release table declares (registries, JSR, Typst Universe, the AUR, Debian, the taps) are NOT published by this
+//! workflow: no registry, provider or signing credential is an Actions secret. The last job, `handoff`, writes a request and
+//! starts the HOST UNIT (`<unit>@<commit>.service`, by default `release-publish`), which holds the keys as systemd credentials,
+//! re-checks the gates itself (signed commit, on main, CI status, the record's hashes) and publishes every declared channel with a
+//! journal for each destination. The request file is `REPO=<owner/name>`, named after the commit.
 
-use super::decl::{Channel, Program};
+use super::decl::Program;
 use super::steps::{download, source_step, strip_credentials, upload};
 use super::yaml::{self, Job, Role, Step, Workflow};
-use super::{quote, secret_name, tools_step, Publish, RUNNER};
+use super::{quote, tools_step, Publish, RUNNER};
 use crate::{failure, Result};
 use std::{collections::BTreeMap, path::PathBuf};
-
-/// The `[publish]` key that names the package-manager repository (`owner/name`) of a tap channel.
-fn tap_of(config: &Publish, channel: Channel) -> Option<(&Option<String>, &'static str)> {
-    match channel {
-        Channel::Homebrew => Some((&config.homebrew_tap, "homebrew_tap")),
-        Channel::Scoop => Some((&config.scoop_tap, "scoop_tap")),
-        _ => None,
-    }
-}
-
-/// `owner/name`, of plain characters (it ends up in a command line).
-fn repository_name(what: &str, value: &str) -> Result<()> {
-    let plain = value.split_once('/').is_some_and(|(owner, name)| {
-        let word = |part: &str| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        };
-        word(owner) && word(name)
-    });
-    if plain {
-        Ok(())
-    } else {
-        Err(failure(format!("{what} must be owner/name, got {value:?}")))
-    }
-}
-
-/// The Actions secret a channel's credential comes from, and the `[publish]` key that names it.
-fn secret_of(config: &Publish, channel: Channel) -> (&Option<String>, &'static str) {
-    match channel {
-        Channel::Crates => (&config.crates_secret, "crates_secret"),
-        Channel::Npm => (&config.npm_secret, "npm_secret"),
-        Channel::Pypi => (&config.pypi_secret, "pypi_secret"),
-        Channel::Jsr => (&config.jsr_secret, "jsr_secret"),
-        Channel::Aur => (&config.aur_secret, "aur_secret"),
-        Channel::Typst => (&config.typst_secret, "typst_secret"),
-        Channel::Deb => (&config.deb_secret, "deb_secret"),
-        Channel::Homebrew => (&config.homebrew_secret, "homebrew_secret"),
-        Channel::Scoop => (&config.scoop_secret, "scoop_secret"),
-    }
-}
-
-fn validate(config: &Publish, programs: &[&Program], rendered: fn(Channel) -> bool) -> Result<()> {
-    let mut named: Vec<(&'static str, &String)> = Vec::new();
-    for (key, value) in [
-        ("read_secret", &config.read_secret),
-        ("package_secret", &config.package_secret),
-        ("crates_secret", &config.crates_secret),
-        ("npm_secret", &config.npm_secret),
-        ("pypi_secret", &config.pypi_secret),
-        ("jsr_secret", &config.jsr_secret),
-        ("aur_secret", &config.aur_secret),
-        ("typst_secret", &config.typst_secret),
-        ("deb_secret", &config.deb_secret),
-        ("homebrew_secret", &config.homebrew_secret),
-        ("scoop_secret", &config.scoop_secret),
-    ] {
-        if let Some(name) = value {
-            secret_name(&format!("[publish] {key}"), name)?;
-            if let Some((other, _)) = named.iter().find(|(_, known)| *known == name) {
-                return Err(failure(format!(
-                    "[publish] names the Actions secret {name} for both {other} and {key}: one secret, one purpose"
-                )));
-            }
-            named.push((key, name));
-        }
-    }
-    for (key, value) in [
-        ("homebrew_tap", &config.homebrew_tap),
-        ("scoop_tap", &config.scoop_tap),
-    ] {
-        if let Some(repository) = value {
-            repository_name(&format!("[publish] {key}"), repository)?;
-        }
-    }
-    // A channel the release tool has no command for is refused, never rendered as a job that can only fail at run time.
-    for program in programs {
-        if let Some(channel) = program.channels.iter().find(|c| !rendered(**c)) {
-            return Err(failure(format!(
-                "program {} goes to {}, but the release tool has no `release {} {}` yet: ccid renders no job for it and refuses the declaration until the tool has the command (remove {} from the program to release without it)",
-                program.name,
-                channel.name(),
-                channel.command(),
-                channel.name(),
-                channel.name()
-            )));
-        }
-    }
-    for program in programs {
-        for channel in program.channels.iter().filter(|c| rendered(**c)) {
-            if let Some((tap, key)) = tap_of(config, *channel) {
-                if tap.is_none() {
-                    return Err(failure(format!(
-                        "program {} has a {} tap: [publish] needs {key} (owner/name of the package-manager repository)",
-                        program.name,
-                        channel.name()
-                    )));
-                }
-                // A tap's credential is optional: the tool takes the job token when there is none.
-                continue;
-            }
-            let (secret, key) = secret_of(config, *channel);
-            if secret.is_none() {
-                return Err(failure(format!(
-                    "program {} is published to {}: [publish] needs {key}",
-                    program.name,
-                    channel.name()
-                )));
-            }
-        }
-    }
-    Ok(())
-}
 
 /// The path of the workflow of one program.
 fn path(program: &Program, several: bool) -> PathBuf {
@@ -153,33 +44,10 @@ fn done(job: &str) -> String {
     format!("(needs.{job}.result == 'success' || needs.{job}.result == 'skipped')")
 }
 
-/// A step that runs one of our own commands with the job token and, when the repository declares one, the read-only token
-/// in a file of its own that exists for this step only.
-fn token_step(name: &str, config: &Publish, reads: bool, command: &str) -> Step {
-    let step = Step::run(
-        name,
-        Role::Holder,
-        match (&config.read_secret, reads) {
-            (Some(_), true) => format!(
-                "set -eu\n\
-                 umask 077\n\
-                 read_file=\"$RUNNER_TEMP/forge-read-token.$$\"\n\
-                 trap 'rm -f \"$read_file\"' EXIT\n\
-                 printf '%s' \"$FORGE_READ_TOKEN\" > \"$read_file\"\n\
-                 unset FORGE_READ_TOKEN\n\
-                 export CIDR_FORGE_READ_TOKEN_FILE=\"$read_file\"\n\
-                 {command}\n"
-            ),
-            _ => format!("set -eu\n{command}\n"),
-        },
-    )
-    .env("CIDR_FORGE_TOKEN", "${{ github.token }}");
-    match (&config.read_secret, reads) {
-        (Some(secret), true) => {
-            step.env("FORGE_READ_TOKEN", &format!("${{{{ secrets.{secret} }}}}"))
-        }
-        _ => step,
-    }
+/// A step that runs one of our own commands with the job token and nothing else.
+fn token_step(name: &str, command: &str) -> Step {
+    Step::run(name, Role::Holder, format!("set -eu\n{command}\n"))
+        .env("CIDR_FORGE_TOKEN", "${{ github.token }}")
 }
 
 fn base_job(id: &str, runs_on: &str, writes: bool) -> Job {
@@ -207,8 +75,6 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
     preflight.steps.push(source_step());
     preflight.steps.push(token_step(
         "Preflight",
-        config,
-        false,
         &format!("\"$CIDR_BIN\" release preflight --repo . {which}"),
     ));
     jobs.push(preflight);
@@ -258,8 +124,6 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
     ));
     draft.steps.push(token_step(
         "Upload",
-        config,
-        false,
         &format!("\"$CIDR_BIN\" release upload --repo . {which} --from \"$RUNNER_TEMP/build\""),
     ));
     jobs.push(draft);
@@ -281,8 +145,6 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
         let leg = format!("{os} --repo . {which} --work \"$RUNNER_TEMP/leg\"");
         job.steps.push(token_step(
             &format!("Fetch the draft for the {os} leg"),
-            config,
-            true,
             &format!("\"$CIDR_BIN\" release leg fetch {leg}"),
         ));
         job.steps.push(Step::run(
@@ -292,8 +154,6 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
         ));
         job.steps.push(token_step(
             &format!("Put the {os} leg's files into the draft"),
-            config,
-            false,
             &format!("\"$CIDR_BIN\" release leg put {leg}"),
         ));
         before.push(id);
@@ -314,8 +174,6 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
     let work = format!("--repo . {which} --work \"$RUNNER_TEMP/promote\"");
     promote.steps.push(token_step(
         "Stage the draft",
-        config,
-        true,
         &format!("\"$CIDR_BIN\" release stage {work}"),
     ));
     if program.seal {
@@ -327,77 +185,34 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
     }
     promote.steps.push(token_step(
         "Promote",
-        config,
-        true,
         &format!("\"$CIDR_BIN\" release promote {work}"),
     ));
     jobs.push(promote);
 
-    // The channels: after the public release, each destination is a job of its own (a destination that is deferred or stopped
-    // leaves the others green, and re-running it reads the journal and the destination and builds nothing). The credential of a
-    // channel reaches the step that publishes to it and no other; it is handed to the tool in a file that exists for that step only.
-    for channel in &program.channels {
-        let id = channel.job();
-        let mut publish = base_job(&id, RUNNER, false);
-        publish.needs = vec!["promote".into()];
-        publish.permissions = vec![
-            ("contents".into(), "read".into()),
-            ("packages".into(), "write".into()),
-            ("statuses".into(), "write".into()),
-        ];
-        publish.steps.push(tool(RUNNER));
-        publish.steps.push(source_step());
-        let step = if let Some((tap, _)) = tap_of(config, *channel) {
-            // `release tap <manager> --tap OWNER/NAME`: the credential that writes the package-manager repository is
-            // `CIDR_TAP_TOKEN` (else the job token); the tool reads the public release with the job token.
-            let tap = tap.as_deref().unwrap_or_default();
-            let mut step = Step::run(
-                &format!("Write the tap of {}", channel.name()),
-                Role::Holder,
-                format!(
-                    "set -eu\n\"$CIDR_BIN\" release tap {} --repo . {which} --tap {}\n",
-                    channel.name(),
-                    quote(tap)
-                ),
-            )
-            .env(
-                "CIDR_FORGE_TOKEN",
-                &super::package_token(&config.package_secret),
-            );
-            if let (Some(secret), _) = secret_of(config, *channel) {
-                step = step.env("CIDR_TAP_TOKEN", &format!("${{{{ secrets.{secret} }}}}"));
-            }
-            step
-        } else {
-            // A registry or an upload: the credential is a file that exists for this step only (`--token-file`).
-            let (secret, _) = secret_of(config, *channel);
-            let mut step = Step::run(
-                &format!("Publish to {}", channel.name()),
-                Role::Holder,
-                format!(
-                    "set -eu\n\
-                     umask 077\n\
-                     token_file=\"$RUNNER_TEMP/channel-token.$$\"\n\
-                     trap 'rm -f \"$token_file\"' EXIT\n\
-                     printf '%s' \"$CHANNEL_TOKEN\" > \"$token_file\"\n\
-                     unset CHANNEL_TOKEN\n\
-                     \"$CIDR_BIN\" release {} {} --repo . {which} --token-file \"$token_file\"\n",
-                    channel.command(),
-                    channel.name()
-                ),
-            )
-            .env(
-                "CIDR_FORGE_TOKEN",
-                &super::package_token(&config.package_secret),
-            );
-            if let Some(secret) = secret {
-                step = step.env("CHANNEL_TOKEN", &format!("${{{{ secrets.{secret} }}}}"));
-            }
-            step
-        };
-        publish.steps.push(step);
-        jobs.push(publish);
-    }
+    // The hand-off: the channels are published by the host unit, which holds the keys. The job only starts it.
+    let mut handoff = Job::new("handoff", RUNNER);
+    handoff.needs = vec!["promote".into()];
+    handoff.condition = Some("${{ !cancelled() && needs.promote.result == 'success' }}".into());
+    handoff.permissions = vec![("contents".into(), "read".into())];
+    handoff.timeout_minutes = Some(5);
+    handoff.steps.push(Step::run(
+        "Hand the release to the publication unit",
+        Role::Handoff,
+        format!(
+            "set -eu\n\
+             # The host declares the request directory once; it lies in the runner's state directory, the HOME of the job.\n\
+             dir=\"${{CCID_RELEASE_REQUEST_DIR:-$HOME/requests/release}}\"\n\
+             printf 'REPO=%s\\n' \"$GITHUB_REPOSITORY\" > \"$dir/.$GITHUB_SHA.tmp\"\n\
+             mv -f \"$dir/.$GITHUB_SHA.tmp\" \"$dir/$GITHUB_SHA\"\n\
+             # --no-block: the job only starts the unit; releases queue on the unit's own lock (one upload run at a time).\n\
+             {} start --no-block \"{}@$GITHUB_SHA.service\"\n\
+             echo \"started {}@$GITHUB_SHA; its outcome is the commit status release-publish\"\n",
+            super::deliver::SYSTEMCTL,
+            config.unit,
+            config.unit
+        ),
+    ));
+    jobs.push(handoff);
 
     let name = if several {
         format!("release-{}", program.name)
@@ -405,12 +220,20 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
         "release".to_owned()
     };
     let group = format!("ccid-{name}-${{{{ github.ref }}}}");
-    let comments = vec![
+    let mut comments = vec![
             "The release of this repository (.ci/release.toml), cut by the release tool. One run holds the whole release:".into(),
             "`upload` makes ONE draft of the exact commit, the platform legs test it on their own runners, `promote` makes it the public release.".into(),
             "Dispatch it on main; that is the one deliberate act. A newer dispatch waits for the run that holds the draft.".into(),
-            "Steps that run the repository's code hold no credential; steps that hold one run only our own binary (see docs/pipeline.md).".into(),
+            "Steps that run the repository's code hold no credential; the other steps hold the job token and run only our own binary (see docs/pipeline.md).".into(),
+            format!(
+                "The channels are published by the host unit `{}@<commit>`, which holds the keys; the last job only starts it.",
+                config.unit
+            ),
     ];
+    if !program.channels.is_empty() {
+        let names: Vec<&str> = program.channels.iter().map(|c| c.name()).collect();
+        comments.push(format!("Declared channels: {}.", names.join(", ")));
+    }
     let wf = Workflow {
         comments,
         name,
@@ -427,27 +250,17 @@ pub(super) fn render(
     config: &Publish,
     programs: &[Program],
 ) -> Result<BTreeMap<PathBuf, String>> {
-    render_with(marker, config, programs, Channel::rendered)
-}
-
-/// [`render`] with the channels that have a command named by `rendered` (tests turn the others on).
-fn render_with(
-    marker: &str,
-    config: &Publish,
-    programs: &[Program],
-    rendered: fn(Channel) -> bool,
-) -> Result<BTreeMap<PathBuf, String>> {
+    config.validate()?;
     let selected: Vec<&Program> = programs
         .iter()
         .filter(|program| program.is_released())
         .collect();
     if selected.is_empty() {
         return Err(failure(format!(
-            "[publish] needs a binary, crate or npm program in {}",
+            "[publish] needs a binary, crate, npm or pypi program in {}",
             super::decl::RELEASE_FILE
         )));
     }
-    validate(config, &selected, rendered)?;
     let several = selected.len() > 1;
     Ok(selected
         .into_iter()
@@ -463,13 +276,9 @@ fn render_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::pipeline::decl::Kind;
+    use crate::render::pipeline::decl::{Channel, Kind};
 
     const MARKER: &str = "# Generated by ccid render v1; edit .ci/ccid.toml instead.\n";
-
-    fn all(_: Channel) -> bool {
-        true
-    }
 
     fn library() -> Program {
         Program {
@@ -481,52 +290,38 @@ mod tests {
         }
     }
 
-    fn secrets() -> Publish {
-        Publish {
-            crates_secret: Some("CRATES_TOKEN".into()),
-            jsr_secret: Some("JSR_TOKEN".into()),
-            aur_secret: Some("AUR_KEY".into()),
-            ..Publish::default()
-        }
+    #[test]
+    fn the_declared_channels_are_listed_and_no_job_publishes_them() {
+        let files = render(MARKER, &Publish::default(), &[library()]).unwrap();
+        let text = files.values().next().unwrap();
+        assert!(
+            text.contains("# Declared channels: crates, jsr, aur.\n"),
+            "{text}"
+        );
+        assert!(text
+            .contains("# The channels are published by the host unit `release-publish@<commit>`"));
+        assert!(!text.contains("publish-") && !text.contains("secrets."));
+        assert!(text.contains("\n  handoff:\n    needs: [promote]\n"));
+        crate::render::pipeline::audit::check(text).unwrap();
     }
 
     #[test]
-    fn when_the_tool_has_the_commands_each_channel_is_a_job_with_its_own_credential_as_a_file() {
-        // The day the release tool has `release publish <channel>`, `Channel::rendered` says so and this is what renders.
-        let programs = [library()];
-        let files = render_with(MARKER, &secrets(), &programs, all).unwrap();
-        let text = files.values().next().unwrap();
-        for (job, secret, command) in [
-            ("publish-crates", "CRATES_TOKEN", "release publish crates"),
-            ("publish-jsr", "JSR_TOKEN", "release publish jsr"),
-            ("publish-aur", "AUR_KEY", "release publish aur"),
-        ] {
-            assert!(
-                text.contains(&format!("\n  {job}:\n    needs: [promote]\n")),
-                "{job}"
-            );
-            assert_eq!(text.matches(secret).count(), 1, "{secret}");
-            assert!(text.contains(&format!(
-                "{command} --repo . --program 'lib' --token-file \"$token_file\""
-            )));
-        }
-        assert!(
-            text.contains("unset CHANNEL_TOKEN") && !text.contains("Declared and not rendered")
-        );
-        // The result obeys the isolation rule, like everything ccid renders.
-        crate::render::pipeline::audit::check(text).unwrap();
-        // With the real predicate the same table is refused, naming the command the tool lacks: no job that can only fail at run time.
-        let error = render_with(MARKER, &secrets(), &programs, Channel::rendered)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("program lib goes to crates, but the release tool has no `release publish crates` yet"),
-            "{error}"
-        );
-        // A channel that renders needs its secret; one that does not needs none.
-        let error = render_with(MARKER, &Publish::default(), &programs, all)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("[publish] needs crates_secret"), "{error}");
+    fn the_unit_is_a_parameter_with_a_default_and_a_name_that_is_plain() {
+        let mut config = Publish::default();
+        let text = render(MARKER, &config, &[library()])
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap();
+        assert!(text.contains("start --no-block \"release-publish@$GITHUB_SHA.service\""));
+        config.unit = "release-publish-dry".into();
+        let text = render(MARKER, &config, &[library()])
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap();
+        assert!(text.contains("\"release-publish-dry@$GITHUB_SHA.service\""));
+        config.unit = "Release Publish; rm".into();
+        assert!(render(MARKER, &config, &[library()]).is_err());
     }
 }

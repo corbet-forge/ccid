@@ -60,8 +60,8 @@ fetch_keys = ["READ_KEY"]
 ```
 
 See "Read-only fetch keys and known_hosts" below. The other thing a job may name is a registry READ token,
-`fetch_tokens` (next section). A credential for any other purpose (a release or publish token) belongs to the
-pipeline workflows of [pipeline.md](pipeline.md), never to a job; ccid never distributes tokens.
+`fetch_tokens` (next section). A credential for any other purpose (a release or publish token) belongs to a host unit that a job
+only starts ([pipeline.md](pipeline.md)), never to a job; ccid never distributes tokens.
 
 ### A cached check never gets the fetch environment
 
@@ -218,8 +218,9 @@ never declared. See [release.md](release.md).
 
 ## Release and delivery workflows
 
-`.ci/delivery.toml` (with `[deliver]`) renders `.forgejo/workflows/deliver.yml`: the delivery of Worker programs as jobs of
-the repository's pipeline, no checkout in the deliver job and the provider token in one step. See [pipeline.md](pipeline.md).
+`.ci/delivery.toml` (with `[deliver]`) renders `.forgejo/workflows/deliver.yml` and `.ci/release.toml` (with `[publish]`) renders
+`release.yml`: jobs of the repository's pipeline that use the job token alone and end by starting the host unit that holds the
+publishing keys (no such credential is an Actions secret). See [pipeline.md](pipeline.md).
 
 ## Forgejo Actions
 

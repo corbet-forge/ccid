@@ -513,6 +513,13 @@ fn render_outputs(
         ));
     }
     outputs.extend(pipeline::outputs(repo, parsed, GENERATED_MARKER)?);
+    // No workflow ccid writes maps a registry, provider or signing credential as an Actions secret (a fetch key named like one is refused
+    // here too): those live in a host unit that a job only starts.
+    for (path, text) in &outputs {
+        if path.starts_with(FORGEJO_DIRECTORY) {
+            pipeline::refuse_publishing_secrets(path, text)?;
+        }
+    }
     outputs.insert(
         PathBuf::from(INVENTORY),
         serde_json::to_string_pretty(&inventory)? + "\n",
@@ -650,6 +657,10 @@ pub fn render(repo: &Path, manifest: &Path, check: bool) -> Result<Report> {
                 )));
             }
             let actual = fs::read_to_string(path)?;
+            // A workflow that maps a publishing credential is refused whatever else differs, naming the host-unit route.
+            if check && owned(relative, &actual) && relative.starts_with(FORGEJO_DIRECTORY) {
+                pipeline::refuse_publishing_secrets(relative, &actual)?;
+            }
             // A pipeline workflow must keep the secret-isolation rule, whatever else differs: `--check` names the exposure.
             if check && pipeline::is_pipeline_workflow(expected) && owned(relative, &actual) {
                 if let Err(problems) = pipeline::audit::check(&actual) {

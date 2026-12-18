@@ -15,8 +15,12 @@ pub(crate) enum Role {
     Code,
     /// Fetches our tool, the source or an artifact: at most the job token.
     Fetch,
-    /// Runs our own binary on files whose sums it checks: may hold the job token and secrets.
+    /// Runs our own binary on files whose sums it checks: may hold the job token (and read-only fetch credentials), never a
+    /// registry, provider or signing credential: those live in a host unit.
     Holder,
+    /// Hands a request to a host unit (a request file and `systemctl start --no-block`): holds no credential at all. The unit
+    /// holds the keys, checks every gate again itself and publishes or delivers.
+    Handoff,
 }
 
 impl Role {
@@ -25,6 +29,7 @@ impl Role {
             Role::Code => "code",
             Role::Fetch => "fetch",
             Role::Holder => "holder",
+            Role::Handoff => "handoff",
         }
     }
 }
@@ -75,11 +80,6 @@ impl Step {
 
     pub(crate) fn id(mut self, id: &str) -> Step {
         self.id = Some(id.to_owned());
-        self
-    }
-
-    pub(crate) fn when(mut self, condition: &str) -> Step {
-        self.condition = Some(condition.to_owned());
         self
     }
 }
