@@ -31,6 +31,31 @@ targets = ["stable:wasm32-unknown-unknown"]
 
 The table names are working names.
 
+## Exact-version tools
+
+`tools` entries are attributes of the one nixpkgs pin the runtime and the check-shell share (`NIXPKGS_REVISION` in
+`src/runtime.rs`, equal to the pin of `src/render/check-shell.nix`). Whatever that pin carries can be declared today, so a job
+that needs a script interpreter, a JavaScript runtime and a headless browser declares them:
+
+```toml
+[runtime]
+tools = ["python3", "nodejs_24", "chromium", "chromedriver"]   # at the current pin: 3.14, 24.18, 151, 151
+```
+
+A tool whose version must equal something the repository pins elsewhere is declarable only as far as the pin has that
+version. `wasm-bindgen-cli` is the case at hand: the `wasm-bindgen` CLI must be exactly the version of the `wasm-bindgen`
+crate in the repository's `Cargo.lock`. The current pin has `wasm-bindgen-cli` 0.2.121 and the versioned attributes
+`wasm-bindgen-cli_0_2_93` to `wasm-bindgen-cli_0_2_126` (a newer nixpkgs revision carries up to `_0_2_127`); it has no
+`wasm-bindgen-cli_0_2_130`. A job that needs 0.2.130 therefore needs one of:
+
+| Way | What changes | Cost |
+|---|---|---|
+| a newer nixpkgs pin that has `wasm-bindgen-cli_0_2_130` | `NIXPKGS_REVISION` and `NIXPKGS_NAR_HASH` of the runtime and the check-shell, with a declared template transition for the check-shell | every repository's shell and tools move with it: one reviewed fleet bump |
+| an exact-version tool built from its source hash | a `[runtime]` key for nixpkgs' `buildWasmBindgenCli` (version, source hash, cargo hash) | one derivation per version, built once on the build host and kept in the binary cache; the job only substitutes it |
+
+Neither is a small extension of `tools`; until one is chosen a repository that needs an exact version the pin lacks keeps the
+check that needs it manual.
+
 ## FreeBSD builds (opt-in, build only)
 
 `targets = ["stable:x86_64-unknown-freebsd"]` in `[toolchain]` makes the job cross-compile for FreeBSD on the linux

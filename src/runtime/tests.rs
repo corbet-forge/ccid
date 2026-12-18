@@ -283,3 +283,21 @@ fn the_freebsd_cross_target_is_an_opt_in_through_the_toolchain_targets() {
     )
     .unwrap();
 }
+
+#[test]
+fn the_tools_a_wasm_and_browser_job_needs_are_declarable_attributes() {
+    // python3, node, a browser and its driver are plain nixpkgs attributes of the pin (python3 3.14, nodejs_24, chromium and
+    // chromedriver 151), and an exact-version attribute such as wasm-bindgen-cli_0_2_126 is one as well: all validate. Whether
+    // the pin HAS an attribute is decided when the job builds it, not here (docs/job-runtime.md, "Exact-version tools").
+    validate(
+        Some(&config(&[
+            "python3",
+            "nodejs_24",
+            "chromium",
+            "chromedriver",
+            "wasm-bindgen-cli_0_2_126",
+        ])),
+        None,
+    )
+    .unwrap();
+}
