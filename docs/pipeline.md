@@ -123,30 +123,39 @@ jsr_secret    = "JSR_PUBLISH_TOKEN"     # required when a program lists the chan
 aur_secret    = "AUR_SSH_KEY"           # channel aur: the key that pushes the recipe (a file for the tool)
 typst_secret  = "TYPST_PR_TOKEN"        # channel typst: the GitHub credential that opens the pull request, used only there
 deb_secret    = "DEB_REGISTRY_TOKEN"    # channel deb: the package registry's token
-homebrew_secret = "TAP_HOMEBREW_TOKEN"  # channel homebrew: the token that writes the tap repository
-scoop_secret  = "TAP_SCOOP_TOKEN"       # channel scoop: the token that writes the bucket repository
+homebrew_tap  = "owner/homebrew-tap"    # channel homebrew: the package-manager repository, on the same forge
+homebrew_secret = "TAP_HOMEBREW_TOKEN"  # optional: the token that writes it (CIDR_TAP_TOKEN); else the job token
+scoop_tap     = "owner/scoop-bucket"
+scoop_secret  = "TAP_SCOOP_TOKEN"
 package_secret = "FORGE_PACKAGE_TOKEN"  # optional: a token that can write generic packages (the job token cannot)
 ```
 
 One release table names every channel a program goes to, and the release feeds all of them from the same built files, never
 rebuilding. The forge release is every program's. The registry of the program's own kind (`crate` to crates.io, `npm` to npm,
-`pypi` to PyPI) is implied; further destinations are a `channels = [...]` list of the program in `.ci/release.toml`. Each channel is
-one `publish-<channel>` job after `promote` with one holder step: the tool's `release publish <channel>`, the credential handed to
-it as a file (`--token-file`) that exists for that step only, and that channel's secret (`[publish] <channel>_secret`) mapped
-into that step alone. A destination that is deferred or stopped leaves the others green, and re-running its job reads the journal
-and the destination and builds nothing.
+`pypi` to PyPI) is implied; further destinations are a `channels = [...]` list of the program in `.ci/release.toml` (a design key:
+the release tool refuses keys it does not know, so a repository can use it once the tool has it), and a tap is declared by the
+program's table `[program.homebrew]` or `[program.scoop]` (what a formula or manifest needs beside the release record).
 
-| Channel | For | The tool's command |
-|---|---|---|
-| `crates`, `npm`, `pypi` | implied by the kind `crate`, `npm`, `pypi` | `release publish <channel>` |
-| `jsr`, `typst` | libraries (Typst Universe is a paced pull request to the packages repository; GitHub is used only there) | `release publish <channel>` |
-| `aur` | any program (the recipe is checked and pushed over ssh) | `release publish aur` |
-| `deb` | binaries (the `.deb` is an asset of the build) | `release publish deb` |
-| `homebrew`, `scoop` | binaries; declared by the program's table `[program.homebrew]` / `[program.scoop]` (description, homepage, license, ...) | `release tap <channel>`: the formula or manifest is GENERATED from the release's versions and checksums and written to the tap repository; nobody edits it by hand. Job `tap-<channel>` |
+ccid renders a job for a channel only when the release tool has the command for it, and says which are waiting:
 
-JSR (`channels = ["jsr"]`, a channel of libraries) was refused by ccid and failed on the publisher host: `deno publish` takes the token
-only as `--token <value>`, and a key never goes into a command line. Here the key is a file the release tool reads and sends in
-the `Authorization` header of JSR's HTTP API; the table also accepts `jsr` in `[release] registries` now.
+| Channel | For | The tool's command | State |
+|---|---|---|---|
+| forge release | every program | `build`, `upload`, legs, `stage`, `seal`, `promote` | rendered |
+| `homebrew`, `scoop` | binaries | `release tap <channel> --tap OWNER/NAME` (the formula or manifest is GENERATED from the release record and written to the tap repository; nobody edits it by hand; the credential is `CIDR_TAP_TOKEN`, else the job token) | rendered as `tap-<channel>`: `[publish] homebrew_tap` / `scoop_tap` name the repository, `homebrew_secret` / `scoop_secret` the optional token |
+| `crates`, `npm`, `pypi` | implied by the kind | `release publish <channel>` | declared and validated, NOT rendered: the tool has no `publish` yet |
+| `jsr`, `typst` | libraries (Typst Universe is a paced pull request to the packages repository) | `release publish <channel>` | not rendered, as above |
+| `aur` | any program | `release publish aur` | not rendered, as above |
+| `deb` | binaries (the `.deb` is an asset of the build) | `release publish deb` | not rendered, as above |
+
+A workflow with waiting channels says so in its header (`Declared and not rendered, the release tool has no command for them yet:
+crates, jsr.`). The generator for them exists and is tested (the credential a file for that step only, `--token-file`, the job after
+`promote`, its secret in that step alone, `[publish] <channel>_secret` required); it turns on per channel in one place
+(`Channel::rendered`) when the tool has the command. A destination that is deferred or stopped leaves the others green, and
+re-running its job reads the journal and the destination and builds nothing.
+
+JSR was refused by ccid and failed on the publisher host: `deno publish` takes the token only as `--token <value>`, and a key never
+goes into a command line. The table accepts `jsr` in `[release] registries` now, and the pipeline's job hands the key to the release
+tool as a file; the upload through JSR's HTTP API (the `Authorization` header read from a file) is the tool's.
 
 `platforms` and `supported` of a program are the tool's to validate, with one exception: an Intel macOS platform is refused (the
 `macos` label is an Apple-silicon machine, and an Intel build is never made on it).

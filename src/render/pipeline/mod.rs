@@ -75,6 +75,10 @@ pub struct Publish {
     pub deb_secret: Option<String>,
     /// The Actions secret of the token that writes the Homebrew tap (channel `homebrew`, declared by `[program.homebrew]`).
     pub homebrew_secret: Option<String>,
+    /// The tap repository of the channel `homebrew`, `owner/name`, on the same forge.
+    pub homebrew_tap: Option<String>,
+    /// The bucket repository of the channel `scoop`, `owner/name`, on the same forge.
+    pub scoop_tap: Option<String>,
     /// The Actions secret of the token that writes the Scoop bucket (channel `scoop`, declared by `[program.scoop]`).
     pub scoop_secret: Option<String>,
 }

@@ -90,6 +90,13 @@ impl Channel {
         matches!(self, Channel::Jsr | Channel::Typst)
     }
 
+    /// Whether the release tool has the command for this channel, so that a job is rendered for it. Today only the taps exist
+    /// (`release tap homebrew|scoop`); every other channel is declared and validated but renders nothing until the tool has its
+    /// `release publish <channel>`, and the workflow lists it as declared and not rendered.
+    pub(crate) fn rendered(self) -> bool {
+        matches!(self, Channel::Homebrew | Channel::Scoop)
+    }
+
     /// The tool's command for the channel: a tap is written (`release tap`), everything else is published.
     pub(crate) fn command(self) -> &'static str {
         match self {

@@ -1032,6 +1032,8 @@ typst_secret = "TYPST_PR_TOKEN"
 deb_secret = "DEB_REGISTRY_TOKEN"
 homebrew_secret = "TAP_HOMEBREW_TOKEN"
 scoop_secret = "TAP_SCOOP_TOKEN"
+homebrew_tap = "example-org/homebrew-tap"
+scoop_tap = "example-org/scoop-bucket"
 "#;
 
 const BINARY_TOML: &str = r#"schema = 1
@@ -1115,45 +1117,50 @@ fn a_binary_release_renders_the_flow_of_the_release_tool_as_the_golden() {
             "leg-windows",
             "leg-macos",
             "promote",
-            "publish-aur",
-            "publish-deb",
             "tap-homebrew",
             "tap-scoop"
         ]
     );
-    // The taps are written, not published: `release tap <name>`, each with the token of its own repository.
-    for (id, name, secret) in [
-        ("tap-homebrew", "homebrew", "TAP_HOMEBREW_TOKEN"),
-        ("tap-scoop", "scoop", "TAP_SCOOP_TOKEN"),
+    // The AUR and Debian channels are declared and validated, and render nothing until the release tool has `release publish`:
+    // the workflow says so in its header.
+    assert!(workflow.contains(
+        "# Declared and not rendered, the release tool has no command for them yet: aur, deb.\n"
+    ));
+    assert!(!workflow.contains("AUR_SSH_KEY") && !workflow.contains("DEB_REGISTRY_TOKEN"));
+    // The taps are written (`release tap <manager> --tap OWNER/NAME`), each with the token of its own repository in
+    // `CIDR_TAP_TOKEN` (the tool's own variable: the credential of the package-manager repository, never the job token).
+    for (id, name, secret, tap) in [
+        (
+            "tap-homebrew",
+            "homebrew",
+            "TAP_HOMEBREW_TOKEN",
+            "example-org/homebrew-tap",
+        ),
+        (
+            "tap-scoop",
+            "scoop",
+            "TAP_SCOOP_TOKEN",
+            "example-org/scoop-bucket",
+        ),
     ] {
         let text = script(&workflow, id, &format!("Write the tap of {name}"));
         assert!(
             text.contains(&format!(
-                "release tap {name} --repo . --program 'tool' --token-file \"$token_file\""
+                "release tap {name} --repo . --program 'tool' --tap '{tap}'"
             )),
             "{text}"
         );
-        assert_eq!(workflow.matches(secret).count(), 1, "{secret}");
-        assert!(job(&workflow, id).contains("needs: [promote]"));
-    }
-    // The recipe's key and the package registry's token: one job each, one secret each, as files, in that step only.
-    for (id, name, secret) in [
-        ("publish-aur", "aur", "AUR_SSH_KEY"),
-        ("publish-deb", "deb", "DEB_REGISTRY_TOKEN"),
-    ] {
-        let text = script(&workflow, id, &format!("Publish to {name}"));
         assert!(
-            text.contains(&format!(
-                "release publish {name} --repo . --program 'tool' --token-file \"$token_file\""
-            )),
-            "{text}"
+            !text.contains("--token-file"),
+            "the tap's credential is the tool's own variable"
         );
         assert_eq!(workflow.matches(secret).count(), 1, "{secret}");
         assert!(steps(job(&workflow, id))
             .last()
             .unwrap()
             .2
-            .contains(&format!("CHANNEL_TOKEN: ${{{{ secrets.{secret} }}}}")));
+            .contains(&format!("CIDR_TAP_TOKEN: ${{{{ secrets.{secret} }}}}")));
+        assert!(job(&workflow, id).contains("needs: [promote]"));
     }
     // A release is a deliberate dispatch, never a push.
     assert!(workflow.contains("on:\n  workflow_dispatch:\nconcurrency:\n  group: ccid-release-${{ github.ref }}\n  cancel-in-progress: false\n"));
@@ -1260,93 +1267,57 @@ fn only_the_steps_of_the_release_tool_that_publish_upload_or_fetch_hold_a_token(
 }
 
 #[test]
-fn a_library_release_publishes_to_its_registry_with_that_registrys_token_only() {
+fn a_library_release_declares_its_channels_and_renders_the_jobs_the_release_tool_has_commands_for()
+{
     let root = releasing(LIBRARIES_TOML);
     let report = render(root.path(), false).unwrap();
-    // Two programs: one workflow each; no leg, no seal.
+    // Three programs: one workflow each; no leg, no seal.
     for file in [
         ".forgejo/workflows/release-cvlib.yml",
         ".forgejo/workflows/release-cvpkg.yml",
+        ".forgejo/workflows/release-cvwheel.yml",
     ] {
         assert!(report.files.contains(&file.into()), "{file}");
     }
     assert!(!root.path().join(".forgejo/workflows/release.yml").exists());
-    // The Python package goes to PyPI in the same shape: its own job and its own token.
-    let wheel_flow = read(root.path(), ".forgejo/workflows/release-cvwheel.yml");
-    golden("release-cvwheel.yml", &wheel_flow);
-    assert!(job(&wheel_flow, "publish-pypi").contains("needs: [promote]"));
-    assert!(script(&wheel_flow, "publish-pypi", "Publish to pypi")
-        .contains("release publish pypi --repo . --program 'cvwheel' --token-file"));
-    assert_eq!(wheel_flow.matches("PYPI_PUBLISH_TOKEN").count(), 1);
-    assert!(!wheel_flow.contains("publish-crates") && !wheel_flow.contains("publish-npm"));
     let crate_flow = read(root.path(), ".forgejo/workflows/release-cvlib.yml");
     let npm_flow = read(root.path(), ".forgejo/workflows/release-cvpkg.yml");
+    let wheel_flow = read(root.path(), ".forgejo/workflows/release-cvwheel.yml");
     golden("release-cvlib.yml", &crate_flow);
+    golden("release-cvwheel.yml", &wheel_flow);
     assert!(
         crate_flow.contains("name: release-cvlib\n") && npm_flow.contains("name: release-cvpkg\n")
     );
-    for flow in [&crate_flow, &npm_flow] {
+    for flow in [&crate_flow, &npm_flow, &wheel_flow] {
         assert!(!flow.contains("leg-") && !flow.contains("\"$CIDR_BIN\" release seal"));
         assert!(job(flow, "promote").contains("needs: [upload]"));
+        // Registries have no command in the release tool yet: no job, no credential, and the header says what is waiting.
+        assert!(!flow.contains("publish-") && !flow.contains("CHANNEL_TOKEN"));
+        assert!(!flow.contains("_TOKEN") || flow.contains("CIDR_FORGE_TOKEN"));
     }
-    assert!(job(&crate_flow, "publish-crates").contains("needs: [promote]"));
-    assert!(job(&npm_flow, "publish-npm").contains("needs: [promote]"));
-    // JSR: the same shape, the key as a file (never a command line), its own secret in that step only; a crate that goes to both
-    // registries has one job each, and neither job holds the other's token.
-    let jsr = script(&crate_flow, "publish-jsr", "Publish to jsr");
-    assert!(
-        jsr.contains("release publish jsr --repo . --program 'cvlib' --token-file \"$token_file\""),
-        "{jsr}"
-    );
-    assert!(
-        !jsr.contains("JSR_PUBLISH_TOKEN"),
-        "the secret is in the env block, not in the script"
-    );
-    assert!(steps(job(&crate_flow, "publish-jsr"))
-        .last()
-        .unwrap()
-        .2
-        .contains("CHANNEL_TOKEN: ${{ secrets.JSR_PUBLISH_TOKEN }}"));
-    assert_eq!(crate_flow.matches("JSR_PUBLISH_TOKEN").count(), 1);
-    assert_eq!(crate_flow.matches("CRATES_IO_TOKEN").count(), 1);
-    assert!(!npm_flow.contains("publish-jsr"));
-    // Typst Universe: a channel of the npm-packaged library, its GitHub credential in that one step.
-    assert!(script(&npm_flow, "publish-typst", "Publish to typst")
-        .contains("release publish typst --repo . --program 'cvpkg' --token-file"));
-    assert_eq!(npm_flow.matches("TYPST_PR_TOKEN").count(), 1);
-    assert!(job(&npm_flow, "publish-typst").contains("needs: [promote]"));
-    // One job per destination: a crate program has no npm job and the other way round.
-    assert!(!crate_flow.contains("publish-npm") && !npm_flow.contains("publish-crates"));
-    let publish = steps(job(&crate_flow, "publish-crates"));
-    let (_, role, body) = publish.last().unwrap();
-    assert_eq!(role, "holder");
-    assert!(body.contains("CHANNEL_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}"));
-    assert!(!body.contains("NPM_PUBLISH_TOKEN"));
-    // The token goes to the tool in a file that exists for this step only, never through argv or the tool's environment.
-    let text = script(&crate_flow, "publish-crates", "Publish to crates");
-    assert!(
-        text.contains(
-            "release publish crates --repo . --program 'cvlib' --token-file \"$token_file\""
-        ),
-        "{text}"
-    );
-    assert!(
-        text.contains("unset CHANNEL_TOKEN") && text.contains("trap 'rm -f \"$token_file\"' EXIT")
-    );
-    assert!(
-        script(&npm_flow, "publish-npm", "Publish to npm").contains("release publish npm --repo .")
-    );
-    assert!(steps(job(&npm_flow, "publish-npm"))
-        .last()
-        .unwrap()
-        .2
-        .contains("CHANNEL_TOKEN: ${{ secrets.NPM_PUBLISH_TOKEN }}"));
-    // The registry token is in no other job and no other step of either workflow.
-    for (flow, secret) in [
-        (&crate_flow, "CRATES_IO_TOKEN"),
-        (&npm_flow, "NPM_PUBLISH_TOKEN"),
+    for (flow, waiting) in [
+        (&crate_flow, "crates, jsr"),
+        (&npm_flow, "npm, typst"),
+        (&wheel_flow, "pypi"),
     ] {
-        assert_eq!(flow.matches(secret).count(), 1, "{secret}");
+        assert!(
+            flow.contains(&format!("# Declared and not rendered, the release tool has no command for them yet: {waiting}.\n")),
+            "{waiting}\n{flow}"
+        );
+    }
+    for secret in [
+        "CRATES_IO_TOKEN",
+        "NPM_PUBLISH_TOKEN",
+        "PYPI_PUBLISH_TOKEN",
+        "JSR_PUBLISH_TOKEN",
+        "TYPST_PR_TOKEN",
+    ] {
+        for flow in [&crate_flow, &npm_flow, &wheel_flow] {
+            assert!(
+                !flow.contains(secret),
+                "{secret} reaches no workflow while nothing publishes"
+            );
+        }
     }
     render(root.path(), true).unwrap();
 }
@@ -1385,18 +1356,29 @@ fn the_publish_table_is_refused_where_it_cannot_work() {
         error.contains("both render the release workflow"),
         "{error}"
     );
-    // A registry without its secret, one secret for two purposes, a name that is not an Actions secret, not on the central channel.
+    // A tap without its repository, one secret for two purposes, a name that is not an Actions secret, not on the central channel.
     let error = render(
         repository(
-            &manifest("[publish]\nnpm_secret = \"NPM_PUBLISH_TOKEN\"\n"),
-            &files(LIBRARIES_TOML),
+            &manifest("[publish]\nhomebrew_secret = \"TAP_HOMEBREW_TOKEN\"\n"),
+            &files(BINARY_TOML),
         )
         .path(),
         false,
     )
     .unwrap_err()
     .to_string();
-    assert!(error.contains("[publish] needs crates_secret"), "{error}");
+    assert!(error.contains("[publish] needs homebrew_tap"), "{error}");
+    let error = render(
+        repository(
+            &manifest("[publish]\nhomebrew_tap = \"not a repository\"\n"),
+            &files(BINARY_TOML),
+        )
+        .path(),
+        false,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("owner/name"), "{error}");
     let error = render(
         repository(
             &manifest("[publish]\ncrates_secret = \"X_TOKEN\"\nnpm_secret = \"X_TOKEN\"\n"),

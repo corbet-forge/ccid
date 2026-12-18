@@ -21,6 +21,33 @@ use super::{quote, secret_name, tools_step, Publish, RUNNER};
 use crate::{failure, Result};
 use std::{collections::BTreeMap, path::PathBuf};
 
+/// The `[publish]` key that names the package-manager repository (`owner/name`) of a tap channel.
+fn tap_of(config: &Publish, channel: Channel) -> Option<(&Option<String>, &'static str)> {
+    match channel {
+        Channel::Homebrew => Some((&config.homebrew_tap, "homebrew_tap")),
+        Channel::Scoop => Some((&config.scoop_tap, "scoop_tap")),
+        _ => None,
+    }
+}
+
+/// `owner/name`, of plain characters (it ends up in a command line).
+fn repository_name(what: &str, value: &str) -> Result<()> {
+    let plain = value.split_once('/').is_some_and(|(owner, name)| {
+        let word = |part: &str| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        word(owner) && word(name)
+    });
+    if plain {
+        Ok(())
+    } else {
+        Err(failure(format!("{what} must be owner/name, got {value:?}")))
+    }
+}
+
 /// The Actions secret a channel's credential comes from, and the `[publish]` key that names it.
 fn secret_of(config: &Publish, channel: Channel) -> (&Option<String>, &'static str) {
     match channel {
@@ -36,7 +63,7 @@ fn secret_of(config: &Publish, channel: Channel) -> (&Option<String>, &'static s
     }
 }
 
-fn validate(config: &Publish, programs: &[&Program]) -> Result<()> {
+fn validate(config: &Publish, programs: &[&Program], rendered: fn(Channel) -> bool) -> Result<()> {
     let mut named: Vec<(&'static str, &String)> = Vec::new();
     for (key, value) in [
         ("read_secret", &config.read_secret),
@@ -61,8 +88,27 @@ fn validate(config: &Publish, programs: &[&Program]) -> Result<()> {
             named.push((key, name));
         }
     }
+    for (key, value) in [
+        ("homebrew_tap", &config.homebrew_tap),
+        ("scoop_tap", &config.scoop_tap),
+    ] {
+        if let Some(repository) = value {
+            repository_name(&format!("[publish] {key}"), repository)?;
+        }
+    }
     for program in programs {
-        for channel in &program.channels {
+        for channel in program.channels.iter().filter(|c| rendered(**c)) {
+            if let Some((tap, key)) = tap_of(config, *channel) {
+                if tap.is_none() {
+                    return Err(failure(format!(
+                        "program {} has a {} tap: [publish] needs {key} (owner/name of the package-manager repository)",
+                        program.name,
+                        channel.name()
+                    )));
+                }
+                // A tap's credential is optional: the tool takes the job token when there is none.
+                continue;
+            }
             let (secret, key) = secret_of(config, *channel);
             if secret.is_none() {
                 return Err(failure(format!(
@@ -137,7 +183,13 @@ fn base_job(id: &str, runs_on: &str, writes: bool) -> Job {
     job
 }
 
-fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) -> String {
+fn workflow(
+    marker: &str,
+    config: &Publish,
+    program: &Program,
+    several: bool,
+    rendered: fn(Channel) -> bool,
+) -> String {
     let which = format!("--program {}", quote(&program.name));
     let tool = |os: &str| tools_step(&["cidr"], os);
     let mut jobs: Vec<Job> = Vec::new();
@@ -277,8 +329,12 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
     // The channels: after the public release, each destination is a job of its own (a destination that is deferred or stopped
     // leaves the others green, and re-running it reads the journal and the destination and builds nothing). The credential of a
     // channel reaches the step that publishes to it and no other; it is handed to the tool in a file that exists for that step only.
+    let mut waiting: Vec<&str> = Vec::new();
     for channel in &program.channels {
-        let (secret, _) = secret_of(config, *channel);
+        if !rendered(*channel) {
+            waiting.push(channel.name());
+            continue;
+        }
         let id = channel.job();
         let mut publish = base_job(&id, RUNNER, false);
         publish.needs = vec!["promote".into()];
@@ -289,36 +345,54 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
         ];
         publish.steps.push(tool(RUNNER));
         publish.steps.push(source_step());
-        let mut step = Step::run(
-            &format!(
-                "{} {}",
-                if channel.command() == "tap" {
-                    "Write the tap of"
-                } else {
-                    "Publish to"
-                },
-                channel.name()
-            ),
-            Role::Holder,
-            format!(
-                "set -eu\n\
-                 umask 077\n\
-                 token_file=\"$RUNNER_TEMP/channel-token.$$\"\n\
-                 trap 'rm -f \"$token_file\"' EXIT\n\
-                 printf '%s' \"$CHANNEL_TOKEN\" > \"$token_file\"\n\
-                 unset CHANNEL_TOKEN\n\
-                 \"$CIDR_BIN\" release {} {} --repo . {which} --token-file \"$token_file\"\n",
-                channel.command(),
-                channel.name()
-            ),
-        )
-        .env(
-            "CIDR_FORGE_TOKEN",
-            &super::package_token(&config.package_secret),
-        );
-        if let Some(secret) = secret {
-            step = step.env("CHANNEL_TOKEN", &format!("${{{{ secrets.{secret} }}}}"));
-        }
+        let step = if let Some((tap, _)) = tap_of(config, *channel) {
+            // `release tap <manager> --tap OWNER/NAME`: the credential that writes the package-manager repository is
+            // `CIDR_TAP_TOKEN` (else the job token); the tool reads the public release with the job token.
+            let tap = tap.as_deref().unwrap_or_default();
+            let mut step = Step::run(
+                &format!("Write the tap of {}", channel.name()),
+                Role::Holder,
+                format!(
+                    "set -eu\n\"$CIDR_BIN\" release tap {} --repo . {which} --tap {}\n",
+                    channel.name(),
+                    quote(tap)
+                ),
+            )
+            .env(
+                "CIDR_FORGE_TOKEN",
+                &super::package_token(&config.package_secret),
+            );
+            if let (Some(secret), _) = secret_of(config, *channel) {
+                step = step.env("CIDR_TAP_TOKEN", &format!("${{{{ secrets.{secret} }}}}"));
+            }
+            step
+        } else {
+            // A registry or an upload: the credential is a file that exists for this step only (`--token-file`).
+            let (secret, _) = secret_of(config, *channel);
+            let mut step = Step::run(
+                &format!("Publish to {}", channel.name()),
+                Role::Holder,
+                format!(
+                    "set -eu\n\
+                     umask 077\n\
+                     token_file=\"$RUNNER_TEMP/channel-token.$$\"\n\
+                     trap 'rm -f \"$token_file\"' EXIT\n\
+                     printf '%s' \"$CHANNEL_TOKEN\" > \"$token_file\"\n\
+                     unset CHANNEL_TOKEN\n\
+                     \"$CIDR_BIN\" release {} {} --repo . {which} --token-file \"$token_file\"\n",
+                    channel.command(),
+                    channel.name()
+                ),
+            )
+            .env(
+                "CIDR_FORGE_TOKEN",
+                &super::package_token(&config.package_secret),
+            );
+            if let Some(secret) = secret {
+                step = step.env("CHANNEL_TOKEN", &format!("${{{{ secrets.{secret} }}}}"));
+            }
+            step
+        };
         publish.steps.push(step);
         jobs.push(publish);
     }
@@ -329,13 +403,20 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
         "release".to_owned()
     };
     let group = format!("ccid-{name}-${{{{ github.ref }}}}");
-    let wf = Workflow {
-        comments: vec![
+    let mut comments = vec![
             "The release of this repository (.ci/release.toml), cut by the release tool. One run holds the whole release:".into(),
             "`upload` makes ONE draft of the exact commit, the platform legs test it on their own runners, `promote` makes it the public release.".into(),
             "Dispatch it on main; that is the one deliberate act. A newer dispatch waits for the run that holds the draft.".into(),
             "Steps that run the repository's code hold no credential; steps that hold one run only our own binary (see docs/pipeline.md).".into(),
-        ],
+    ];
+    if !waiting.is_empty() {
+        comments.push(format!(
+            "Declared and not rendered, the release tool has no command for them yet: {}.",
+            waiting.join(", ")
+        ));
+    }
+    let wf = Workflow {
+        comments,
         name,
         on: vec!["  workflow_dispatch:".into()],
         concurrency: Some((group, false)),
@@ -350,6 +431,16 @@ pub(super) fn render(
     config: &Publish,
     programs: &[Program],
 ) -> Result<BTreeMap<PathBuf, String>> {
+    render_with(marker, config, programs, Channel::rendered)
+}
+
+/// [`render`] with the channels that have a command named by `rendered` (tests turn the others on).
+fn render_with(
+    marker: &str,
+    config: &Publish,
+    programs: &[Program],
+    rendered: fn(Channel) -> bool,
+) -> Result<BTreeMap<PathBuf, String>> {
     let selected: Vec<&Program> = programs
         .iter()
         .filter(|program| program.is_released())
@@ -360,15 +451,88 @@ pub(super) fn render(
             super::decl::RELEASE_FILE
         )));
     }
-    validate(config, &selected)?;
+    validate(config, &selected, rendered)?;
     let several = selected.len() > 1;
     Ok(selected
         .into_iter()
         .map(|program| {
             (
                 path(program, several),
-                workflow(marker, config, program, several),
+                workflow(marker, config, program, several, rendered),
             )
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::pipeline::decl::Kind;
+
+    const MARKER: &str = "# Generated by ccid render v1; edit .ci/ccid.toml instead.\n";
+
+    fn all(_: Channel) -> bool {
+        true
+    }
+
+    fn library() -> Program {
+        Program {
+            name: "lib".into(),
+            kind: Kind::Crate,
+            legs: Vec::new(),
+            seal: false,
+            channels: vec![Channel::Crates, Channel::Jsr, Channel::Aur],
+        }
+    }
+
+    fn secrets() -> Publish {
+        Publish {
+            crates_secret: Some("CRATES_TOKEN".into()),
+            jsr_secret: Some("JSR_TOKEN".into()),
+            aur_secret: Some("AUR_KEY".into()),
+            ..Publish::default()
+        }
+    }
+
+    #[test]
+    fn when_the_tool_has_the_commands_each_channel_is_a_job_with_its_own_credential_as_a_file() {
+        // The day the release tool has `release publish <channel>`, `Channel::rendered` says so and this is what renders.
+        let programs = [library()];
+        let files = render_with(MARKER, &secrets(), &programs, all).unwrap();
+        let text = files.values().next().unwrap();
+        for (job, secret, command) in [
+            ("publish-crates", "CRATES_TOKEN", "release publish crates"),
+            ("publish-jsr", "JSR_TOKEN", "release publish jsr"),
+            ("publish-aur", "AUR_KEY", "release publish aur"),
+        ] {
+            assert!(
+                text.contains(&format!("\n  {job}:\n    needs: [promote]\n")),
+                "{job}"
+            );
+            assert_eq!(text.matches(secret).count(), 1, "{secret}");
+            assert!(text.contains(&format!(
+                "{command} --repo . --program 'lib' --token-file \"$token_file\""
+            )));
+        }
+        assert!(
+            text.contains("unset CHANNEL_TOKEN") && !text.contains("Declared and not rendered")
+        );
+        // The result obeys the isolation rule, like everything ccid renders.
+        crate::render::pipeline::audit::check(text).unwrap();
+        // With the real predicate the same table renders no publish job and says what waits.
+        let files = render_with(MARKER, &secrets(), &programs, Channel::rendered).unwrap();
+        let text = files.values().next().unwrap();
+        assert!(
+            !text.contains("publish-")
+                && text.contains(
+                    "not rendered, the release tool has no command for them yet: crates, jsr, aur."
+                )
+        );
+        // A channel that renders needs its secret; one that does not needs none.
+        let error = render_with(MARKER, &Publish::default(), &programs, all)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("[publish] needs crates_secret"), "{error}");
+        render_with(MARKER, &Publish::default(), &programs, Channel::rendered).unwrap();
+    }
 }
