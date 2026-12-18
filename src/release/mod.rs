@@ -167,6 +167,7 @@ pub(crate) fn job_plan(
         refresh: None,
         environment: BTreeMap::new(),
         fetch_keys: Vec::new(),
+        fetch_tokens: Vec::new(),
         known_hosts: Vec::new(),
         runs_on: Some(label.to_owned()),
         paths: Vec::new(),

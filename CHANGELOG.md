@@ -10,6 +10,11 @@
   `job-run` does for `fetch_keys` (`GIT_SSH_COMMAND`, key files, `CCID_FETCH_KEY_*` removed) for one command, with no
   checkout and no manifest. The channel may carry other tools as members (`tools.<name>`). `.ci/release.toml` and
   `.ci/delivery.toml` are data files of the `render_schema = 3` surface. See `docs/pipeline.md`.
+- Forgejo jobs can read private crates from the forge's cargo registry with `fetch_tokens = ["example-crates"]` (cargo registry
+  names). The renderer maps the Actions secret `CARGO_REGISTRIES_<NAME>_TOKEN` into the `job-run` step as
+  `CCID_FETCH_TOKEN_<NAME>`; `job-run` runs `cargo fetch --locked` with `CARGO_REGISTRIES_<NAME>_TOKEN` in that process
+  alone, then runs the job command offline (`CARGO_NET_OFFLINE=true`) without any of them. It refuses a missing secret and a
+  checkout whose cargo configuration names a credential provider or process. `fetch_tokens` needs `render_schema` 2 or 3.
 - Releases are jobs of the repository's pipeline. A manifest with a `[publish]` table (`read_secret`, `crates_secret`,
   `npm_secret`) and a `.ci/release.toml` renders `.forgejo/workflows/release.yml` (or `release-<program>.yml`): `preflight`,
   `build`, `upload`, one leg per declared OS on its own label, `promote` (stage, seal, promote) and one `publish-<registry>`

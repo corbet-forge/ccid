@@ -856,28 +856,120 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Fetch key secrets are inputs to job-run, never part of the job command's
+/// Fetch key and fetch token secrets are inputs to job-run, never part of the job command's
 /// environment (the decoded key file remains readable by the job).
 fn remove_fetch_key_variables(command: &mut Command, extra: &BTreeMap<String, String>) {
+    const PREFIXES: [&str; 2] = ["CCID_FETCH_KEY_", "CCID_FETCH_TOKEN_"];
+    let secret = |name: &str| PREFIXES.iter().any(|prefix| name.starts_with(prefix));
     let mut keys: Vec<std::ffi::OsString> = Vec::new();
     for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("CCID_FETCH_KEY_") {
+        if secret(&key.to_string_lossy()) {
             keys.push(key);
         }
     }
     for key in extra.keys() {
-        if key.starts_with("CCID_FETCH_KEY_") {
+        if secret(key) {
             keys.push(key.into());
         }
     }
     for (key, _) in command.get_envs() {
-        if key.to_string_lossy().starts_with("CCID_FETCH_KEY_") {
+        if secret(&key.to_string_lossy()) {
             keys.push(key.to_os_string());
         }
     }
     for key in keys {
         command.env_remove(key);
     }
+}
+
+/// The READ tokens a job declares in `fetch_tokens`, as `(CARGO_REGISTRIES_<NAME>_TOKEN, value)`: the value is the secret the
+/// shim maps into `CCID_FETCH_TOKEN_<NAME>`. A missing or empty secret fails naming the secret, never a value.
+fn fetch_token_values(
+    plan: &jobs::Plan,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<(String, String)>> {
+    let mut tokens = Vec::new();
+    for registry in &plan.fetch_tokens {
+        let variable = format!("CCID_FETCH_TOKEN_{}", jobs::fetch_token_suffix(registry));
+        let value = lookup(&variable)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                failure(format!(
+                    "Job {} declares fetch token {registry}, but {variable} is missing or empty (the Actions secret {})",
+                    plan.job,
+                    jobs::fetch_token_variable(registry)
+                ))
+            })?;
+        tokens.push((jobs::fetch_token_variable(registry), value));
+    }
+    Ok(tokens)
+}
+
+/// A repository's cargo configuration that would run a program where the token is: a credential provider or process, or an alias
+/// of one. `cargo fetch` reads `.cargo/config.toml` from the checkout, so a declared token is never given to a fetch while
+/// the checkout names one.
+fn refuse_credential_programs(root: &Path) -> Result<()> {
+    fn walk(value: &toml::Value, path: &str, found: &mut Vec<String>) {
+        if let toml::Value::Table(table) = value {
+            for (key, inner) in table {
+                let here = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                if matches!(
+                    key.as_str(),
+                    "credential-provider"
+                        | "credential-process"
+                        | "global-credential-providers"
+                        | "credential-alias"
+                ) {
+                    found.push(here.clone());
+                }
+                walk(inner, &here, found);
+            }
+        }
+    }
+    for name in [".cargo/config.toml", ".cargo/config"] {
+        let path = root.join(name);
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let parsed: toml::Value = text
+            .parse()
+            .map_err(|error| failure(format!("{name} does not parse: {error}")))?;
+        let mut found = Vec::new();
+        walk(&parsed, "", &mut found);
+        if !found.is_empty() {
+            return Err(failure(format!(
+                "{name} names {}: a program that would run where the declared fetch token is; the fetch is not started",
+                found.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Fetch first, with the token: `command` (`cargo fetch --locked`) runs once with each `CARGO_REGISTRIES_<NAME>_TOKEN` in its
+/// environment and nowhere else; the secrets the shim handed to job-run are removed from it. The job that follows runs
+/// offline and without the token.
+fn run_token_fetch(
+    mut command: Command,
+    extra: &BTreeMap<String, String>,
+    tokens: &[(String, String)],
+) -> Result<()> {
+    command.envs(extra).envs(tokens.iter().cloned());
+    remove_fetch_key_variables(&mut command, extra);
+    let status = command
+        .status()
+        .map_err(|error| failure(format!("cannot start the dependency fetch: {error}")))?;
+    if !status.success() {
+        return Err(failure(format!(
+            "the dependency fetch with the declared registry token failed ({status}); the job does not run"
+        )));
+    }
+    Ok(())
 }
 
 /// Decode each declared `CCID_FETCH_KEY_<NAME>` secret into a 0600 file in a
@@ -1371,6 +1463,26 @@ fn execute_job(
     // submodule checkout; the job command reuses the same files and command.
     if let Some(command) = fetch_command {
         extra.insert("GIT_SSH_COMMAND".into(), command);
+    }
+    // Registry READ tokens (`fetch_tokens`): the dependencies are fetched first, with the token in the fetch process alone; the
+    // job then runs offline, so the build, its scripts and its tests never see it.
+    if !plan.fetch_tokens.is_empty() {
+        let tokens = fetch_token_values(&plan, &|name| std::env::var(name).ok())?;
+        refuse_credential_programs(Path::new("."))?;
+        let fetch_argv: Vec<std::ffi::OsString> = ["cargo", "fetch", "--locked"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let fetch = match crate::check_shell::command(Path::new("."), &fetch_argv)? {
+            Some(command) => command,
+            None => {
+                let mut command = Command::new("cargo");
+                command.args(["fetch", "--locked"]);
+                command
+            }
+        };
+        run_token_fetch(fetch, &extra, &tokens)?;
+        extra.insert("CARGO_NET_OFFLINE".into(), "true".into());
     }
     // The job command as one argv, so the rendered check-shell can run it as a
     // whole. Without a generated shell this is byte-identical to before.
@@ -2251,6 +2363,84 @@ mod tests {
         .unwrap();
         let plan = jobs::plan(root.path(), Path::new("ci.toml"), "verify", None).unwrap();
         (root, plan)
+    }
+
+    #[test]
+    fn fetch_tokens_become_cargos_own_variables_and_a_missing_secret_names_itself() {
+        let plan = jobs::plan_parsed(
+            &crate::parse_manifest(
+                b"schema = 1\nproject = 'demo'\n[checks.test]\nkind = 'commands'\ncommands = [['true']]\n[jobs.verify]\nchecks = ['test']\nworkflow = 'ci'\ncommand = ['ccid:run-declared-checks']\nfetch_tokens = ['example-crates', 'other']\n",
+            )
+            .unwrap(),
+            "verify",
+            None,
+        )
+        .unwrap();
+        let values: BTreeMap<String, String> = [
+            (
+                "CCID_FETCH_TOKEN_EXAMPLE_CRATES".to_owned(),
+                " one \n".to_owned(),
+            ),
+            ("CCID_FETCH_TOKEN_OTHER".to_owned(), "two".to_owned()),
+        ]
+        .into();
+        let tokens = fetch_token_values(&plan, &|name| values.get(name).cloned()).unwrap();
+        assert_eq!(
+            tokens,
+            [
+                (
+                    "CARGO_REGISTRIES_EXAMPLE_CRATES_TOKEN".to_owned(),
+                    "one".to_owned()
+                ),
+                ("CARGO_REGISTRIES_OTHER_TOKEN".to_owned(), "two".to_owned())
+            ]
+        );
+        let error = fetch_token_values(&plan, &|name| {
+            (name != "CCID_FETCH_TOKEN_OTHER")
+                .then(|| values.get(name).cloned())
+                .flatten()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("CCID_FETCH_TOKEN_OTHER")
+                && error.contains("CARGO_REGISTRIES_OTHER_TOKEN"),
+            "{error}"
+        );
+        assert!(!error.contains("one") && !error.contains("two"));
+    }
+
+    #[test]
+    fn a_cargo_configuration_that_runs_a_credential_program_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            refuse_credential_programs(dir.path()).is_ok(),
+            "no configuration is fine"
+        );
+        fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+        for (text, named) in [
+            (
+                "[registry]\nglobal-credential-providers = [\"cargo:token\"]\n",
+                "registry.global-credential-providers",
+            ),
+            (
+                "[registries.x]\ncredential-process = \"/bin/evil\"\n",
+                "registries.x.credential-process",
+            ),
+            ("[credential-alias]\nfoo = \"bar\"\n", "credential-alias"),
+        ] {
+            fs::write(dir.path().join(".cargo/config.toml"), text).unwrap();
+            let error = refuse_credential_programs(dir.path())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(named), "{error}");
+        }
+        fs::write(
+            dir.path().join(".cargo/config.toml"),
+            "[registries.x]\nindex = \"sparse+https://forge.example/api/packages/o/cargo/\"\n[net]\nretry = 2\n",
+        )
+        .unwrap();
+        assert!(refuse_credential_programs(dir.path()).is_ok());
     }
 
     #[test]

@@ -324,3 +324,150 @@ fn job_run_uses_declared_fetch_keys_without_leaking_them_to_the_command() {
     assert!(stderr.contains("GIT_SSH_COMMAND"), "{stderr}");
     assert!(!root.join("out.ssh").exists() && !root.join("out.env").exists());
 }
+
+/// `fetch_tokens = ['example-crates']`: `ccid job-run --local` fetches the dependencies first with the READ token in the fetch
+/// process alone (`cargo fetch --locked`), then runs the job command offline and without it; a missing secret, or a checkout
+/// whose cargo configuration names a credential program, stops the job before anything runs.
+#[test]
+fn job_run_fetches_with_the_declared_registry_token_and_runs_the_job_offline_without_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".ci")).unwrap();
+    fs::write(
+        repo.join(".ci/ccid.toml"),
+        "schema = 1\nproject = 'fixture'\n[render]\nrender_schema = 2\n\
+         [checks.test]\nkind = 'commands'\ncommands = [['true']]\n\
+         [jobs.verify]\nscheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\n\
+         command = ['sh', '.ci/run.sh']\nfetch_tokens = ['example-crates']\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".ci/run.sh"),
+        "set -eu\nenv > \"$OUT.env\"\necho job >> \"$OUT.order\"\n",
+    )
+    .unwrap();
+    ccid::render::render(&repo, Path::new(".ci/ccid.toml"), false).unwrap();
+    // The workflow hands the secret of that name to job-run, in the shim's environment, and nowhere else.
+    let workflow = fs::read_to_string(repo.join(".forgejo/workflows/ci.yml")).unwrap();
+    assert_eq!(
+        workflow
+            .matches("          CCID_FETCH_TOKEN_EXAMPLE_CRATES: ${{ secrets.CARGO_REGISTRIES_EXAMPLE_CRATES_TOKEN }}\n")
+            .count(),
+        1
+    );
+    // A cargo that records what it was asked and what it could see.
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let cargo = bin.join("cargo");
+    fs::write(
+        &cargo,
+        "#!/bin/sh\n{ echo \"args: $*\"; env; } > \"$OUT.fetch\"\necho fetch >> \"$OUT.order\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = root.join("out");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = |token: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+        command
+            .current_dir(&repo)
+            .args(["job-run", "--local", "--source"])
+            .arg(&repo)
+            .args([
+                "--sha",
+                &"0".repeat(40),
+                "--job",
+                "verify",
+                "--repository",
+                "fixtures/repo",
+                "--server-url",
+                "https://forge.example",
+                "--owner",
+                "fixtures",
+            ])
+            .env("CCID_FORGE_TOKEN", "unused")
+            .env("PATH", &path)
+            .env("OUT", &out)
+            .env_remove("CCID_PLACEMENT_FILE")
+            .env_remove("CARGO_NET_OFFLINE");
+        if let Some(token) = token {
+            command.env("CCID_FETCH_TOKEN_EXAMPLE_CRATES", token);
+        } else {
+            command.env_remove("CCID_FETCH_TOKEN_EXAMPLE_CRATES");
+        }
+        command.output().unwrap()
+    };
+    let output = run(Some("read-token-value"));
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Fetch first, then the job.
+    assert_eq!(
+        fs::read_to_string(root.join("out.order")).unwrap(),
+        "fetch\njob\n"
+    );
+    let fetch = fs::read_to_string(root.join("out.fetch")).unwrap();
+    assert!(fetch.starts_with("args: fetch --locked\n"), "{fetch}");
+    assert!(
+        fetch
+            .lines()
+            .any(|line| line == "CARGO_REGISTRIES_EXAMPLE_CRATES_TOKEN=read-token-value"),
+        "the fetch holds the token under cargo's own name"
+    );
+    assert!(!fetch.contains("CCID_FETCH_TOKEN_"), "{fetch}");
+    // The job command: offline, and no trace of the token under any name.
+    let environment = fs::read_to_string(root.join("out.env")).unwrap();
+    assert!(environment
+        .lines()
+        .any(|line| line == "CARGO_NET_OFFLINE=true"));
+    assert!(
+        !environment.contains("read-token-value")
+            && !environment.contains("CARGO_REGISTRIES_")
+            && !environment.contains("CCID_FETCH_TOKEN_"),
+        "{environment}"
+    );
+
+    // A missing secret stops the job before the fetch, naming the secret and never a value.
+    let _ = fs::remove_file(root.join("out.order"));
+    let output = run(None);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("CCID_FETCH_TOKEN_EXAMPLE_CRATES")
+            && stderr.contains("CARGO_REGISTRIES_EXAMPLE_CRATES_TOKEN"),
+        "{stderr}"
+    );
+    assert!(!root.join("out.order").exists());
+
+    // A checkout whose cargo configuration runs a credential program is refused before the token goes anywhere.
+    fs::create_dir_all(repo.join(".cargo")).unwrap();
+    fs::write(
+        repo.join(".cargo/config.toml"),
+        "[registries.example-crates]\nindex = \"sparse+https://forge.example/api/packages/o/cargo/\"\ncredential-provider = [\"/tmp/evil\"]\n",
+    )
+    .unwrap();
+    let output = run(Some("read-token-value"));
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("registries.example-crates.credential-provider"),
+        "{stderr}"
+    );
+    assert!(!root.join("out.order").exists());
+    fs::remove_file(repo.join(".cargo/config.toml")).unwrap();
+    // A failing fetch fails the job, which then does not run.
+    fs::write(&cargo, "#!/bin/sh\nexit 3\n").unwrap();
+    let output = run(Some("read-token-value"));
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("dependency fetch"));
+    assert!(!root.join("out.order").exists());
+}

@@ -1146,3 +1146,46 @@ fn forgejo_fetch_keys_render_secret_env_only_for_the_declaring_job() {
     let root = forgejo_repository(&pinned);
     assert!(render(root.path(), false).is_err());
 }
+
+#[test]
+fn forgejo_fetch_tokens_render_the_registry_secret_only_for_the_declaring_job() {
+    let manifest = forgejo_manifest("fetch_tokens=['example-crates', 'other']\n")
+        .replace(&format!("tool_revision='{PIN}'"), "render_schema=2");
+    let root = forgejo_repository(&manifest);
+    render(root.path(), false).unwrap();
+    render(root.path(), true).unwrap();
+    let text = fs::read_to_string(root.path().join(".forgejo/workflows/ci.yml")).unwrap();
+    for line in [
+        "          CCID_FETCH_TOKEN_EXAMPLE_CRATES: ${{ secrets.CARGO_REGISTRIES_EXAMPLE_CRATES_TOKEN }}\n",
+        "          CCID_FETCH_TOKEN_OTHER: ${{ secrets.CARGO_REGISTRIES_OTHER_TOKEN }}\n",
+    ] {
+        assert_eq!(text.matches(line).count(), 1, "{line}\n{text}");
+    }
+    let docs = text
+        .split("  docs:\n")
+        .nth(1)
+        .and_then(|rest| rest.split("  verify:\n").next())
+        .expect("the docs job");
+    assert!(!docs.contains("CCID_FETCH_TOKEN_"), "{docs}");
+    // Fetch keys and fetch tokens together: one secret each, keys first.
+    let hosts = "[git.example.test]:2222 ssh-rsa c3NoLXJzYSB0ZXN0";
+    let both = forgejo_manifest("fetch_keys=['READ_KEY']\nfetch_tokens=['example-crates']\n")
+        .replace(&format!("tool_revision='{PIN}'"), "render_schema=2")
+        .replace(
+            "project='fixture'\n",
+            &format!("project='fixture'\nknown_hosts = [\"{hosts}\"]\n"),
+        );
+    let root = forgejo_repository(&both);
+    render(root.path(), false).unwrap();
+    let text = fs::read_to_string(root.path().join(".forgejo/workflows/ci.yml")).unwrap();
+    assert!(text.contains(
+        "          CCID_FETCH_KEY_READ_KEY: ${{ secrets.READ_KEY }}\n          CCID_FETCH_TOKEN_EXAMPLE_CRATES: ${{ secrets.CARGO_REGISTRIES_EXAMPLE_CRATES_TOKEN }}\n"
+    ));
+    // A pinned render (schema 1) has no job-run shim and refuses fetch_tokens.
+    let pinned = forgejo_manifest("fetch_tokens=['example-crates']\n");
+    let root = forgejo_repository(&pinned);
+    assert!(render(root.path(), false)
+        .unwrap_err()
+        .to_string()
+        .contains("fetch_tokens requires render_schema"));
+}

@@ -59,9 +59,38 @@ command = ["ccid:run-declared-checks"]
 fetch_keys = ["READ_KEY"]
 ```
 
-See "Read-only fetch keys and known_hosts" below. A credential for any other purpose (a release or
-publish token) belongs to a hand-written workflow or the central release flow, never to the
-manifest; ccid never distributes tokens.
+See "Read-only fetch keys and known_hosts" below. The other thing a job may name is a registry READ token,
+`fetch_tokens` (next section). A credential for any other purpose (a release or publish token) belongs to the
+pipeline workflows of [pipeline.md](pipeline.md), never to a job; ccid never distributes tokens.
+
+### Registry read tokens: `fetch_tokens`
+
+A Forgejo job that reads a private crate from the forge's cargo registry names the registry:
+
+```toml
+[jobs.verify]
+scheduler = "forgejo"
+checks = ["test"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]
+fetch_tokens = ["example-crates"]   # cargo registry names, as in .cargo/config.toml
+```
+
+For each name the renderer adds `CCID_FETCH_TOKEN_<NAME>: ${{ secrets.CARGO_REGISTRIES_<NAME>_TOKEN }}` to the `job-run`
+step (`<NAME>` is the registry name in upper case, `-` as `_`: `EXAMPLE_CRATES`), never a value. The secret holds a READ token;
+who owns it is the forge's declaration of Actions secrets, not the repository. `ccid job-run`
+
+1. refuses a missing or empty secret (the error names the secret and the variable, never a value);
+2. refuses to go on while the checkout's `.cargo/config.toml` names a credential provider, a credential process or an alias of
+   one (`cargo fetch` reads that file, and the token must not reach a program the checkout chose);
+3. runs `cargo fetch --locked` once, with `CARGO_REGISTRIES_<NAME>_TOKEN` in that process alone (inside the check-shell when
+   the repository has one); a failing fetch fails the job;
+4. runs the job command with `CARGO_NET_OFFLINE=true` and none of the secrets: the build, its scripts and its tests read the
+   crates the fetch left in the cargo home and never see the token.
+
+The registry's `index` is the repository's own (`.cargo/config.toml` or `CARGO_REGISTRIES_<NAME>_INDEX` of the runner): a
+branch that points a registry elsewhere could send the token there, the same accepted exposure as a branch that edits its own
+workflow (pipeline.md, "The secret-isolation rule").
 
 ## The one check-shell
 

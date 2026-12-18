@@ -468,6 +468,11 @@ fn render_outputs(
                 "Forgejo jobs of workflow {workflow} must declare the same events"
             )));
         }
+        if !central && plans.iter().any(|plan| !plan.fetch_tokens.is_empty()) {
+            return Err(failure(
+                "fetch_tokens requires render_schema = 2 or 3: only the ccid job-run shim hands the token to the fetch",
+            ));
+        }
         if !central && plans.iter().any(|plan| !plan.fetch_keys.is_empty()) {
             return Err(failure(
                 "fetch_keys requires render_schema = 2 or 3: only the ccid job-run shim consumes the key files",
@@ -1137,12 +1142,19 @@ fn forgejo_workflow(
                 .forgejo_shim
                 .replace("CCID_JOB", &plan.job)
                 .replace("CCID_CLASS", plan.runs_on.as_deref().unwrap_or("light"));
-            if !plan.fetch_keys.is_empty() {
+            if !plan.fetch_keys.is_empty() || !plan.fetch_tokens.is_empty() {
                 let anchor = "          CCID_FORGE_TOKEN: ${{ github.token }}\n";
                 let mut env = String::new();
                 for name in &plan.fetch_keys {
                     env.push_str(&format!(
                         "          CCID_FETCH_KEY_{name}: ${{{{ secrets.{name} }}}}\n"
+                    ));
+                }
+                for registry in &plan.fetch_tokens {
+                    env.push_str(&format!(
+                        "          CCID_FETCH_TOKEN_{}: ${{{{ secrets.{} }}}}\n",
+                        jobs::fetch_token_suffix(registry),
+                        jobs::fetch_token_variable(registry)
                     ));
                 }
                 if let Some((head, tail)) = shim.split_once(anchor) {

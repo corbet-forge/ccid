@@ -81,6 +81,12 @@ pub struct Job {
     /// command against the manifest's `known_hosts`. Empty by default.
     #[serde(default)]
     fetch_keys: Vec<String>,
+    /// Forgejo jobs only: cargo registries the job reads private crates from, by registry name (`example-crates`). Each is an
+    /// Actions secret `CARGO_REGISTRIES_<NAME>_TOKEN` (the name upper-cased, `-` as `_`) holding a READ token, rendered as
+    /// `CCID_FETCH_TOKEN_<NAME>`. `job-run` fetches first (`cargo fetch --locked` with the token in that process alone) and
+    /// then runs the job offline (`CARGO_NET_OFFLINE`) without it. Empty by default.
+    #[serde(default)]
+    fetch_tokens: Vec<String>,
     /// Forgejo jobs only: the runner label the job asks for. Absent selects
     /// the forge's lightweight default label.
     #[serde(default)]
@@ -163,6 +169,9 @@ pub struct Plan {
     /// Manifest top-level `known_hosts` lines for `fetch_keys`; not part of the inventory.
     #[serde(skip)]
     pub known_hosts: Vec<String>,
+    /// Cargo registry names whose READ token the fetch step receives; skipped when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fetch_tokens: Vec<String>,
     /// Forgejo runner label; skipped when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runs_on: Option<String>,
@@ -379,6 +388,10 @@ impl Job {
         !self.fetch_keys.is_empty()
     }
 
+    pub(crate) fn has_fetch_tokens(&self) -> bool {
+        !self.fetch_tokens.is_empty()
+    }
+
     /// A Forgejo job that runs a command of its own (not the declared checks): the standard `portable-paths` check can run inside it.
     pub(crate) fn is_forgejo_command_job(&self) -> bool {
         matches!(self.scheduler, Scheduler::Forgejo)
@@ -488,6 +501,20 @@ pub(crate) fn plan_parsed(
             ));
         }
     }
+    if job.has_fetch_tokens() {
+        if effective != Scheduler::Forgejo {
+            return Err(failure("Jobs with fetch_tokens must run on Forgejo"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for name in &job.fetch_tokens {
+            validate_fetch_token_name(name)?;
+            if !seen.insert(fetch_token_suffix(name)) {
+                return Err(failure(format!(
+                    "Job fetch_tokens names the registry {name} twice (names differing only in - and _ are one registry)"
+                )));
+            }
+        }
+    }
     // Push-executed jobs must explicitly opt into generic declared-checks
     // execution. Arbitrary commands are refused here (fail closed) so push
     // can never silently ignore jobs.command. Manual-only jobs (no push
@@ -554,6 +581,7 @@ pub(crate) fn plan_parsed(
         environment: manifest.jobs[name].environment.clone(),
         fetch_keys: job.fetch_keys.clone(),
         known_hosts: manifest.known_hosts.clone(),
+        fetch_tokens: job.fetch_tokens.clone(),
         runs_on: job.runs_on.clone(),
         paths: job.paths.clone(),
         events: job.events.clone(),
@@ -609,6 +637,32 @@ pub(crate) fn validate_fetch_key_name(name: &str) -> Result<()> {
                 "Job fetch_keys name uses the reserved {prefix} prefix: {name}"
             )));
         }
+    }
+    Ok(())
+}
+
+/// The upper-case form of a cargo registry name as cargo reads it in `CARGO_REGISTRIES_<NAME>_TOKEN`: `example-crates` is `EXAMPLE_CRATES`.
+pub(crate) fn fetch_token_suffix(registry: &str) -> String {
+    registry.to_ascii_uppercase().replace('-', "_")
+}
+
+/// The Actions secret and the environment variable cargo reads for the registry: `CARGO_REGISTRIES_<NAME>_TOKEN`.
+pub(crate) fn fetch_token_variable(registry: &str) -> String {
+    format!("CARGO_REGISTRIES_{}_TOKEN", fetch_token_suffix(registry))
+}
+
+/// A cargo registry name: lowercase letters, digits, `-` and `_`, starting with a letter.
+fn validate_fetch_token_name(name: &str) -> Result<()> {
+    let plain = !name.is_empty()
+        && name.len() <= 32
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_');
+    if !plain {
+        return Err(failure(format!(
+            "Job fetch_tokens must name a cargo registry (lowercase letters, digits, - and _): {name:?}"
+        )));
     }
     Ok(())
 }
@@ -1328,6 +1382,60 @@ mod tests {
             Some(HOST_LINE),
         );
         assert!(plan(remote.path(), Path::new("ci.toml"), "verify", None).is_err());
+    }
+
+    #[test]
+    fn fetch_tokens_name_cargo_registries_on_forgejo_jobs() {
+        let forgejo = "scheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\n\
+                        command = ['ccid:run-declared-checks']\nfetch_tokens = ['example-crates']";
+        let root = fetch_repository(forgejo, None);
+        let planned = plan(root.path(), Path::new("ci.toml"), "verify", None).unwrap();
+        assert_eq!(planned.fetch_tokens, ["example-crates"]);
+        let inventory = serde_json::to_value(&planned).unwrap();
+        assert_eq!(
+            inventory["fetch_tokens"],
+            serde_json::json!(["example-crates"])
+        );
+        assert_eq!(
+            fetch_token_variable("example-crates"),
+            "CARGO_REGISTRIES_EXAMPLE_CRATES_TOKEN"
+        );
+        // A job without them has no key in the inventory.
+        let plain = fetch_repository(
+            "scheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\ncommand = ['ccid:run-declared-checks']",
+            None,
+        );
+        let planned = plan(plain.path(), Path::new("ci.toml"), "verify", None).unwrap();
+        assert!(serde_json::to_value(&planned)
+            .unwrap()
+            .get("fetch_tokens")
+            .is_none());
+        // Not on Argo; not a name that is no registry; not one registry twice.
+        let argo = fetch_repository(
+            "scheduler = 'argo'\nchecks = ['test']\nworkflow = 'verify'\ncommand = ['true']\nfetch_tokens = ['example-crates']",
+            None,
+        );
+        assert!(plan(argo.path(), Path::new("ci.toml"), "verify", None)
+            .unwrap_err()
+            .to_string()
+            .contains("Forgejo"));
+        for names in [
+            "['Example']",
+            "['']",
+            "['a b']",
+            "['1a']",
+            "['example-crates', 'example_crates']",
+            "['x/y']",
+        ] {
+            let job = format!(
+                "scheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\ncommand = ['ccid:run-declared-checks']\nfetch_tokens = {names}"
+            );
+            let root = fetch_repository(&job, None);
+            assert!(
+                plan(root.path(), Path::new("ci.toml"), "verify", None).is_err(),
+                "{names}"
+            );
+        }
     }
 
     #[test]
