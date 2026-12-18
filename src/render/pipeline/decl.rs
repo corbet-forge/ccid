@@ -162,6 +162,9 @@ struct RawProgram {
     homebrew: Option<toml::Value>,
     #[serde(default)]
     scoop: Option<toml::Value>,
+    /// Platform to the file a user installs (`artifacts = { macos-arm64 = "..." }`); its keys are platforms too.
+    #[serde(default)]
+    artifacts: BTreeMap<String, toml::Value>,
     #[serde(default)]
     platforms: Vec<String>,
     #[serde(default)]
@@ -259,6 +262,7 @@ pub(crate) fn release(repo: &Path) -> Result<Option<Vec<Program>>> {
             .platforms
             .iter()
             .chain(&program.supported)
+            .chain(program.artifacts.keys())
             .find(|id| id.starts_with("macos-x"))
         {
             return Err(failure(format!(
@@ -496,6 +500,7 @@ mod tests {
         for line in [
             "platforms = [\"linux-x86_64\", \"macos-x86_64\"]",
             "supported = [\"macos-x64\"]",
+            "artifacts = { linux-x86_64 = \"t-linux\", macos-x86_64 = \"t-intel\" }",
         ] {
             let repo = repo_with(&[(
                 RELEASE_FILE,

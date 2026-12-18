@@ -731,7 +731,7 @@ fn a_credential_injected_into_a_step_that_runs_repository_code_is_refused_by_che
         (
             "the build step",
             workflow.replace("      - name: Build site\n", &format!("      - name: Build site\n{leak}")),
-            "job build, step Build site: runs repository code and is given a credential (secrets.)",
+            "job build, step Build site: runs repository code and is given a credential (secrets)",
         ),
         (
             "the job token in the build step",
@@ -747,7 +747,7 @@ fn a_credential_injected_into_a_step_that_runs_repository_code_is_refused_by_che
                 "  build:\n    if:",
                 "  build:\n    env:\n      LEAK: ${{ secrets.PLAIN_VALUE }}\n    if:",
             ),
-            "job build holds a credential at job level (secrets.)",
+            "job build holds a credential at job level (secrets)",
         ),
         (
             "a fetching step",
@@ -1430,4 +1430,50 @@ fn the_source_step_asks_the_forge_itself_when_the_runners_local_copy_lacks_the_c
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("fetching from the forge"));
     assert!(workspace.path().join("file").exists());
+}
+
+#[test]
+fn every_command_of_the_release_tool_a_workflow_calls_exists_in_the_tool() {
+    // The commands of cidr at dfc5207 (`cidr release ...` and `cidr worker build`). A job that calls anything else could only fail
+    // at run time (`release publish` and the taps belong to the host unit): ccid renders none.
+    const EXISTING: [&str; 11] = [
+        "release preflight",
+        "release platforms",
+        "release build",
+        "release upload",
+        "release leg fetch",
+        "release leg run",
+        "release leg put",
+        "release stage",
+        "release seal",
+        "release promote",
+        "worker build",
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    for root in [releasing(BINARY_TOML), delivering()] {
+        render(root.path(), false).unwrap();
+        for file in [
+            ".forgejo/workflows/release.yml",
+            ".forgejo/workflows/deliver.yml",
+        ] {
+            let Ok(text) = fs::read_to_string(root.path().join(file)) else {
+                continue;
+            };
+            for line in text.lines() {
+                let Some((_, rest)) = line.split_once("\"$CIDR_BIN\" ") else {
+                    continue;
+                };
+                let words: Vec<&str> = rest.split_whitespace().collect();
+                let command = if words.first() == Some(&"release") && words.get(1) == Some(&"leg") {
+                    words[..3].join(" ")
+                } else {
+                    words[..2].join(" ")
+                };
+                assert!(EXISTING.contains(&command.as_str()), "{file}: {command}");
+                seen.insert(command);
+            }
+        }
+    }
+    // The flow of a binary with both legs and a seal, and a worker build, call all of them but the repeat of `platforms`.
+    assert_eq!(seen.len(), EXISTING.len(), "{seen:?}");
 }

@@ -189,8 +189,19 @@ analysis is in the architecture notes (`SECRET-ENFORCEMENT`); ccid renders the w
 
 A violation in the committed file makes `ccid render --check` fail with the job, the step and what it exposes
 (`...exposes a credential to code that must not hold one: job build, step Build site: runs repository code and is given a
-credential (secrets.)`); a plain `ccid render` writes the file again. A violation in what ccid itself would render is a
+credential (secrets)`); a plain `ccid render` writes the file again. A violation in what ccid itself would render is a
 defect of ccid and fails the render.
+
+### Code and holder steps in one job
+
+A leg (`leg fetch`, `leg run`, `leg put`) and the promotion (`stage`, `seal`, `promote`) put a `code` step between two `holder` steps of
+the SAME job: the leg's command and the seal run the repository's code on files the earlier step fetched, and the later step reads
+back what they left. This is defence in depth, within the limit of a host runner: the `code` step never holds a credential (no
+variable, none of the tool's token files exists during it), and the holder steps run after it, not beside it; but all three run as
+one account in one workspace, so the code can leave files for the later step to read. cidr treats what it reads back as untrusted
+(the leg's output is checked against the draft, the seal may replace only the declared manifests, `SHA256SUMS` is written by
+cidr last). Putting the holders in jobs of their own would pass the draft between jobs as an artifact (hundreds of megabytes for a
+cross-platform release), which is not free, so it is not done; where a job is already separate it is (`preflight`, `upload`, `handoff`).
 
 A `code` step removes the credential variables instead of blanking them: the release tool refuses to start while one is
 non-empty, and an unset variable shows in no environment listing. What it cannot remove is what the runner's account keeps

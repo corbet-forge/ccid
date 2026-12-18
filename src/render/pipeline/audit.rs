@@ -18,6 +18,8 @@
 //! No job holds a credential at job level. A delivery or rollback job has no checkout and no `code` step. No step traces its
 //! commands (`set -x`), and a checkout action keeps no credential (`persist-credentials: false`).
 
+use regex::Regex;
+
 const SECRET_WORDS: [&str; 6] = [
     "TOKEN",
     "SECRET",
@@ -62,43 +64,80 @@ const PUBLISHING_WORDS: [&str; 14] = [
     "TAP_",
 ];
 
-/// The Actions secrets a workflow maps whose names look like a publishing credential, one message each. Empty when there is none.
-pub(crate) fn publishing_secrets(workflow: &str) -> Vec<String> {
-    let mut found: Vec<String> = Vec::new();
-    for part in workflow.split("secrets.").skip(1) {
-        let name: String = part
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        let upper = name.to_ascii_uppercase();
-        // `CARGO_REGISTRIES_<NAME>_TOKEN` is the READ token of `fetch_tokens`, the name cargo itself reads.
-        if upper.starts_with("CARGO_REGISTRIES_") && upper.ends_with("_TOKEN") {
-            continue;
-        }
-        if PUBLISHING_WORDS.iter().any(|word| upper.contains(word)) && !found.contains(&name) {
-            found.push(name);
+/// How a workflow refers to a secret inside an expression (`${{ ... }}`).
+#[derive(Debug, PartialEq, Eq)]
+enum SecretRef {
+    /// `secrets.NAME` or `secrets['NAME']`.
+    Named(String),
+    /// `toJSON(secrets)`, `secrets[expression]`, a bare `secrets`: every secret, or one named at run time.
+    Dynamic,
+}
+
+/// Every reference to the `secrets` context in the expressions of `text`, in order. A word in a comment is no reference.
+fn secret_references(text: &str) -> Vec<SecretRef> {
+    let word = Regex::new(r"(^|[^A-Za-z0-9_.])secrets\b").expect("a valid pattern");
+    let dot = Regex::new(r"^\s*\.\s*([A-Za-z0-9_]+)").expect("a valid pattern");
+    let bracket = Regex::new(r#"^\s*\[\s*['"]([A-Za-z0-9_]+)['"]\s*\]"#).expect("a valid pattern");
+    let mut found = Vec::new();
+    for part in text.split("${{").skip(1) {
+        let body = part.split("}}").next().unwrap_or(part);
+        for m in word.find_iter(body) {
+            let after = &body[m.end()..];
+            if let Some(c) = dot.captures(after).or_else(|| bracket.captures(after)) {
+                found.push(SecretRef::Named(c[1].to_owned()));
+            } else {
+                found.push(SecretRef::Dynamic);
+            }
         }
     }
     found
-        .into_iter()
-        .map(|name| {
-            format!(
-                "the secret {name} looks like a registry, provider or signing credential: no such credential is an Actions secret (a push to any branch receives it); a job only starts the host unit that holds it (docs/pipeline.md, \"Publication and delivery are host units\")"
-            )
-        })
-        .collect()
+}
+
+/// The Actions secrets a workflow maps whose names look like a publishing credential (or that are mapped by a computed name, or all
+/// at once), one message each. Empty when there is none.
+pub(crate) fn publishing_secrets(workflow: &str) -> Vec<String> {
+    let route = "no such credential is an Actions secret (a push to any branch receives it); a job only starts the host unit that holds it (docs/pipeline.md, \"Publication and delivery are host units\")";
+    let mut found: Vec<String> = Vec::new();
+    let mut messages: Vec<String> = Vec::new();
+    for reference in secret_references(workflow) {
+        match reference {
+            SecretRef::Named(name) => {
+                let upper = name.to_ascii_uppercase();
+                // `CARGO_REGISTRIES_<NAME>_TOKEN` is the READ token of `fetch_tokens`, the name cargo itself reads.
+                if upper.starts_with("CARGO_REGISTRIES_") && upper.ends_with("_TOKEN") {
+                    continue;
+                }
+                if PUBLISHING_WORDS.iter().any(|word| upper.contains(word))
+                    && !found.contains(&name)
+                {
+                    messages.push(format!(
+                        "the secret {name} looks like a registry, provider or signing credential: {route}"
+                    ));
+                    found.push(name);
+                }
+            }
+            SecretRef::Dynamic => {
+                let name = "(dynamic)".to_owned();
+                if !found.contains(&name) {
+                    messages.push(format!(
+                        "an expression maps secrets by a computed name or all of them (`toJSON(secrets)`, `secrets[...]`): a secret is mapped by its literal name only, and {route}"
+                    ));
+                    found.push(name);
+                }
+            }
+        }
+    }
+    messages
 }
 
 /// A credential reference in text: an Actions secret, the job token, or a runner token variable.
 fn credential(text: &str) -> Option<&'static str> {
-    [
-        "secrets.",
-        "github.token",
-        "ACTIONS_RUNTIME_TOKEN",
-        "ACTIONS_ID_TOKEN",
-    ]
-    .into_iter()
-    .find(|needle| text.contains(needle))
+    if !secret_references(text).is_empty() {
+        return Some("secrets");
+    }
+    ["github.token", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN"]
+        .into_iter()
+        .find(|needle| text.contains(needle))
 }
 
 struct Step {
@@ -150,9 +189,13 @@ fn parse(workflow: &str) -> Vec<Job> {
         }
         if let Some(word) = line.strip_prefix("      # ccid-role: ") {
             role = Some(word.trim().to_owned());
-        } else if let Some(name) = line.strip_prefix("      - name: ") {
+        } else if let Some(first) = line.strip_prefix("      - ") {
+            // A step starts at any `- ` of the steps list; one that does not open with `name:` has no name.
             job.steps.push(Step {
-                name: name.trim().to_owned(),
+                name: first
+                    .strip_prefix("name: ")
+                    .map(|name| name.trim().to_owned())
+                    .unwrap_or_default(),
                 role: role.take(),
                 text: format!("{line}\n"),
             });
@@ -210,6 +253,12 @@ pub(crate) fn check(workflow: &str) -> Result<(), Vec<String>> {
         for step in &job.steps {
             let name = &step.name;
             let at = format!("job {id}, step {name}");
+            if name.is_empty() {
+                problems.push(format!(
+                    "job {id}: a step without a name ({})",
+                    step.text.lines().next().unwrap_or("").trim()
+                ));
+            }
             let text = &step.text;
             if text.contains("set -x") || text.contains("xtrace") {
                 problems.push(format!("{at}: traces its commands"));
@@ -247,7 +296,7 @@ pub(crate) fn check(workflow: &str) -> Result<(), Vec<String>> {
                     }
                 }
                 Some("fetch") => {
-                    if text.contains("secrets.") {
+                    if !secret_references(text).is_empty() {
                         problems.push(format!("{at}: fetches and is given a secret (only the job token may reach a fetching step)"));
                     }
                     if runs_code {
@@ -482,5 +531,75 @@ mod tests {
             publishing_secrets("a: ${{ secrets.NPM_TOKEN }} b: ${{ secrets.NPM_TOKEN }}").len(),
             1
         );
+    }
+
+    #[test]
+    fn the_bracket_form_and_a_computed_or_whole_context_are_seen_too() {
+        // A named secret in the bracket form is judged by its name like the dotted form.
+        for text in [
+            "x: ${{ secrets['NPM_TOKEN'] }}",
+            "x: ${{ secrets[\"NPM_TOKEN\"] }}",
+            "x: ${{ secrets . NPM_TOKEN }}",
+        ] {
+            let found = publishing_secrets(text);
+            assert_eq!(found.len(), 1, "{text}");
+            assert!(found[0].contains("NPM_TOKEN"), "{found:?}");
+        }
+        // Computed names and the whole context cannot be judged by name: refused.
+        for text in [
+            "x: ${{ toJSON(secrets) }}",
+            "x: ${{ secrets[matrix.name] }}",
+            "x: ${{ secrets }}",
+            "x: ${{ format('{0}', secrets) }}",
+        ] {
+            let found = publishing_secrets(text);
+            assert_eq!(found.len(), 1, "{text}");
+            assert!(
+                found[0].contains("computed name or all of them"),
+                "{found:?}"
+            );
+        }
+        // An ordinary secret in either form is no publishing credential; the word in a comment or a name is no reference.
+        assert!(publishing_secrets(
+            "x: ${{ secrets['PLAIN'] }}\n# the secrets of a run\ny: ${{ vars.secrets_dir }}"
+        )
+        .is_empty());
+        // As a credential for a step that must hold none, the bracket form counts like the dotted one.
+        let step = |expression: &str| {
+            workflow(&format!(
+                "      # ccid-role: fetch\n      - name: x\n        env:\n          A: ${{{{ {expression} }}}}\n        run: |\n          echo\n"
+            ))
+        };
+        assert!(check(&step("secrets['PLAIN']"))
+            .unwrap_err()
+            .iter()
+            .any(|p| p.contains("given a secret")));
+        assert!(check(&step("toJSON(secrets)"))
+            .unwrap_err()
+            .iter()
+            .any(|p| p.contains("given a secret")));
+        assert_eq!(check(&step("github.sha")), Ok(()));
+    }
+
+    #[test]
+    fn a_step_without_a_name_is_seen_by_the_audit_itself() {
+        let unnamed = "      # ccid-role: code\n      - run: |\n          echo\n        env:\n          A: ${{ secrets.PLAIN }}\n";
+        let problems = check(&workflow(unnamed)).unwrap_err();
+        assert!(
+            problems.iter().any(|p| p.contains("a step without a name")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("runs repository code and is given a credential")),
+            "{problems:?}"
+        );
+        // A step that is not even preceded by a role comment is named for it.
+        let bare = "      - uses: some/action@v1\n";
+        assert!(check(&workflow(bare))
+            .unwrap_err()
+            .iter()
+            .any(|p| p.contains("no role")));
     }
 }
