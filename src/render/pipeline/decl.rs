@@ -1,0 +1,227 @@
+//! What the pipeline workflows read from the repository's two tool declarations.
+//!
+//! `.ci/release.toml` belongs to the release tool and `.ci/delivery.toml` to the delivery tool; each tool validates its own
+//! file in full (and `check`s it in the repository's ordinary CI). ccid reads only what shapes a workflow: which programs
+//! exist and of which kind, which targets are delivered. Unknown keys are the tools' business
+//! and are not refused here; a key ccid reads is validated here, because it ends up in a job name, an artifact name or a command.
+
+use crate::{failure, Result};
+use serde::Deserialize;
+use std::{fs, path::Path};
+
+pub(crate) const RELEASE_FILE: &str = ".ci/release.toml";
+pub(crate) const DELIVERY_FILE: &str = ".ci/delivery.toml";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A program released through the draft, platform legs, seal and promotion.
+    Binary,
+    /// A library packed for crates.io.
+    Crate,
+    /// A library packed for npm.
+    Npm,
+    /// A Worker bundle published to the generic package registry and delivered by the delivery tool.
+    Worker,
+    /// Every other kind (PyPI, JSR, AUR, taps, ...): not rendered and not removed.
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Program {
+    pub name: String,
+    pub kind: Kind,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Target {
+    pub name: String,
+    pub program: String,
+}
+
+#[derive(Deserialize)]
+struct RawRelease {
+    #[serde(default)]
+    program: Vec<RawProgram>,
+}
+
+#[derive(Deserialize)]
+struct RawProgram {
+    name: String,
+    kind: String,
+}
+
+#[derive(Deserialize)]
+struct RawDelivery {
+    #[serde(default)]
+    target: Vec<RawTarget>,
+}
+
+#[derive(Deserialize)]
+struct RawTarget {
+    name: String,
+    driver: String,
+    program: String,
+}
+
+/// A name that ends up in a job id, an artifact name, a file name or a shell word.
+pub(crate) fn plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 40
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.ends_with('-')
+}
+
+fn read(repo: &Path, relative: &str) -> Result<Option<String>> {
+    let path = repo.join(relative);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(failure(format!("{relative} must be a regular file"))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failure(format!("cannot read {relative}: {error}"))),
+    }
+    fs::read_to_string(&path)
+        .map(Some)
+        .map_err(|error| failure(format!("cannot read {relative}: {error}")))
+}
+
+/// The programs of `.ci/release.toml`; `None` when the file does not exist.
+pub(crate) fn release(repo: &Path) -> Result<Option<Vec<Program>>> {
+    let Some(text) = read(repo, RELEASE_FILE)? else {
+        return Ok(None);
+    };
+    let raw: RawRelease = toml::from_str(&text)
+        .map_err(|error| failure(format!("{RELEASE_FILE} does not parse: {error}")))?;
+    let mut programs: Vec<Program> = Vec::new();
+    for program in raw.program {
+        if !plain_name(&program.name) {
+            return Err(failure(format!(
+                "{RELEASE_FILE}: program name {:?} must be lowercase letters, digits and hyphens, starting with a letter",
+                program.name
+            )));
+        }
+        if programs.iter().any(|known| known.name == program.name) {
+            return Err(failure(format!(
+                "{RELEASE_FILE}: program {} is declared twice",
+                program.name
+            )));
+        }
+        let kind = match program.kind.as_str() {
+            "binary" => Kind::Binary,
+            "crate" => Kind::Crate,
+            "npm" => Kind::Npm,
+            "worker" => Kind::Worker,
+            _ => Kind::Other,
+        };
+        programs.push(Program {
+            name: program.name,
+            kind,
+        });
+    }
+    Ok(Some(programs))
+}
+
+/// The targets of `.ci/delivery.toml`; `None` when the file does not exist.
+pub(crate) fn delivery(repo: &Path) -> Result<Option<Vec<Target>>> {
+    let Some(text) = read(repo, DELIVERY_FILE)? else {
+        return Ok(None);
+    };
+    let raw: RawDelivery = toml::from_str(&text)
+        .map_err(|error| failure(format!("{DELIVERY_FILE} does not parse: {error}")))?;
+    let mut targets: Vec<Target> = Vec::new();
+    for target in raw.target {
+        if !plain_name(&target.name) || !plain_name(&target.program) {
+            return Err(failure(format!(
+                "{DELIVERY_FILE}: target {:?} and its program {:?} must be lowercase letters, digits and hyphens, starting with a letter",
+                target.name, target.program
+            )));
+        }
+        if target.driver != "cloudflare-worker" {
+            return Err(failure(format!(
+                "{DELIVERY_FILE}: target {} names the driver {:?}; the delivery job renders the cloudflare-worker driver only",
+                target.name, target.driver
+            )));
+        }
+        if targets.iter().any(|known| known.name == target.name) {
+            return Err(failure(format!(
+                "{DELIVERY_FILE}: target {} is declared twice",
+                target.name
+            )));
+        }
+        targets.push(Target {
+            name: target.name,
+            program: target.program,
+        });
+    }
+    Ok(Some(targets))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo_with(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in files {
+            let full = dir.path().join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, text).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn absent_files_are_none_and_programs_are_read_with_their_legs() {
+        let empty = repo_with(&[]);
+        assert!(release(empty.path()).unwrap().is_none());
+        assert!(delivery(empty.path()).unwrap().is_none());
+        let repo = repo_with(&[(
+            RELEASE_FILE,
+            "schema = 1\n[[program]]\nname = \"tool\"\nkind = \"binary\"\nfuture = 1\n[[program]]\nname = \"site\"\nkind = \"worker\"\n[[program]]\nname = \"wheel\"\nkind = \"pypi\"\n",
+        )]);
+        let programs = release(repo.path()).unwrap().unwrap();
+        assert_eq!(programs.len(), 3);
+        assert_eq!(programs[0].kind, Kind::Binary);
+        assert_eq!(programs[1].kind, Kind::Worker);
+        assert_eq!(programs[2].kind, Kind::Other);
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_a_job_or_artifact_name_is_refused() {
+        for bad in ["Tool", "a b", "a/b", "-a", "a-", "1a", ""] {
+            let repo = repo_with(&[(
+                RELEASE_FILE,
+                &format!("[[program]]\nname = \"{bad}\"\nkind = \"binary\"\n"),
+            )]);
+            assert!(release(repo.path()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn delivery_targets_need_the_one_driver_and_unique_names() {
+        let repo = repo_with(&[(
+            DELIVERY_FILE,
+            "schema = 1\n[[target]]\nname = \"site\"\ndriver = \"cloudflare-worker\"\nprogram = \"site\"\n[[target.check]]\nurl = \"https://x.example/\"\nexpect = 200\n",
+        )]);
+        let targets = delivery(repo.path()).unwrap().unwrap();
+        assert_eq!(
+            (targets[0].name.as_str(), targets[0].program.as_str()),
+            ("site", "site")
+        );
+        let repo = repo_with(&[(
+            DELIVERY_FILE,
+            "[[target]]\nname = \"site\"\ndriver = \"other\"\nprogram = \"site\"\n",
+        )]);
+        assert!(delivery(repo.path()).is_err());
+        let repo = repo_with(&[(
+            DELIVERY_FILE,
+            "[[target]]\nname = \"s\"\ndriver = \"cloudflare-worker\"\nprogram = \"s\"\n[[target]]\nname = \"s\"\ndriver = \"cloudflare-worker\"\nprogram = \"s\"\n",
+        )]);
+        assert!(delivery(repo.path())
+            .unwrap_err()
+            .to_string()
+            .contains("twice"));
+    }
+}

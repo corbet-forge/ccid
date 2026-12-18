@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod pipeline;
 mod release;
 mod retired;
 pub mod surface;
@@ -491,6 +492,13 @@ fn render_outputs(
     // and their workflow is rendered by `release`, not by the generic grouping above.
     inventory.jobs.extend(release::plans(parsed)?);
     outputs.extend(release::outputs(parsed, templates)?);
+    // The pipeline workflows (`.ci/delivery.toml`): native Forgejo jobs that run our own tools; none without their tables.
+    if parsed.deliver.is_some() && !central {
+        return Err(failure(
+            "[deliver] needs render_schema = 2 or 3: the delivery job finds its tools through the central channel",
+        ));
+    }
+    outputs.extend(pipeline::outputs(repo, parsed, GENERATED_MARKER)?);
     outputs.insert(
         PathBuf::from(INVENTORY),
         serde_json::to_string_pretty(&inventory)? + "\n",

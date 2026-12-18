@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Delivery is a job of the repository's own pipeline. A manifest with a `[deliver]` table (`secret`, `permit_repo`,
+  `fetch_keys`, optional `deadline_secs`) and a `.ci/delivery.toml` renders `.forgejo/workflows/deliver.yml`: `build` (the
+  repository's code, no credential), `release` (the files to the forge's generic package registry), `deliver-<target>`
+  (the delivery tool, with no checkout, the sums of the same run, the one step that holds the provider token) and
+  `rollback-<target>`. New subcommand `ccid step-run --fetch-key NAME --known-host LINE -- COMMAND`: the preparation
+  `job-run` does for `fetch_keys` (`GIT_SSH_COMMAND`, key files, `CCID_FETCH_KEY_*` removed) for one command, with no
+  checkout and no manifest. The channel may carry other tools as members (`tools.<name>`). `.ci/release.toml` and
+  `.ci/delivery.toml` are data files of the `render_schema = 3` surface. See `docs/pipeline.md`.
+
 - Crow is retired from ccid. Removed: the `crow-ci` subcommand and the `ci-job`
   subcommand with the whole `submission` module behind them (the Crow API client,
   `submission.json` and `--submission-config`), the `adapters/crow.yaml` validation

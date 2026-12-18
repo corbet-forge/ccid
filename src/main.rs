@@ -49,6 +49,19 @@ enum Action {
         #[arg(long, requires = "local")]
         source: Option<PathBuf>,
     },
+    /// Run one command of a pipeline step with the read-only fetch keys prepared (no checkout, no manifest): the command gets `GIT_SSH_COMMAND` and none of the key material.
+    #[cfg(unix)]
+    StepRun {
+        /// An Actions secret that holds a read-only ssh deploy key (read from `CCID_FETCH_KEY_<NAME>`).
+        #[arg(long = "fetch-key", required = true)]
+        fetch_keys: Vec<String>,
+        /// A public host key line (`host key-type base64-blob`) the key may connect to.
+        #[arg(long = "known-host", required = true)]
+        known_hosts: Vec<String>,
+        /// The command, after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
     /// Generate owned scheduler adapters from the repository job manifest.
     Render {
         #[arg(long, default_value = ".")]
@@ -474,6 +487,16 @@ fn main() -> ExitCode {
                 Err(error) => Err(error),
             }
         }
+        #[cfg(unix)]
+        Action::StepRun {
+            fetch_keys,
+            known_hosts,
+            command,
+        } => match ccid::job_run::step_run(&fetch_keys, &known_hosts, &command) {
+            // An exec'd command never returns.
+            Ok(code) => return code,
+            Err(error) => Err(error),
+        },
         Action::SourceRevision => {
             println!("{}", ccid::SOURCE_REVISION);
             Ok(())

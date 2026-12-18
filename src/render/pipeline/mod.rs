@@ -1,0 +1,114 @@
+//! The pipeline workflows: delivery (`deliver.yml`, from `.ci/delivery.toml` and `[deliver]`) and, in a later part of this
+//! module, the release (`release.yml`, from `.ci/release.toml`). Both are native Forgejo Actions workflows
+//! that run our own tools (the release tool and the delivery tool) and never the repository's own code in a step that holds a
+//! credential; see `docs/pipeline.md`.
+//!
+//! * `yaml` the workflow as a value and as text; every step carries its role.
+//! * `decl` what is read from the two tool declarations.
+//! * `tools` the one step that finds our tools through the central channel, by digest.
+
+mod decl;
+mod deliver;
+mod tools;
+pub(crate) mod yaml;
+
+use crate::{failure, Result};
+use serde::Deserialize;
+use std::{collections::BTreeMap, path::Path, path::PathBuf};
+use yaml::{Role, Step};
+
+/// The runner label every pipeline job asks for (the tools of the pipeline are Linux binaries; a platform leg names its own).
+pub(crate) const RUNNER: &str = "linux";
+
+/// `[deliver]`: how the delivery job of `.ci/delivery.toml` is rendered. The targets are the file's; what the
+/// repository's declarations cannot say lives here.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Deliver {
+    /// The Actions secret that holds the provider's deploy token. It reaches the delivery step and no other.
+    pub secret: String,
+    /// The product family's private declarations repository, as an `ssh://` URL: where the permit is read.
+    pub permit_repo: String,
+    /// The Actions secrets that hold read-only ssh deploy keys (the model of a job's `fetch_keys`): the permit is
+    /// read with them. Required, and the manifest's top-level `known_hosts` must list the host.
+    pub fetch_keys: Vec<String>,
+    /// Seconds the new version has to answer before it is rolled back (default 120).
+    #[serde(default = "default_deadline")]
+    pub deadline_secs: u64,
+}
+
+fn default_deadline() -> u64 {
+    120
+}
+
+/// An Actions secret name: plain uppercase token, none of the prefixes the forge or ccid own.
+pub(crate) fn secret_name(what: &str, name: &str) -> Result<()> {
+    crate::jobs::validate_fetch_key_name(name).map_err(|error| failure(format!("{what}: {error}")))
+}
+
+/// `ssh://host[:port]/owner/name.git` made of plain characters only (it ends up in a shell word).
+pub(crate) fn ssh_url(what: &str, url: &str) -> Result<()> {
+    let rest = url.strip_prefix("ssh://").unwrap_or("");
+    let plain = !rest.is_empty()
+        && rest.contains('/')
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@:._-/[]".contains(&b))
+        && !rest.contains("..");
+    if plain {
+        Ok(())
+    } else {
+        Err(failure(format!(
+            "{what} must be an ssh:// URL of plain characters, got {url:?}"
+        )))
+    }
+}
+
+/// A word for a shell script, always quoted.
+pub(crate) fn quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+/// The step that finds our tools by digest (see `tools`).
+pub(crate) fn tools_step(names: &[&str], class: &str) -> Step {
+    Step::run("Fetch our tools", Role::Fetch, tools::script(names, class))
+        .env("CCID_FORGE_TOKEN", "${{ github.token }}")
+}
+
+/// The files the pipeline renders: nothing for a repository without `[deliver]` and `[publish]`.
+pub(crate) fn outputs(
+    repo: &Path,
+    parsed: &crate::Manifest,
+    marker: &str,
+) -> Result<BTreeMap<PathBuf, String>> {
+    let mut outputs = BTreeMap::new();
+    let targets = decl::delivery(repo)?;
+    match (&parsed.deliver, targets) {
+        (None, None) => {}
+        (None, Some(_)) => {
+            return Err(failure(format!(
+                "{} exists but the manifest declares no [deliver] table: the delivery job is rendered from both",
+                decl::DELIVERY_FILE
+            )))
+        }
+        (Some(_), None) => {
+            return Err(failure(format!(
+                "[deliver] needs {}: the targets are declared there",
+                decl::DELIVERY_FILE
+            )))
+        }
+        (Some(config), Some(targets)) => {
+            let programs = decl::release(repo)?.ok_or_else(|| {
+                failure(format!(
+                    "[deliver] needs {}: every target names a worker program declared there",
+                    decl::RELEASE_FILE
+                ))
+            })?;
+            outputs.insert(
+                PathBuf::from(deliver::WORKFLOW),
+                deliver::render(marker, config, &parsed.known_hosts, &targets, &programs)?,
+            );
+        }
+    }
+    Ok(outputs)
+}

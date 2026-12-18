@@ -38,6 +38,7 @@ mod job_runtime;
 #[cfg(unix)]
 mod measure_inputs;
 mod native_compile_cache;
+mod pipeline;
 mod prose_cli;
 mod quality_cli;
 #[cfg(unix)]

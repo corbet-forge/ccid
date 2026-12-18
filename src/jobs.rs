@@ -593,7 +593,7 @@ fn plain_token(value: &str, extra: &[u8]) -> bool {
 
 /// A fetch key secret name: plain token rules, uppercase letters, digits and
 /// underscore, without the prefixes ccid or the forges own.
-fn validate_fetch_key_name(name: &str) -> Result<()> {
+pub(crate) fn validate_fetch_key_name(name: &str) -> Result<()> {
     if !plain_token(name, b"")
         || !name
             .bytes()

@@ -1,0 +1,779 @@
+//! The pipeline workflows `ccid render` writes from `.ci/delivery.toml` and `.ci/release.toml`: golden renders, the contract of
+//! the delivery job with the delivery tool, the refusals, and the shell the steps run (the tool fetch, the status summary and
+//! `ccid step-run`) executed for real against fakes.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const GOLDEN: &str = "tests/it/fixtures/pipeline";
+const HOST: &str =
+    "[git.example.test]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+const MANIFEST: &str = r#"schema = 1
+project = "demo"
+known_hosts = ["[git.example.test]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]
+
+[render]
+render_schema = 3
+
+[checks.test]
+kind = "commands"
+commands = [["true"]]
+
+[jobs.verify]
+scheduler = "forgejo"
+checks = ["test"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]
+"#;
+
+const DELIVER: &str = r#"
+[deliver]
+secret = "CLOUDFLARE_DEPLOY_TOKEN"
+permit_repo = "ssh://git@git.example.test:2222/example/declarations.git"
+fetch_keys = ["DECLARATIONS_READ_KEY"]
+"#;
+
+const RELEASE_TOML: &str = r#"schema = 1
+
+[[program]]
+name = "site"
+kind = "worker"
+dir = "apps/site"
+"#;
+
+const DELIVERY_TOML: &str = r#"schema = 1
+
+[[target]]
+name = "site"
+driver = "cloudflare-worker"
+program = "site"
+
+[[target.check]]
+url = "https://site.example.test/"
+expect = 200
+"#;
+
+fn write(root: &Path, relative: &str, content: &str) {
+    let path = root.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+fn repository(manifest: &str, files: &[(&str, &str)]) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), ".ci/ccid.toml", manifest);
+    for (relative, content) in files {
+        write(root.path(), relative, content);
+    }
+    root
+}
+
+/// The delivery repository of the golden: a manifest with `[deliver]`, one worker, one target.
+fn delivering() -> tempfile::TempDir {
+    repository(
+        &format!("{MANIFEST}{DELIVER}"),
+        &[
+            (".ci/release.toml", RELEASE_TOML),
+            (".ci/delivery.toml", DELIVERY_TOML),
+        ],
+    )
+}
+
+fn render(root: &Path, check: bool) -> ccid::Result<ccid::render::Report> {
+    ccid::render::render(root, Path::new(".ci/ccid.toml"), check)
+}
+
+fn read(root: &Path, relative: &str) -> String {
+    fs::read_to_string(root.join(relative)).unwrap()
+}
+
+/// Compare with the golden file, or write it with `CCID_BLESS_PIPELINE_GOLDEN=1`.
+fn golden(name: &str, actual: &str) {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(GOLDEN)
+        .join(name);
+    if std::env::var_os("CCID_BLESS_PIPELINE_GOLDEN").is_some() {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, actual).unwrap();
+    }
+    let expected = fs::read_to_string(&path)
+        .unwrap_or_else(|_| panic!("missing golden {name}: run with CCID_BLESS_PIPELINE_GOLDEN=1"));
+    assert!(
+        expected == actual,
+        "golden {name} differs; review the diff and bless with CCID_BLESS_PIPELINE_GOLDEN=1\n--- actual ---\n{actual}"
+    );
+}
+
+/// The text of one job of a rendered workflow.
+fn job<'a>(workflow: &'a str, id: &str) -> &'a str {
+    let head = format!("\n  {id}:\n");
+    let start = workflow
+        .find(&head)
+        .unwrap_or_else(|| panic!("no job {id} in\n{workflow}"))
+        + 1;
+    let rest = &workflow[start..];
+    let mut offset = 0;
+    let mut end = rest.len();
+    for line in rest.split_inclusive('\n') {
+        // The next job header is a line indented by exactly two spaces.
+        if offset > 0 && line.starts_with("  ") && !line.starts_with("   ") {
+            end = offset;
+            break;
+        }
+        offset += line.len();
+    }
+    &rest[..end]
+}
+
+/// The steps of a job text: (name, role, body).
+fn steps(job: &str) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    let mut role = String::new();
+    for line in job.lines() {
+        if let Some(word) = line.strip_prefix("      # ccid-role: ") {
+            role = word.to_owned();
+        } else if let Some(name) = line.strip_prefix("      - name: ") {
+            out.push((name.to_owned(), role.clone(), String::new()));
+        } else if let Some(last) = out.last_mut() {
+            if line.starts_with("        ") {
+                last.2.push_str(line);
+                last.2.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// The script of a step (its `run: |` block, unindented).
+fn script(workflow: &str, job_id: &str, step_name: &str) -> String {
+    let steps = steps(job(workflow, job_id));
+    let (_, _, body) = steps
+        .iter()
+        .find(|(name, _, _)| name == step_name)
+        .unwrap_or_else(|| panic!("no step {step_name} in {job_id}"));
+    let mut lines = body.lines().skip_while(|line| *line != "        run: |");
+    lines.next().expect("the step has a run block");
+    lines
+        .map(|line| line.strip_prefix("          ").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+#[test]
+fn the_delivery_workflow_is_rendered_as_the_golden_and_checks_clean() {
+    let root = delivering();
+    let report = render(root.path(), false).unwrap();
+    assert!(report
+        .files
+        .contains(&".forgejo/workflows/deliver.yml".into()));
+    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
+    assert!(workflow.starts_with("# Generated by ccid render v1; edit .ci/ccid.toml instead.\n"));
+    golden("deliver.yml", &workflow);
+    // Stable: the check passes and a second render writes the same bytes.
+    render(root.path(), true).unwrap();
+    render(root.path(), false).unwrap();
+    assert_eq!(
+        read(root.path(), ".forgejo/workflows/deliver.yml"),
+        workflow
+    );
+    // A hand edit of the workflow is stale.
+    write(
+        root.path(),
+        ".forgejo/workflows/deliver.yml",
+        &workflow.replace("deliver-site", "deliver-other"),
+    );
+    assert!(render(root.path(), true).is_err());
+}
+
+#[test]
+fn a_repository_without_the_tables_renders_no_pipeline_file() {
+    let root = repository(MANIFEST, &[]);
+    let report = render(root.path(), false).unwrap();
+    assert!(report
+        .files
+        .iter()
+        .all(|file| !file.ends_with("deliver.yml")));
+}
+
+#[test]
+fn the_provider_secret_reaches_the_deliver_step_and_no_other() {
+    let root = delivering();
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
+    let holders: Vec<String> = workflow
+        .lines()
+        .filter(|line| line.contains("secrets."))
+        .map(str::to_owned)
+        .collect();
+    // The deploy token and the read-only fetch key, each once, nowhere else in the file.
+    assert_eq!(holders.len(), 4, "{holders:#?}"); // deliver-site and rollback-site: two secrets each
+    let mut seen = 0;
+    for id in ["build", "release", "deliver-site", "rollback-site"] {
+        for (name, role, body) in steps(job(&workflow, id)) {
+            if body.contains("secrets.") {
+                seen += 1;
+                assert!(
+                    name == "Deliver site" || name == "Roll site back",
+                    "{id}: {name}"
+                );
+                assert_eq!(role, "holder");
+                assert!(
+                    body.contains("CIDD_CLOUDFLARE_TOKEN: ${{ secrets.CLOUDFLARE_DEPLOY_TOKEN }}")
+                );
+            }
+        }
+        // Never at job level.
+        let header: String = job(&workflow, id)
+            .lines()
+            .take_while(|line| *line != "    steps:")
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !header.contains("secrets.") && !header.contains("env:"),
+            "{id}\n{header}"
+        );
+    }
+    assert_eq!(seen, 2);
+    // The repository's code runs in `build` only, which holds no credential at all.
+    for (name, role, body) in steps(job(&workflow, "build")) {
+        if role == "code" {
+            assert!(
+                !body.contains("secrets.") && !body.contains("github.token"),
+                "{name}"
+            );
+            assert!(body.contains("unset \"$name\""), "{name}");
+        }
+    }
+}
+
+#[test]
+fn the_deliver_job_has_no_checkout_runs_no_repository_code_and_never_traces() {
+    let root = delivering();
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
+    for id in ["deliver-site", "rollback-site"] {
+        let text = job(&workflow, id);
+        assert!(
+            !text.contains("git init") && !text.contains("fetch --quiet"),
+            "{id}"
+        );
+        assert!(!text.contains("actions/checkout"), "{id}");
+        assert!(!text.contains("set -x") && !text.contains("xtrace"), "{id}");
+        for (name, role, _) in steps(text) {
+            assert_ne!(role, "code", "{id}: {name}");
+        }
+    }
+    // The workflow as a whole never traces.
+    assert!(!workflow.contains("set -x"));
+}
+
+#[test]
+fn the_deliver_job_declares_fetch_keys_and_known_hosts_and_starts_the_tool_through_step_run() {
+    let root = delivering();
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
+    let text = script(&workflow, "deliver-site", "Deliver site");
+    assert!(text.contains("exec \"$CCID_BIN\" step-run"), "{text}");
+    assert!(text.contains("--fetch-key 'DECLARATIONS_READ_KEY'"));
+    assert!(text.contains(&format!("--known-host '{HOST}'")));
+    assert!(text.contains("\"$CIDD_BIN\" deliver"));
+    let step = &steps(job(&workflow, "deliver-site"))
+        .into_iter()
+        .find(|(name, _, _)| name == "Deliver site")
+        .unwrap()
+        .2;
+    assert!(
+        step.contains("CCID_FETCH_KEY_DECLARATIONS_READ_KEY: ${{ secrets.DECLARATIONS_READ_KEY }}")
+    );
+    assert!(step.contains("CIDD_FORGE_TOKEN: ${{ github.token }}"));
+    // Without a fetch key or a host key there is no delivery job.
+    let no_key = MANIFEST.to_owned() + &DELIVER.replace("[\"DECLARATIONS_READ_KEY\"]", "[]");
+    let root = repository(
+        &no_key,
+        &[
+            (".ci/release.toml", RELEASE_TOML),
+            (".ci/delivery.toml", DELIVERY_TOML),
+        ],
+    );
+    assert!(render(root.path(), false)
+        .unwrap_err()
+        .to_string()
+        .contains("fetch_keys"));
+    let no_hosts =
+        format!("{MANIFEST}{DELIVER}").replace(&format!("known_hosts = [\"{HOST}\"]\n"), "");
+    let root = repository(
+        &no_hosts,
+        &[
+            (".ci/release.toml", RELEASE_TOML),
+            (".ci/delivery.toml", DELIVERY_TOML),
+        ],
+    );
+    assert!(render(root.path(), false)
+        .unwrap_err()
+        .to_string()
+        .contains("known_hosts"));
+}
+
+#[test]
+fn the_sums_come_from_the_build_job_of_this_run_never_from_the_registry() {
+    let root = delivering();
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
+    let text = job(&workflow, "deliver-site");
+    assert!(text.contains("needs: [release]"));
+    assert!(text.contains("uses: actions/download-artifact@v3"));
+    assert!(text.contains("name: release-sums-site"));
+    assert!(text.contains("--expect-sums \"$RUNNER_TEMP/SHA256SUMS\""));
+    assert!(
+        !text.contains("api/packages"),
+        "the registry copy is never the reference"
+    );
+    // The artifact is uploaded by the build job, from the files `worker build` just wrote.
+    let build = job(&workflow, "build");
+    assert!(build.contains("name: release-sums-site") && build.contains("release/site/SHA256SUMS"));
+    // The registry is written by the release job, after the build, from the build's artifact.
+    let release = job(&workflow, "release");
+    assert!(release.contains("needs: [build]") && release.contains("name: release-site"));
+}
+
+#[test]
+fn the_run_id_names_the_attempt_and_the_job_has_a_timeout_and_a_sigterm_grace() {
+    let root = delivering();
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
+    let text = script(&workflow, "deliver-site", "Deliver site");
+    assert!(
+        text.contains("--run \"${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}\""),
+        "{text}"
+    );
+    // Deadline 120 s: the job may take 420 s (7 minutes); the backstop sends SIGTERM at 360 s and SIGKILL 30 s later.
+    assert!(job(&workflow, "deliver-site").contains("    timeout-minutes: 7\n"));
+    assert!(
+        text.contains("timeout --signal=TERM --kill-after=30 360 \"$CIDD_BIN\""),
+        "{text}"
+    );
+    assert!(text.contains("--deadline-secs 120"));
+    // A longer deadline moves all three.
+    let longer = format!("{MANIFEST}{DELIVER}deadline_secs = 600\n");
+    let root = repository(
+        &longer,
+        &[
+            (".ci/release.toml", RELEASE_TOML),
+            (".ci/delivery.toml", DELIVERY_TOML),
+        ],
+    );
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
+    assert!(job(&workflow, "deliver-site").contains("    timeout-minutes: 15\n"));
+    assert!(script(&workflow, "deliver-site", "Deliver site")
+        .contains("timeout --signal=TERM --kill-after=30 840 "));
+}
+
+#[test]
+fn deliveries_are_serialised_per_target_and_run_on_main_only() {
+    let root = delivering();
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
+    for id in ["deliver-site", "rollback-site"] {
+        assert!(
+            job(&workflow, id).contains(
+                "concurrency:\n      group: deliver-site\n      cancel-in-progress: false\n"
+            ),
+            "{id}"
+        );
+    }
+    for id in ["build", "release", "deliver-site"] {
+        assert!(
+            job(&workflow, id).contains(
+                "if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
+            ),
+            "{id}"
+        );
+    }
+    let rollback = job(&workflow, "rollback-site");
+    assert!(rollback.contains("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.target == 'site'"));
+    assert!(rollback.contains("ROLLBACK_VERSION: ${{ inputs.version }}"));
+    let text = script(&workflow, "rollback-site", "Roll site back");
+    assert!(
+        text.contains("rollback --forge") && text.contains("--to-version \"$ROLLBACK_VERSION\""),
+        "{text}"
+    );
+    assert!(!text.contains("--expect-sums"));
+}
+
+#[test]
+fn the_delivery_tables_are_refused_where_they_cannot_work() {
+    let files = [
+        (".ci/release.toml", RELEASE_TOML),
+        (".ci/delivery.toml", DELIVERY_TOML),
+    ];
+    // The delivery declaration without the table, and the table without the declaration.
+    let error = render(repository(MANIFEST, &files).path(), false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no [deliver] table"), "{error}");
+    let error = render(
+        repository(
+            &format!("{MANIFEST}{DELIVER}"),
+            &[(".ci/release.toml", RELEASE_TOML)],
+        )
+        .path(),
+        false,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains(".ci/delivery.toml"), "{error}");
+    // Not at render_schema 1.
+    let pinned = format!("{MANIFEST}{DELIVER}").replace(
+        "render_schema = 3",
+        "tool_revision = \"1234567890abcdef1234567890abcdef12345678\"",
+    );
+    let error = render(repository(&pinned, &files).path(), false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("render_schema = 2 or 3"), "{error}");
+    // A target must deliver a worker program of .ci/release.toml.
+    for (release, expected) in [
+        (RELEASE_TOML.replace("worker", "binary"), "not a worker"),
+        (
+            RELEASE_TOML.replace("\"site\"", "\"other\""),
+            "does not declare",
+        ),
+    ] {
+        let root = repository(
+            &format!("{MANIFEST}{DELIVER}"),
+            &[
+                (".ci/release.toml", &release),
+                (".ci/delivery.toml", DELIVERY_TOML),
+            ],
+        );
+        let error = render(root.path(), false).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+    // The settings the workflow embeds are validated.
+    for (from, to, expected) in [
+        ("CLOUDFLARE_DEPLOY_TOKEN", "github_token", "secret"),
+        ("CLOUDFLARE_DEPLOY_TOKEN", "FORGEJO_TOKEN", "reserved"),
+        (
+            "ssh://git@git.example.test:2222/example/declarations.git",
+            "https://x.example/y.git",
+            "ssh://",
+        ),
+        (
+            "ssh://git@git.example.test:2222/example/declarations.git",
+            "ssh://x/y'; rm -rf ~ #",
+            "plain characters",
+        ),
+    ] {
+        let manifest = format!("{MANIFEST}{DELIVER}").replace(from, to);
+        let root = repository(&manifest, &files);
+        let error = render(root.path(), false).unwrap_err().to_string();
+        assert!(error.contains(expected), "{from} -> {to}: {error}");
+    }
+    let manifest = format!("{MANIFEST}{DELIVER}deadline_secs = 5\n");
+    assert!(render(repository(&manifest, &files).path(), false)
+        .unwrap_err()
+        .to_string()
+        .contains("deadline_secs"));
+}
+
+#[test]
+fn the_ccid_toml_stays_the_only_other_input_and_a_changed_target_changes_the_workflow() {
+    let root = delivering();
+    render(root.path(), false).unwrap();
+    // Declaring a second target changes the workflow: the check fails until the next render.
+    write(
+        root.path(),
+        ".ci/delivery.toml",
+        &format!(
+            "{DELIVERY_TOML}\n[[target]]\nname = \"docs\"\ndriver = \"cloudflare-worker\"\nprogram = \"site\"\n[[target.check]]\nurl = \"https://docs.example.test/\"\nexpect = 200\n"
+        ),
+    );
+    assert!(render(root.path(), true).is_err());
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
+    // One program, built once, delivered to two targets.
+    assert_eq!(workflow.matches("      - name: Build site\n").count(), 1);
+    assert!(workflow.contains("  deliver-docs:\n") && workflow.contains("  rollback-docs:\n"));
+    render(root.path(), true).unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The shell of the steps, run for real.
+
+fn bash(script: &str, dir: &Path, envs: &[(&str, &str)]) -> std::process::Output {
+    let mut command = Command::new("bash");
+    command
+        .args(["-ec", script])
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap())
+        .env("HOME", dir);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().unwrap()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[cfg(unix)]
+fn executable(path: &Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn the_tools_step_fetches_a_channel_member_by_digest_and_refuses_a_binary_that_does_not_match() {
+    let root = delivering();
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
+    let tools = script(&workflow, "deliver-site", "Fetch our tools");
+    let work = tempfile::tempdir().unwrap();
+    let packages = work.path().join("packages");
+    let binary = "#!/bin/sh\necho cidd\n";
+    // `cidd` is a member of the channel; ccid is its own release. Both are served from a package base by revision.
+    let revision = "1111111111111111111111111111111111111111";
+    let ccid_revision = "2222222222222222222222222222222222222222";
+    let triple = "x86_64-unknown-linux-gnu";
+    for (name, rev, body) in [
+        ("cidd", revision, binary),
+        ("ccid", ccid_revision, "#!/bin/sh\necho ccid\n"),
+    ] {
+        let path = packages
+            .join(name)
+            .join(rev)
+            .join(format!("{name}-{triple}"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, body).unwrap();
+    }
+    let channel = serde_json::json!({
+        "default": {"revision": ccid_revision, "sha256": sha256(b"#!/bin/sh\necho ccid\n")},
+        "classes": {},
+        "tools": {"cidd": {"default": {"revision": revision, "sha256": sha256(binary.as_bytes())}}}
+    });
+    let channel_path = work.path().join("channel.json");
+    fs::write(&channel_path, channel.to_string()).unwrap();
+    let github_env = work.path().join("env");
+    let temp = work.path().join("temp");
+    fs::create_dir_all(&temp).unwrap();
+    let envs = |tool: &str| {
+        vec![
+            (
+                "CCID_FORGE_TOKEN".to_owned(),
+                "not-used-by-file-urls".to_owned(),
+            ),
+            (
+                "CCID_CHANNEL_URL".to_owned(),
+                format!("file://{}", channel_path.display()),
+            ),
+            (
+                "CCID_TOOL_ROOT".to_owned(),
+                work.path().join("root").display().to_string(),
+            ),
+            (
+                "CCID_TOOL_URL".to_owned(),
+                format!("file://{}", packages.join("ccid").display()),
+            ),
+            (
+                "CIDD_TOOL_URL".to_owned(),
+                format!("file://{}", packages.join(tool).display()),
+            ),
+            ("GITHUB_ENV".to_owned(), github_env.display().to_string()),
+            ("RUNNER_TEMP".to_owned(), temp.display().to_string()),
+            (
+                "XDG_CACHE_HOME".to_owned(),
+                work.path().join("cache").display().to_string(),
+            ),
+        ]
+    };
+    let run = |tool: &str| {
+        let owned = envs(tool);
+        let borrowed: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        bash(&tools, work.path(), &borrowed)
+    };
+    let output = run("cidd");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let exported = fs::read_to_string(&github_env).unwrap();
+    assert!(
+        exported.contains("CCID_BIN=") && exported.contains("CIDD_BIN="),
+        "{exported}"
+    );
+    assert!(exported.contains(&format!(
+        "CIDR_CHANNEL_FILE={}",
+        temp.join("ccid-channel.json").display()
+    )));
+    let cidd = exported
+        .lines()
+        .find_map(|line| line.strip_prefix("CIDD_BIN="))
+        .unwrap();
+    assert!(
+        cidd.contains(&format!("/cidd/{revision}/{triple}/cidd")),
+        "{cidd}"
+    );
+    assert_eq!(fs::read_to_string(cidd).unwrap(), binary);
+    // A binary that no longer matches the channel's digest is refused on the next run, before anything runs.
+    fs::remove_file(cidd).unwrap();
+    executable(Path::new(cidd), "#!/bin/sh\necho evil\n");
+    let output = run("cidd");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("refusing to run it"));
+    // A channel without an entry for a requested tool selects nothing.
+    let channel = serde_json::json!({"default": {"revision": ccid_revision, "sha256": sha256(b"#!/bin/sh\necho ccid\n")}});
+    fs::write(&channel_path, channel.to_string()).unwrap();
+    fs::remove_file(work.path().join("cache/ccid-channel/last-good.json")).unwrap();
+    let output = run("cidd");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no cidd release is selected"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pending_delivery_status_is_shown_in_the_run_summary() {
+    let root = delivering();
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
+    let text = script(&workflow, "deliver-site", "Show the delivery status");
+    let work = tempfile::tempdir().unwrap();
+    // A forge that answers the statuses of the commit, newest first, with other contexts around ours.
+    executable(
+        &work.path().join("bin/curl"),
+        "#!/bin/sh\ncat <<'EOF'\n[{\"context\":\"ci/verify\",\"status\":\"success\",\"description\":\"ok\"},{\"context\":\"delivery/site\",\"status\":\"pending\",\"description\":\"awaiting the permit\"},{\"context\":\"delivery/site\",\"status\":\"pending\",\"description\":\"older\"}]\nEOF\n",
+    );
+    let summary = work.path().join("summary.md");
+    let path = format!(
+        "{}:{}",
+        work.path().join("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    let envs = [
+        ("PATH", path.as_str()),
+        ("CCID_FORGE_TOKEN", "t"),
+        ("GITHUB_SERVER_URL", "https://forge.example"),
+        ("GITHUB_REPOSITORY", "o/r"),
+        ("GITHUB_SHA", "abc"),
+        ("GITHUB_STEP_SUMMARY", summary.to_str().unwrap()),
+    ];
+    let mut command = Command::new("bash");
+    command
+        .args(["-ec", &text])
+        .env_clear()
+        .current_dir(work.path());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "delivery/site pending: awaiting the permit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&summary).unwrap(),
+        "### delivery/site\n\npending: awaiting the permit\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn step_run_gives_the_command_the_ssh_command_and_none_of_the_key_material() {
+    use base64::Engine;
+    let work = tempfile::tempdir().unwrap();
+    let key = base64::engine::general_purpose::STANDARD.encode("PRIVATE KEY BYTES");
+    let binary = env!("CARGO_BIN_EXE_ccid");
+    let run = |extra: &[(&str, &str)], arguments: &[&str]| {
+        let mut command = Command::new(binary);
+        command
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap())
+            .env("RUNNER_TEMP", work.path())
+            .env("CCID_FETCH_KEY_READ_KEY", &key)
+            .args(["step-run"])
+            .args(arguments);
+        for (name, value) in extra {
+            command.env(name, value);
+        }
+        command.output().unwrap()
+    };
+    let arguments = [
+        "--fetch-key",
+        "READ_KEY",
+        "--known-host",
+        HOST,
+        "--",
+        "sh",
+        "-c",
+        "echo \"$GIT_SSH_COMMAND\"; env | grep -c CCID_FETCH_KEY || true",
+    ];
+    let output = run(&[], &arguments);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout.lines();
+    let ssh = lines.next().unwrap();
+    assert!(
+        ssh.contains("StrictHostKeyChecking=yes") && ssh.contains("IdentitiesOnly=yes"),
+        "{ssh}"
+    );
+    assert_eq!(
+        lines.next(),
+        Some("0"),
+        "no CCID_FETCH_KEY_* reaches the command"
+    );
+    // The key file holds the decoded key (0600), the host keys are exactly the given line.
+    let key_path = ssh.split(" -i '").nth(1).unwrap().trim_end_matches('\'');
+    assert_eq!(fs::read_to_string(key_path).unwrap(), "PRIVATE KEY BYTES");
+    let known = ssh
+        .split("UserKnownHostsFile='")
+        .nth(1)
+        .unwrap()
+        .split('\'')
+        .next()
+        .unwrap();
+    assert_eq!(fs::read_to_string(known).unwrap(), format!("{HOST}\n"));
+    // The exit code is the command's own.
+    let mut failing = arguments.to_vec();
+    *failing.last_mut().unwrap() = "exit 7";
+    assert_eq!(run(&[], &failing).status.code(), Some(7));
+    // Refusals: a secret that is not there, an ssh command already set, a host line that is not one.
+    let output = run(&[("CCID_FETCH_KEY_READ_KEY", "")], &arguments);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("CCID_FETCH_KEY_READ_KEY is missing or empty"));
+    let output = run(&[("GIT_SSH_COMMAND", "ssh -i /elsewhere")], &arguments);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("already set"));
+    let mut bad = arguments.to_vec();
+    bad[3] = "not a host key line";
+    assert!(!run(&[], &bad).status.success());
+}

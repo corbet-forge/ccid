@@ -140,6 +140,11 @@ A manifest with a `[release]` table (`render_schema = 3`) gets `.forgejo/workflo
 job, the platform legs and the promotion in one run, ordered by `needs`. The jobs are planned from the table,
 never declared. See [release.md](release.md).
 
+## Release and delivery workflows
+
+`.ci/delivery.toml` (with `[deliver]`) renders `.forgejo/workflows/deliver.yml`: the delivery of Worker programs as jobs of
+the repository's pipeline, no checkout in the deliver job and the provider token in one step. See [pipeline.md](pipeline.md).
+
 ## Forgejo Actions
 
 A job with `scheduler = "forgejo"` renders to a native Forgejo Actions workflow,

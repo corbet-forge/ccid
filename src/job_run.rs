@@ -889,15 +889,33 @@ fn prepare_fetch_keys(
     temp_base: &Path,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<String>> {
-    use base64::Engine;
-    use std::os::unix::fs::PermissionsExt;
     if plan.fetch_keys.is_empty() {
         return Ok(None);
     }
-    if plan.known_hosts.is_empty() {
+    prepare_keys(
+        &format!("Job {}", plan.job),
+        &plan.fetch_keys,
+        &plan.known_hosts,
+        temp_base,
+        lookup,
+    )
+    .map(Some)
+}
+
+/// The body of [`prepare_fetch_keys`] for any caller that names its keys and host keys itself (`label` opens the
+/// error messages: "Job verify", "step-run").
+fn prepare_keys(
+    label: &str,
+    fetch_keys: &[String],
+    known_hosts_lines: &[String],
+    temp_base: &Path,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<String> {
+    use base64::Engine;
+    use std::os::unix::fs::PermissionsExt;
+    if known_hosts_lines.is_empty() {
         return Err(failure(format!(
-            "Job {} declares fetch_keys but the manifest has no known_hosts",
-            plan.job
+            "{label} declares fetch_keys but the manifest has no known_hosts"
         )));
     }
     fs::create_dir_all(temp_base).map_err(|error| {
@@ -913,21 +931,20 @@ fn prepare_fetch_keys(
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
     let known_hosts = dir.path().join("known_hosts");
     let mut text = String::new();
-    for line in &plan.known_hosts {
+    for line in known_hosts_lines {
         text.push_str(line);
         text.push('\n');
     }
     write_private_file(&known_hosts, text.as_bytes())?;
     let mut keys = Vec::new();
-    for name in &plan.fetch_keys {
+    for name in fetch_keys {
         let variable = format!("CCID_FETCH_KEY_{name}");
         let encoded = lookup(&variable)
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
             .ok_or_else(|| {
                 failure(format!(
-                    "Job {} declares fetch key secret {name}, but {variable} is missing or empty",
-                    plan.job
+                    "{label} declares fetch key secret {name}, but {variable} is missing or empty"
                 ))
             })?;
         let compact: String = encoded
@@ -953,7 +970,47 @@ fn prepare_fetch_keys(
         command.push_str(&format!(" -i {}", shell_quote_path(key)));
     }
     let _ = dir.keep();
-    Ok(Some(command))
+    Ok(command)
+}
+
+/// `ccid step-run`: run ONE command of a pipeline step with the read-only fetch keys prepared, as `job-run` prepares them for
+/// a job, but with no checkout and no manifest: the command is exec'd with `GIT_SSH_COMMAND` set to use only those keys and
+/// the given host keys (never accepted on first use), and with every `CCID_FETCH_KEY_*` variable removed from its environment,
+/// so the key files are all the command can reach. The command is the process afterwards (exec), so it receives the
+/// runner's signals itself.
+pub fn step_run(
+    fetch_keys: &[String],
+    known_hosts: &[String],
+    command: &[String],
+) -> Result<ExitCode> {
+    use std::os::unix::process::CommandExt;
+    let Some((program, arguments)) = command.split_first() else {
+        return Err(failure("step-run needs a command after --"));
+    };
+    if fetch_keys.is_empty() {
+        return Err(failure("step-run needs at least one --fetch-key"));
+    }
+    for name in fetch_keys {
+        jobs::validate_fetch_key_name(name)?;
+    }
+    jobs::validate_known_hosts(known_hosts)?;
+    if std::env::var_os("GIT_SSH_COMMAND").is_some_and(|value| !value.is_empty()) {
+        return Err(failure(
+            "GIT_SSH_COMMAND is already set; refusing to override it for step-run",
+        ));
+    }
+    let ssh = prepare_keys(
+        "step-run",
+        fetch_keys,
+        known_hosts,
+        &fetch_key_temp_base(),
+        &|name| std::env::var(name).ok(),
+    )?;
+    let mut run = Command::new(program);
+    run.args(arguments).env("GIT_SSH_COMMAND", ssh);
+    remove_fetch_key_variables(&mut run, &BTreeMap::new());
+    let error = run.exec();
+    Err(failure(format!("cannot start {program}: {error}")))
 }
 
 /// Prepare the job's declared fetch keys once: refuse a pre-set `GIT_SSH_COMMAND`

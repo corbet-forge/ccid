@@ -247,6 +247,9 @@ struct Manifest {
     /// The release flow (`render_schema = 3`): `ccid release` and the rendered `release.yml`.
     #[serde(default)]
     release: Option<release::Releases>,
+    /// The delivery job of `.ci/delivery.toml` (`render_schema` 2 and 3): `.forgejo/workflows/deliver.yml`. An older ccid refuses the key.
+    #[serde(default)]
+    deliver: Option<render::pipeline::Deliver>,
     /// First-party branch and revision rules checked by `ccid first-party`.
     #[serde(default)]
     #[allow(dead_code)]

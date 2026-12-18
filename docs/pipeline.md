@@ -1,0 +1,102 @@
+# Release and delivery as jobs of the repository's pipeline
+
+A repository that declares its releases in `.ci/release.toml` (the release tool) and its deliveries in `.ci/delivery.toml`
+(the delivery tool) gets native Forgejo Actions workflows for them, rendered by `ccid render` like every other CI file
+(`render_schema` 2 or 3). There is no delivery host, no service unit and no second mode: the job runs where the
+repository's other jobs run.
+
+| Declaration | Table in `.ci/ccid.toml` | Workflow | Tool |
+|---|---|---|---|
+| `.ci/delivery.toml` (targets) and `.ci/release.toml` (the worker programs they deliver) | `[deliver]` | `.forgejo/workflows/deliver.yml` | the delivery tool, through `ccid step-run` |
+
+Neither table, nor either declaration file, changes anything for a repository that does not use them. A repository
+that has `.ci/delivery.toml` but no `[deliver]` (or the other way round) is refused, so a delivery is never silently
+missing.
+
+## Delivery: `[deliver]`
+
+```toml
+known_hosts = ["[git.example.test]:2222 ssh-ed25519 AAAA..."]   # top level, as for fetch_keys
+
+[deliver]
+secret      = "PROVIDER_DEPLOY_TOKEN"                            # the Actions secret that holds the provider's deploy token
+permit_repo = "ssh://git@git.example.test:2222/owner/declarations.git"
+fetch_keys  = ["DECLARATIONS_READ_KEY"]                          # read-only deploy key of that repository (an Actions secret)
+deadline_secs = 120                                              # optional, 10 to 3600, default 120
+```
+
+The targets are the file's: every `[[target]]` of `.ci/delivery.toml` must use the `cloudflare-worker` driver and name a
+`kind = "worker"` program of `.ci/release.toml`.
+
+### The jobs
+
+```text
+push to main:   build (no credential) -> release (job token) -> deliver-<target> (the one job with the provider token)
+dispatch:       rollback-<target>   (inputs: target, version)
+```
+
+| Job | Runs | Holds |
+|---|---|---|
+| `build` | the repository's code: the release tool's `worker build`, per program, in a step that has no credential in its environment; hands the files and their `SHA256SUMS` over as artifacts of the run | the job token only in the steps that fetch the tools and the source |
+| `release` | our own tool: `worker publish` to the forge's generic package registry (it checks the sums first) | the job token |
+| `deliver-<target>` | our own tool: `deliver`, with no checkout. The sums are the artifact of the `build` job of THIS run, never the registry's copy (the tool requires the two to be byte-identical, which proves nothing if both come from the registry) | the provider token and the fetch key, in the one `Deliver <target>` step |
+| `rollback-<target>` | our own tool: `rollback --to-version`, on a dispatch on `main` | as `deliver` |
+
+Every job runs on the `linux` label. `build`, `release` and `deliver-<target>` run on a push to `main` only; the
+`deliver-<target>` of a newer push waits for the one running (`concurrency: deliver-<target>`, no cancel) and then ends
+"superseded" through the tool's own comparison with the live version.
+
+### Starting the delivery tool: `ccid step-run`
+
+The delivery tool reads the permit from a private repository over ssh and needs `GIT_SSH_COMMAND` for that, which
+`ccid job-run` prepares from `fetch_keys`. The deliver job has no checkout and no manifest, so `job-run` (which fetches
+the commit and plans a declared job) does not fit; `ccid step-run` is the same preparation without them:
+
+```sh
+exec "$CCID_BIN" step-run --fetch-key DECLARATIONS_READ_KEY --known-host '<host key line>' \
+  -- timeout --signal=TERM --kill-after=30 360 "$CIDD_BIN" deliver ...
+```
+
+It decodes `CCID_FETCH_KEY_<NAME>` into a 0600 file in a 0700 directory, writes the host key lines (never accepted on first
+use), sets `GIT_SSH_COMMAND` to use only those, removes every `CCID_FETCH_KEY_*` variable from the command's environment
+and execs the command (it is the process afterwards and receives the runner's signals itself). It refuses a pre-set
+`GIT_SSH_COMMAND`, a missing secret and a malformed host key line.
+
+### Timeout and signals
+
+The job's `timeout-minutes` is the delivery deadline plus 300 s, rounded up to whole minutes (7 for the default 120 s).
+Inside it `timeout` is a backstop: SIGTERM at the deadline plus 240 s, SIGKILL 30 s later, so the runner never kills the
+tool first (a hard kill between promote and the end of verification would leave the new version live and unverified).
+The tool's own deadline bounds the wait for the new version.
+
+### A delivery that waits
+
+`not_permitted` and `not_activated` end the tool with exit 0 and a pending commit status `delivery/<target>`
+(`awaiting the permit`, `awaiting first activation`). The job stays green, so the last step of each delivery job, `Show the
+delivery status`, reads the commit's statuses and prints that description into the log and the run summary.
+
+### Assumptions about the runner and the forge
+
+| Assumption | Where it matters |
+|---|---|
+| `actions/upload-artifact@v3` and `actions/download-artifact@v3` resolve on the runner | passing the files and the sums between jobs |
+| `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` are set (the step fails loudly otherwise, so a journal name is never reused) | the tool's `--run`: unique per attempt |
+| the job token may write commit statuses and generic packages of the organisation, and read the repository (the jobs say so in `permissions:`) | status, journal, release files |
+| `CCID_CHANNEL_URL`, `CCID_TOOL_ROOT` and, per tool, `CIDR_TOOL_URL` / `CIDD_TOOL_URL` (the package base of that tool's releases) | the tools step |
+
+### The tools step
+
+Every job starts with `Fetch our tools`, the logic of the check shim for more than one tool: the channel file names a
+revision and a sha256 per runner class, the binary is fetched by that digest into the runner's tool root and its digest
+is checked on every run. `ccid` is the channel's own release (`default`, `classes`); any other tool is a member of the
+channel, `tools.<name>`, with the same `default` and `classes`:
+
+```json
+{ "default": {...}, "classes": {...},
+  "tools": { "cidr": { "default": { "revision": "<40 hex>", "sha256": "<64 hex>" }, "classes": {} },
+             "cidd": { "default": {...} } } }
+```
+
+A tool's own variables (`CIDR_TOOL_ROOT`, `CIDR_TOOL_URL`, `CIDR_CHANNEL_URL`, and the same for `CIDD_`) win over the
+`CCID_*` names the runner already provides; the `CCID_*` names are read for one release cycle more. The step exports
+`CCID_BIN`, `CIDR_BIN`, `CIDD_BIN` and `CIDR_CHANNEL_FILE`.
