@@ -10,6 +10,10 @@
   `job-run` does for `fetch_keys` (`GIT_SSH_COMMAND`, key files, `CCID_FETCH_KEY_*` removed) for one command, with no
   checkout and no manifest. The channel may carry other tools as members (`tools.<name>`). `.ci/release.toml` and
   `.ci/delivery.toml` are data files of the `render_schema = 3` surface. See `docs/pipeline.md`.
+- `ccid render` and `render --check` refuse a CACHED check that needs the ssh fetch of a job that declares `fetch_keys` (a cached
+  check runs with only its declared environment and never gets `GIT_SSH_COMMAND`), naming the check and the ways out
+  (`cache = false`, or `GIT_SSH_COMMAND` in `cache_env`), instead of failing at run time with "Host key verification failed".
+  See `docs/rendering.md` for what is and is not detected.
 - `[deliver]` takes an optional `package_secret`: the Actions secret of a token that can write generic packages, which the job
   token cannot (the forge answers 401). It replaces the job token in the steps that publish the release files and run the
   delivery tool. `docs/pipeline.md` says what the isolation rule is and is not (a branch can replace the workflow file).

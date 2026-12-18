@@ -63,6 +63,25 @@ See "Read-only fetch keys and known_hosts" below. The other thing a job may name
 `fetch_tokens` (next section). A credential for any other purpose (a release or publish token) belongs to the
 pipeline workflows of [pipeline.md](pipeline.md), never to a job; ccid never distributes tokens.
 
+### A cached check never gets the fetch environment
+
+`fetch_keys` give the job's own command `GIT_SSH_COMMAND` (the key files and the pinned host keys). A cached check runs with
+only its declared environment (`cache_env`, plus the variables every check is keyed on), because a result keyed on the ambient
+run state could not be shared; so a cached check that fetches over ssh fails at run time with "Host key verification failed",
+while an uncached check of the same job fetches the same revision fine. `ccid render` and `ccid render --check` refuse it
+instead: `check X is cached but uses ssh (...): job J declares fetch_keys ...`. The ways out are `cache = false` (or
+`cache_pure = false`) on the check, or `cache_env = ["GIT_SSH_COMMAND"]`, which passes the variable but keys the check on a
+value that changes every run (the key files live in a fresh directory), so it never hits. Declaring the fetch itself as an input
+of a check, so that the environment is passed and the fetched revision enters the verdict key, does not exist today; the nearest
+thing is `siblings` for a repository the job can read (the runner stages it with the job token, and
+`CCID_SIBLINGS_REVISIONS` goes into `cache_env`).
+
+What is detected: a command of the check, or a repository script it names (one level), that names an ssh URL, an scp-style git
+address, `GIT_SSH_COMMAND`, `ssh`/`scp`/`sftp`, or a `git fetch`, `clone`, `ls-remote` or `submodule`; and for a `cargo` check a
+`Cargo.lock` that names a `git+ssh://` dependency. What is not: a fetch a tool makes itself from another lock (npm, pip, go,
+submodules), a script reached through another script, an address built from the environment or a file the check reads, and ssh
+configured on the runner. Those still fail at run time.
+
 ### Registry read tokens: `fetch_tokens`
 
 A Forgejo job that reads a private crate from the forge's cargo registry names the registry:

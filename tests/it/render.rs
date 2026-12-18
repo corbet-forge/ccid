@@ -1189,3 +1189,34 @@ fn forgejo_fetch_tokens_render_the_registry_secret_only_for_the_declaring_job() 
         .to_string()
         .contains("fetch_tokens requires render_schema"));
 }
+
+#[test]
+fn a_cached_check_that_needs_the_jobs_ssh_fetch_is_refused_by_render_and_check() {
+    let hosts = "[git.example.test]:2222 ssh-rsa c3NoLXJzYSB0ZXN0";
+    let with = |check: &str| {
+        forgejo_manifest("fetch_keys=['READ_KEY']\n")
+            .replace(&format!("tool_revision='{PIN}'"), "render_schema=2")
+            .replace(
+                "project='fixture'\n",
+                &format!("project='fixture'\nknown_hosts = [\"{hosts}\"]\n"),
+            )
+            .replace(
+                "[checks.test]\nkind='commands'\ncommands=[['true']]\n",
+                &format!("[checks.test]\n{check}\n"),
+            )
+    };
+    // The check names an ssh fetch and is cached by default: both commands refuse, naming the check and the way out.
+    let fetching = "kind='commands'\ncommands=[['git','fetch','ssh://git@git.example.test:2222/o/sibling.git']]";
+    let root = forgejo_repository(&with(fetching));
+    for check in [false, true] {
+        let error = render(root.path(), check).unwrap_err().to_string();
+        assert!(
+            error.contains("check test is cached but uses ssh") && error.contains("job verify"),
+            "{error}"
+        );
+    }
+    // Uncached: rendered, and the check passes.
+    let uncached = forgejo_repository(&with(&format!("{fetching}\ncache=false")));
+    render(uncached.path(), false).unwrap();
+    render(uncached.path(), true).unwrap();
+}

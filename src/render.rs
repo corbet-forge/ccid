@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod cached_fetch;
 pub mod pipeline;
 mod release;
 mod retired;
@@ -419,6 +420,8 @@ fn render_outputs(
         // Forgejo jobs get a native workflow below; Argo jobs are dispatched from the inventory.
         inventory.jobs.insert(name.clone(), plan);
     }
+    // A cached check never gets the job's ssh fetch environment: refuse it here, not at run time.
+    cached_fetch::refuse(repo, &parsed.checks, &inventory.jobs)?;
     if central
         && inventory.jobs.values().any(|plan| {
             plan.scheduler != jobs::Scheduler::Forgejo && plan.scheduler != jobs::Scheduler::Remote
