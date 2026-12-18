@@ -20,8 +20,11 @@ same repository, receives the repository's secrets, and the forge cannot scope a
 runners are host runners, with no isolation between jobs. So the keys live where a branch cannot reach them: in a HOST UNIT on the
 build host that holds them as systemd credentials. A job can only START the unit (the runner account may start exactly its
 templates, for a 40-hex instance), and the unit checks every gate again from its own fetch: the commit is signed by an allowed key
-and is on main, the CI statuses are green, the release record's hashes hold. The workflows therefore do everything up to the built,
-recorded release with the JOB TOKEN alone, and their LAST job only hands a request to the unit:
+and is on main, the CI statuses are green, the release record's hashes hold. The host side is a PAIR of units: a build unit without
+any credential, which checks the commit itself (signed by an allowed key, on main, CI green) and only then runs the repository's
+build into a spool only it can write, and a unit that holds the keys, checks the same gates again from its own fetch, never runs
+repository code, and publishes or delivers. The workflow's own builds are CI checks and never the source of what goes out; their
+LAST job holds no key and only hands a request to the units:
 
 | | Job | Starts | Request file (in `$CCID_RELEASE_REQUEST_DIR` or `$HOME/requests/release`; `$CCID_DELIVERY_REQUEST_DIR` or `$HOME/requests/delivery`) |
 |---|---|---|---|
@@ -45,16 +48,16 @@ and re-derives or verifies each one:
 
 | Claim | Verified or re-derived from |
 |---|---|
-| the repository | the release the unit fetches: it reads the repository's own forge release by the commit, never the repository named in a request file it did not check |
+| the repository | the repository the unit fetches the commit from, read from the forge: never the repository named in a request file it did not check |
 | the commit | the commit's signature (an allowed key) and that it is main's head or an ancestor of it, read from the forge |
 | the target | the permit of the product family, which names the targets, their accounts and Workers; a target the permit does not name is refused |
-| the bundle | the release's `SHA256SUMS` and `release.json`, hash by hash, before anything is unpacked |
+| the bundle | what the build unit built from the verified commit into its spool: `SHA256SUMS` and `release.json`, hash by hash, before anything is unpacked (never a bundle a workflow run made) |
 | the CI status and the version to roll back to | the commit statuses of the forge; a rollback version only from the versions the Worker holds |
 | the run id | used only to name the journal; a repeated one is refused, never overwritten |
 
-The unit never builds: it holds the provider's token and the product's build code (and its dependencies' build scripts) must never
-run beside it. The `release` job of the delivery workflow builds nothing with a credential either; it only publishes what the
-credential-free `build` job made.
+The unit that holds the provider's token never builds: the product's build code (and its dependencies' build scripts) must never
+run beside a credential. The build unit has none. The delivery workflow's `build` job is a CI check: it holds no credential and
+nothing it makes goes out.
 
 ## Delivery: `[deliver]`
 
@@ -62,28 +65,35 @@ credential-free `build` job made.
 [deliver]
 unit = "delivery"        # optional: the template of the host unit that holds the provider's token
 start = "systemctl"      # optional: the command that starts it
-destination = "release"  # optional: where the release job puts the bundle: "release" (a forge release of this repository) or "package"
+destination = "unit"     # optional: where what is delivered comes from; "unit" (the default) is the host units' own build
 ```
 
 The targets are the file's: every `[[target]]` of `.ci/delivery.toml` must use the `cloudflare-worker` driver and name a
 `kind = "worker"` program of `.ci/release.toml`.
 
 ```text
-push to main:   build (no credential) -> release (job token) -> deliver-<target> (starts the unit)
-dispatch:       rollback-<target>                                (starts the unit with the rollback request)
+push to main:   build (the check, no credential) -> deliver-<target> (starts the unit)
+dispatch:       rollback-<target>                   (starts the unit with the rollback request)
 ```
 
-* `build` runs the repository's code (the release tool's `worker build`) in a job that holds no credential and hands the bundle,
-  `release.json` and `SHA256SUMS` over as artifacts of the run.
-* `release` puts those files where the unit can fetch them with nothing but the forge: as ASSETS of a forge release of this
-  repository, written with the job token (it can write releases and assets; it cannot write generic packages, see below). It runs
-  `cidr worker publish ... --to-release --repo <this repository>`: **`--to-release` is the flag the release tool does not have yet**
-  (its `worker publish` writes to the generic package registry today; `destination = "package"` renders that older form, which the
-  job token cannot complete on the tested forge). The job goes with the tool's change of destination.
-* `deliver-<target>` and `rollback-<target>` hold nothing and run on `linux`: one `handoff` step, after the release exists. The
-  unit fetches the release's assets, verifies them (the contract above), reads the permit from the product family's private
-  declarations repository with its own read key, runs the delivery tool with the provider's token, and sets the commit status
-  `delivery/<target>` (`pending` with `awaiting the permit` or `awaiting first activation` when the permit says so).
+* `build` runs the repository's code (the release tool's `worker build`) in a job that holds no credential. It is the CI check that
+  the release builds; nothing it makes is handed on, because a build the workflow runs is never the source of what goes out.
+* The destination names where what is delivered comes from. `unit` (the default) is the host units' own build: the build unit
+  builds from the commit it verified, the unit with the keys delivers it. The two other values are the weaker routes and are
+  **refused at render time**, as a job that could only fail at run time is never rendered (the spelling is folded first: `Release`,
+  ` release ` and `PACKAGE` meet the same refusal):
+  * `release` is for a deployment that has no host unit. A `release` job between `build` and `deliver-<target>` would put the bundle,
+    `release.json` and `SHA256SUMS` into a forge release of this repository with the job token
+    (`cidr worker publish --to-release --out DIR --forge URL --repo OWNER/NAME --program P --commit SHA --token-file F`). It is the
+    weaker route: every workflow run of a repository holds a job token that can write its releases, so the bundle the delivery side
+    fetches is an untrusted source. It is refused until the release tool this ccid renders for has `worker publish --to-release`: the
+    declared flags of that tool (`CIDR_FLAGS` in `src/render/pipeline/tools.rs`, cidr dfc5207 today, held equal to the `tools.cidr` revision of
+    `channel.json` by a test once the channel file names one) are the one place that turns it on.
+  * `package` is refused: the job token cannot write generic packages on this forge, and no package credential reaches a job.
+* `deliver-<target>` and `rollback-<target>` hold nothing and run on `linux`: one `handoff` step, after the check. The
+  build unit verifies the commit and builds; the unit with the keys verifies the gates and the build's hashes (the contract above),
+  reads the permit from the product family's private declarations repository with its own read key, runs the delivery tool with the
+  provider's token, and sets the commit status `delivery/<target>` (`pending` with `awaiting the permit` or `awaiting first activation` when the permit says so).
 * `deliver-<target>` of a newer push waits for the one running (`concurrency: deliver-<target>`, no cancel); the delivery tool ends
   "superseded" through its own comparison with the live version.
 
@@ -112,6 +122,10 @@ preflight -> build -> upload -> leg-windows -> leg-macos -> promote -> handoff
 | `leg-<os>` | on that OS label, only when the version holds a platform of it (the `build` job says so in its outputs), one after the other: `leg fetch`, `leg run` (the leg's command), `leg put` | the job token, except `leg run`: none |
 | `promote` | `stage`, `seal` (the repository's seal command: none), `promote`: the draft becomes the public release | the job token, except `seal`: none |
 | `handoff` | after `promote`, on main only: writes `REPO=<owner/name>` to the request directory and starts `<unit>@<commit>.service` | nothing |
+
+The release workflow ends in the hand-off like the delivery: `handoff` holds no key, and what the run builds before it is the CI check
+of the release, never the authority for what is published; the host side verifies the commit itself (signed by an allowed key, on
+main, CI green) before it publishes any channel.
 
 Every step of the tool runs with the run's commit in `CI_COMMIT_SHA`. The legs fetch the tool for their own label
 (`CCID_TOOL_TRIPLE` of the runner); the release tool's names (`CIDR_*`) win over the old `CCID_*` ones, which are read for one

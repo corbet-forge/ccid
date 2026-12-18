@@ -14,10 +14,11 @@
 //! only when the version holds a platform of that OS (the `build` job says so in its outputs).
 //!
 //! The channels the release table declares (registries, JSR, Typst Universe, the AUR, Debian, the taps) are NOT published by this
-//! workflow: no registry, provider or signing credential is an Actions secret. The last job, `handoff`, writes a request and
-//! starts the HOST UNIT (`<unit>@<commit>.service`, by default `release-publish`), which holds the keys as systemd credentials,
+//! workflow: no registry, provider or signing credential is an Actions secret. The last job, `handoff`, holds no key; it writes a
+//! request and starts the HOST UNIT (`<unit>@<commit>.service`, by default `release-publish`), which holds the keys as systemd credentials,
 //! re-checks the gates itself (signed commit, on main, CI status, the record's hashes) and publishes every declared channel with a
-//! journal for each destination. The request file is `REPO=<owner/name>`, named after the commit.
+//! journal for each destination. The request file is `REPO=<owner/name>`, named after the commit. What this workflow builds before
+//! the hand-off is a CI check of the release, never the authority for what goes out: the unit verifies the commit itself.
 
 use super::decl::Program;
 use super::steps::{download, source_step, strip_credentials, upload};
@@ -228,9 +229,10 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
             "Dispatch it on main; that is the one deliberate act. A newer dispatch waits for the run that holds the draft.".into(),
             "Steps that run the repository's code hold no credential; the other steps hold the job token and run only our own binary (see docs/pipeline.md).".into(),
             format!(
-                "The channels are published by the host unit `{}@<commit>`, which holds the keys; the last job only starts it.",
+                "The last job holds no key and only starts the host unit `{}@<commit>`; what this run builds before it is the CI check,",
                 config.unit
             ),
+            "and the unit, which holds the keys, verifies the commit itself (signed by an allowed key, on main, CI green) and publishes the channels.".into(),
     ];
     if !program.channels.is_empty() {
         let names: Vec<&str> = program.channels.iter().map(|c| c.name()).collect();
@@ -300,8 +302,10 @@ mod tests {
             text.contains("# Declared channels: crates, jsr, aur.\n"),
             "{text}"
         );
-        assert!(text
-            .contains("# The channels are published by the host unit `release-publish@<commit>`"));
+        assert!(text.contains(
+            "# The last job holds no key and only starts the host unit `release-publish@<commit>`"
+        ));
+        assert!(text.contains("what this run builds before it is the CI check"));
         assert!(!text.contains("publish-") && !text.contains("secrets."));
         assert!(text.contains("\n  handoff:\n    needs: [promote]\n"));
         crate::render::pipeline::audit::check(text).unwrap();

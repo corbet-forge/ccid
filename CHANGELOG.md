@@ -5,11 +5,16 @@
 - Release and delivery are jobs of the repository's pipeline, and no publishing credential is an Actions secret. A manifest with
   a `[publish]` table and a `.ci/release.toml` renders `.forgejo/workflows/release.yml` (or `release-<program>.yml`): `preflight`,
   `build`, `upload`, one leg per declared OS on its own label, `promote` (stage, seal, promote) and `handoff`; a `[deliver]`
-  table and a `.ci/delivery.toml` render `.forgejo/workflows/deliver.yml`: `build`, `release`, `deliver-<target>` and `rollback-<target>`.
+  table and a `.ci/delivery.toml` render `.forgejo/workflows/deliver.yml`: `build` (the CI check), `deliver-<target>` and `rollback-<target>`.
   Everything up to the built, recorded release uses the job token alone; the last job only writes a request file and starts a HOST
-  UNIT (`<unit>@<instance>.service`, `unit` is a parameter: default `release-publish` and `delivery`) that holds the keys and `start` is the command that starts it (default `systemctl`); the unit never builds: the delivery
-  workflow's `release` job (job token) puts the bundle, `release.json` and `SHA256SUMS` into a forge release of the repository (`[deliver] destination`;
-  it waits for `cidr worker publish --to-release`), and the unit fetches and verifies them, checks the gates again and publishes every channel the release table declares. The keys earlier drafts took (`secret`, `permit_repo`,
+  UNIT (`<unit>@<instance>.service`, `unit` is a parameter: default `release-publish` and `delivery`) that holds the keys and `start` is the command that starts it (default `systemctl`); the host side is a pair of units (a
+  build unit without a credential that verifies the commit and builds; a unit with the keys that checks again, never runs repository code,
+  and publishes or delivers), and a build the workflow runs is a CI check, never the source of what goes out. `[deliver] destination` is
+  `unit` by default (the host units' own build); `release` (a `release` job puts the bundle into a forge release with the job token, the
+  weaker route for a deployment with no host unit) is refused at render time until the release tool this ccid renders for (cidr dfc5207, `CIDR_FLAGS`) has
+  `cidr worker publish --to-release`, and `package` is refused because a job token cannot write generic packages here; a spelling variant
+  (case, whitespace) meets the same refusal. The release tool's commands AND flags a rendered workflow calls are checked against one
+  declared table (`CIDR_FLAGS`, the flags of cidr dfc5207), which also turns a destination on. The unit checks the gates again and publishes every channel the release table declares. The keys earlier drafts took (`secret`, `permit_repo`,
   `fetch_keys`, `read_secret`, every `*_secret`) are refused naming that route; so is any workflow that maps a secret named like a
   registry, provider or signing credential (`render` and `render --check`; a name rule, defence in depth: the boundary is the host unit, whose request is an untrusted claim,
   `docs/pipeline.md`). The release `handoff` runs on main only. Channels (`crate`, `npm`, `pypi` kinds, `channels`,

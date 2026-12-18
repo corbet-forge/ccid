@@ -1,19 +1,23 @@
 //! `.forgejo/workflows/deliver.yml`: the delivery of the repository's Worker programs.
 //!
 //! ```text
-//! push to main:   build (no credential) -> release (job token) -> deliver-<target> (starts the host unit)
-//! dispatch:       rollback-<target>      (starts the host unit with the rollback request)
+//! push to main:   build (the CI check, no credential) -> deliver-<target> (starts the host unit)
+//! dispatch:       rollback-<target>                     (starts the host unit with the rollback request)
 //! ```
 //!
+//! The rendered job holds no key and STARTS THE HAND-OFF; a build the workflow runs is a CI check, never the source of what goes out.
+//!
 //! * `build` runs the repository's code (the release tool's `worker build`) in a job that holds no credential. It checks that the
-//!   release builds and hands the bundle and its `SHA256SUMS` over as artifacts of the run.
-//! * `release` puts the bundle, `release.json` and `SHA256SUMS` as assets of a forge release of this repository with the job token
-//!   (it can write releases and assets; it cannot write generic packages).
+//!   release builds; nothing it makes is handed on.
 //! * `deliver-<target>` and `rollback-<target>` hold nothing: their one step writes a request file and starts the HOST UNIT
-//!   (`<unit>@<instance>.service`, by default `delivery`). The unit holds the provider's token as a systemd credential and NEVER
-//!   builds (repository code and dependency build scripts do not run beside a credential): it fetches the release's assets, verifies
-//!   the sums, the commit's signature and ancestry, the CI status and the permit, and only then runs the delivery tool. A branch of
-//!   the repository can start the unit and nothing else; the request is an untrusted claim. The unit is not deployed by ccid.
+//!   (`<unit>@<instance>.service`, by default `delivery`). The host side is a PAIR of units: a build unit without any credential
+//!   that re-checks the gates itself (the forge-verified signature of an allowed key, the commit on main, every CI status green) and
+//!   only then runs the repository's build into a spool only it can write, and a unit that holds the provider's token (a systemd
+//!   credential), checks the gates again, NEVER runs repository code, and delivers. A branch of the repository can start the units
+//!   and nothing else; the request is an untrusted claim. The units are not deployed by ccid.
+//! * `destination = "release"` (a deployment that has no host unit; refused until the release tool has `worker publish
+//!   --to-release`) adds a `release` job between them: it puts the bundle, `release.json` and `SHA256SUMS` into a forge release of
+//!   this repository with the job token. A release is writable by every run's job token, so this is the declared weaker route only.
 //!
 //! The request (one small file, `$CCID_DELIVERY_REQUEST_DIR` or `$HOME/requests/delivery`, named after the instance) is
 //! `REPO=<owner/name>`, `TARGET=<target>`, `RUN=<run id>-<attempt>` and, for a rollback, `ROLLBACK_TO=<version id>`. The instance is
@@ -22,7 +26,7 @@
 use super::decl::{Kind, Program, Target};
 use super::steps::{download, source_step, strip_credentials, upload, PUSH_MAIN};
 use super::yaml::{self, Job, Role, Step, Workflow};
-use super::{quote, tools_step, Deliver, RUNNER};
+use super::{quote, tools, tools_step, Deliver, RUNNER};
 use crate::{failure, Result};
 use std::collections::BTreeSet;
 
@@ -36,8 +40,16 @@ fn sums_artifact(program: &str) -> String {
     format!("release-sums-{program}")
 }
 
-/// The build job: the repository's code runs here and nothing here holds a credential.
-fn build_job(programs: &[&str]) -> Job {
+/// Whether the release tool this ccid renders for has `worker publish --to-release`. The answer is the declared table
+/// [`tools::CIDR_FLAGS`] (the flag is not in the tool at dfc5207 or at 2e77ae4, cidr's `main`); it is what turns the `release`
+/// destination on, like `Channel::rendered` for the channels.
+fn cidr_publishes_to_release() -> bool {
+    tools::cidr_has("worker publish", "--to-release")
+}
+
+/// The build job: the repository's code runs here and nothing here holds a credential. It is the CI check; with `hand_over` (the
+/// `release` destination) it also hands the bundle and its sums to the release job as artifacts of the run.
+fn build_job(programs: &[&str], hand_over: bool) -> Job {
     let mut job = Job::new("build", RUNNER);
     job.condition = Some(PUSH_MAIN.to_owned());
     job.permissions = vec![("contents".into(), "read".into())];
@@ -53,32 +65,31 @@ fn build_job(programs: &[&str]) -> Job {
                 quote(program)
             )),
         ));
-        job.steps.push(upload(
-            &format!("Hand over the {program} release"),
-            &artifact(program),
-            &format!("${{{{ runner.temp }}}}/release/{program}"),
-        ));
-        job.steps.push(upload(
-            &format!("Hand over the {program} sums"),
-            &sums_artifact(program),
-            &format!("${{{{ runner.temp }}}}/release/{program}/SHA256SUMS"),
-        ));
+        if hand_over {
+            job.steps.push(upload(
+                &format!("Hand over the {program} release"),
+                &artifact(program),
+                &format!("${{{{ runner.temp }}}}/release/{program}"),
+            ));
+            job.steps.push(upload(
+                &format!("Hand over the {program} sums"),
+                &sums_artifact(program),
+                &format!("${{{{ runner.temp }}}}/release/{program}/SHA256SUMS"),
+            ));
+        }
     }
     job
 }
 
-/// The release job: the bundle, `release.json` and `SHA256SUMS` the build job made are put where the host unit can fetch them with
-/// nothing but the forge: assets of a forge release of THIS repository, which the job token can write (it cannot write generic
-/// packages). The unit never builds: it fetches these files, verifies their sums, the commit's signature and ancestry, the CI status
-/// and the permit, and only then delivers.
-fn release_job(config: &Deliver, programs: &[&str]) -> Job {
+/// The release job of the `release` destination (a deployment with no host unit): the bundle, `release.json` and `SHA256SUMS` the
+/// build job made are put into a forge release of THIS repository with the job token (it can write releases and assets; it cannot
+/// write generic packages). Every run of the repository can write such a release, so the delivery side must treat it as an untrusted
+/// source; where a host unit exists this route is not used.
+fn release_job(programs: &[&str]) -> Job {
     let mut job = Job::new("release", RUNNER);
     job.needs = vec!["build".into()];
     job.condition = Some(PUSH_MAIN.to_owned());
-    job.permissions = vec![
-        ("contents".into(), "write".into()),
-        ("packages".into(), "write".into()),
-    ];
+    job.permissions = vec![("contents".into(), "write".into())];
     job.steps.push(tools_step(&["cidr"], RUNNER));
     for program in programs {
         let dir = format!("$RUNNER_TEMP/release/{program}");
@@ -87,14 +98,6 @@ fn release_job(config: &Deliver, programs: &[&str]) -> Job {
             &artifact(program),
             &format!("${{{{ runner.temp }}}}/release/{program}"),
         ));
-        // Where the files go is the release tool's `worker publish` destination: `--to-release --repo <this repository>` puts them
-        // into a forge release of this repository as assets (the tool has not got this destination yet), the default of an earlier
-        // tool, the generic package registry, takes no extra word.
-        let destination = if config.destination == "release" {
-            " --to-release --repo \"$GITHUB_REPOSITORY\""
-        } else {
-            ""
-        };
         job.steps.push(
             Step::run(
                 &format!("Publish {program}"),
@@ -105,12 +108,11 @@ fn release_job(config: &Deliver, programs: &[&str]) -> Job {
                      token_file=\"$RUNNER_TEMP/forge-token.$$\"\n\
                      trap 'rm -f \"$token_file\"' EXIT\n\
                      printf '%s' \"$CIDR_FORGE_TOKEN\" > \"$token_file\"\n\
-                     \"$CIDR_BIN\" worker publish --out \"{dir}\" --forge \"$GITHUB_SERVER_URL\" --owner \"$FORGE_OWNER\" --program {} --commit \"$GITHUB_SHA\" --token-file \"$token_file\"{destination}\n",
+                     \"$CIDR_BIN\" worker publish --out \"{dir}\" --forge \"$GITHUB_SERVER_URL\" --repo \"$GITHUB_REPOSITORY\" --program {} --commit \"$GITHUB_SHA\" --token-file \"$token_file\" --to-release\n",
                     quote(program)
                 ),
             )
-            .env("CIDR_FORGE_TOKEN", "${{ github.token }}")
-            .env("FORGE_OWNER", "${{ github.repository_owner }}"),
+            .env("CIDR_FORGE_TOKEN", "${{ github.token }}"),
         );
     }
     job
@@ -158,9 +160,9 @@ fn handoff_step(name: &str, start: &str, unit: &str, target: &str, rollback: boo
     }
 }
 
-fn deliver_job(config: &Deliver, target: &Target) -> Job {
+fn deliver_job(config: &Deliver, target: &Target, after: &str) -> Job {
     let mut job = Job::new(&format!("deliver-{}", target.name), RUNNER);
-    job.needs = vec!["release".into()];
+    job.needs = vec![after.into()];
     job.condition = Some(PUSH_MAIN.to_owned());
     job.permissions = vec![("contents".into(), "read".into())];
     job.timeout_minutes = Some(5);
@@ -201,7 +203,44 @@ pub(super) fn render(
     targets: &[Target],
     programs: &[Program],
 ) -> Result<String> {
+    render_with(
+        marker,
+        config,
+        targets,
+        programs,
+        cidr_publishes_to_release(),
+    )
+}
+
+/// [`render`] with the release tool's capability named: a job that could only fail at run time is never rendered (the generator is
+/// tested with the flag switched on).
+fn render_with(
+    marker: &str,
+    config: &Deliver,
+    targets: &[Target],
+    programs: &[Program],
+    to_release: bool,
+) -> Result<String> {
+    // The spelling is folded before it is judged: `Release`, ` release ` and `PACKAGE` meet the same refusal as the plain word.
+    match config.destination.trim().to_ascii_lowercase().as_str() {
+        "package" => {
+            return Err(failure(
+                "[deliver] destination = \"package\" is refused: the job token cannot write generic packages on this forge, and no \
+                 package credential reaches a job (no publishing credential is an Actions secret). The default, \"unit\", needs none: the \
+                 host unit builds and delivers",
+            ))
+        }
+        "release" if !to_release => {
+            return Err(failure(
+                "[deliver] destination = \"release\" is refused: it renders `cidr worker publish --to-release`, which the release tool \
+                 this ccid renders for (cidr dfc5207, the table `CIDR_FLAGS`) does not have yet. A release is also writable by every run of the repository; where a host unit \
+                 exists, leave destination at its default (\"unit\")",
+            ))
+        }
+        _ => {}
+    }
     config.validate()?;
+    let release = config.destination == "release";
     if targets.is_empty() {
         return Err(failure(format!(
             "{} declares no target",
@@ -238,9 +277,13 @@ pub(super) fn render(
         }
     }
     let used: Vec<&str> = used.into_iter().collect();
-    let mut jobs = vec![build_job(&used), release_job(config, &used)];
+    let mut jobs = vec![build_job(&used, release)];
+    if release {
+        jobs.push(release_job(&used));
+    }
+    let after = if release { "release" } else { "build" };
     for target in targets {
-        jobs.push(deliver_job(config, target));
+        jobs.push(deliver_job(config, target, after));
     }
     for target in targets {
         jobs.push(rollback_job(config, target));
@@ -248,9 +291,9 @@ pub(super) fn render(
     let workflow = Workflow {
         comments: vec![
             "Delivery of this repository's Worker programs (.ci/delivery.toml).".into(),
-            "Push to main: `build` runs the repository's code and holds no credential; `release` puts the bundle, release.json and SHA256SUMS".into(),
-            "into a release of this repository with the job token; `deliver-<target>` holds nothing: it only starts the host unit".into(),
-            format!("`{}@<commit>.<target>`, which holds the provider's token, never builds, fetches those files and checks every gate itself.", config.unit),
+            "Push to main: `build` is the CI check (it runs the repository's code and holds no credential; nothing it makes goes out);".into(),
+            format!("`deliver-<target>` holds nothing: it only starts the host unit `{}@<commit>.<target>`, which builds from the commit it", config.unit),
+            "verified itself, checks every gate and delivers with the provider's token.".into(),
             "Dispatch on main: `rollback-<target>` starts the same unit with a rollback request.".into(),
         ],
         name: "deliver".into(),
@@ -276,6 +319,7 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::pipeline::tools::undeclared;
 
     #[test]
     fn a_delivery_request_names_the_instance_after_the_commit_and_the_target() {
@@ -291,5 +335,120 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("ROLLBACK_TO=%s") && text.contains("\"$ROLLBACK_VERSION\""));
+    }
+
+    fn site() -> (Vec<Target>, Vec<Program>) {
+        (
+            vec![Target {
+                name: "site".into(),
+                program: "site".into(),
+            }],
+            vec![Program {
+                name: "site".into(),
+                kind: Kind::Worker,
+                legs: Vec::new(),
+                seal: false,
+                channels: Vec::new(),
+            }],
+        )
+    }
+
+    fn weaker_route(destination: &str) -> Deliver {
+        Deliver {
+            destination: destination.into(),
+            ..Deliver::default()
+        }
+    }
+
+    /// The release tool as it will be when `worker publish --to-release` exists: `--repo` instead of `--owner`.
+    const WITH_TO_RELEASE: &[(&str, &[&str])] = &[
+        (
+            "worker build",
+            &["--repo-root", "--program", "--commit", "--out"],
+        ),
+        (
+            "worker publish",
+            &[
+                "--to-release",
+                "--out",
+                "--forge",
+                "--repo",
+                "--program",
+                "--commit",
+                "--token-file",
+            ],
+        ),
+    ];
+
+    #[test]
+    fn the_release_job_is_rendered_only_for_the_release_destination_and_calls_what_the_tool_will_have(
+    ) {
+        let (targets, programs) = site();
+        // The default: build (the check) and the hand-off; no job writes anything and nothing is handed on.
+        let text = render_with("m", &Deliver::default(), &targets, &programs, false).unwrap();
+        assert!(!text.contains("\n  release:\n") && !text.contains("worker publish"));
+        assert!(
+            text.contains("\n  deliver-site:\n    needs: [build]\n"),
+            "{text}"
+        );
+        assert!(!text.contains("upload-artifact") && !text.contains("contents: write"));
+        // With the flag the tool will have, the weaker route renders its `release` job in between.
+        let text = render_with("m", &weaker_route("release"), &targets, &programs, true).unwrap();
+        assert!(
+            text.contains("\n  deliver-site:\n    needs: [release]\n"),
+            "{text}"
+        );
+        assert!(text.contains("contents: write") && !text.contains("packages:"));
+        assert!(!text.contains("--owner") && !text.contains("FORGE_OWNER"));
+        assert!(text.contains("--repo \"$GITHUB_REPOSITORY\" --program 'site'"));
+        assert_eq!(undeclared(&text, WITH_TO_RELEASE), Vec::<String>::new());
+        // Against the tool that is pinned today the same job is one that could only fail at run time: the checker names the flag.
+        assert_eq!(
+            undeclared(&text, tools::CIDR_FLAGS),
+            [
+                "`worker publish` has no flag `--repo`",
+                "`worker publish` has no flag `--to-release`"
+            ]
+        );
+        crate::render::pipeline::audit::check(&text).unwrap();
+    }
+
+    #[test]
+    fn the_pinned_release_tool_has_no_release_destination_and_every_spelling_meets_the_refusal() {
+        let (targets, programs) = site();
+        for spelling in ["release", "Release", " RELEASE ", "release\n"] {
+            let error = render_with("m", &weaker_route(spelling), &targets, &programs, false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("--to-release") && error.contains("is refused"),
+                "{spelling:?}: {error}"
+            );
+            // With the capability on, a variant is still no destination: it never renders as the weaker route.
+            let error = render_with("m", &weaker_route(spelling), &targets, &programs, true);
+            if spelling == "release" {
+                assert!(error.is_ok());
+            } else {
+                assert!(
+                    error
+                        .unwrap_err()
+                        .to_string()
+                        .contains("destination must be"),
+                    "{spelling:?}"
+                );
+            }
+        }
+        for spelling in ["package", "Package", " PACKAGE\t"] {
+            for capable in [false, true] {
+                let error = render_with("m", &weaker_route(spelling), &targets, &programs, capable)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("generic packages") && error.contains("is refused"),
+                    "{spelling:?}: {error}"
+                );
+            }
+        }
+        assert!(render("m", &weaker_route("release"), &targets, &programs).is_err());
     }
 }

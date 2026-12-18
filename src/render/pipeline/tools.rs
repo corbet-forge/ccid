@@ -11,6 +11,86 @@ pub(super) const KNOWN: [&str; 3] = ["ccid", "cidr", "cidd"];
 
 const SCRIPT: &str = include_str!("tools.sh");
 
+/// The revision of the release tool (`cidr`) whose command line [`CIDR_FLAGS`] describes. The channel file pins the tool; when its
+/// `tools.cidr` names another revision, this table is read again against that tool's `--help` and moved with it (a test holds the two
+/// together), so a flag is never rendered that the pinned tool does not have.
+#[cfg(test)]
+pub(super) const CIDR_REVISION: &str = "dfc5207";
+
+/// Every command of the release tool a rendered workflow calls, with every flag it passes, as the tool at [`CIDR_REVISION`] has them.
+/// The one declaration of what ccid may render: the generators ask [`cidr_has`] before they render a job that needs a newer flag
+/// (`worker publish --to-release` is not here yet, so `[deliver] destination = "release"` is refused), and a test checks every
+/// flag of every rendered `cidr` call against it.
+pub(super) const CIDR_FLAGS: &[(&str, &[&str])] = &[
+    ("release platforms", &["--repo", "--program"]),
+    ("release preflight", &["--repo", "--program", "--commit"]),
+    ("release build", &["--repo", "--program", "--out"]),
+    ("release upload", &["--repo", "--program", "--from"]),
+    ("release leg fetch", &["--repo", "--program", "--work"]),
+    ("release leg run", &["--repo", "--program", "--work"]),
+    ("release leg put", &["--repo", "--program", "--work"]),
+    ("release stage", &["--repo", "--program", "--work"]),
+    ("release seal", &["--repo", "--program", "--work"]),
+    ("release promote", &["--repo", "--program", "--work"]),
+    (
+        "worker build",
+        &["--repo-root", "--program", "--commit", "--out"],
+    ),
+    (
+        "worker publish",
+        &[
+            "--out",
+            "--forge",
+            "--owner",
+            "--program",
+            "--commit",
+            "--token-file",
+        ],
+    ),
+];
+
+/// Whether the pinned release tool has `command` with `flag`.
+pub(super) fn cidr_has(command: &str, flag: &str) -> bool {
+    CIDR_FLAGS
+        .iter()
+        .any(|(name, flags)| *name == command && flags.contains(&flag))
+}
+
+/// Every `cidr` call of a rendered workflow that uses a command or a flag `table` does not declare, one line each. A call is a line
+/// holding `"$CIDR_BIN" <command words> <flags>`; the command is two words, three for `release leg`.
+#[cfg(test)]
+pub(super) fn undeclared(text: &str, table: &[(&str, &[&str])]) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let Some((_, rest)) = line.split_once("\"$CIDR_BIN\" ") else {
+            continue;
+        };
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let count = if words.first() == Some(&"release") && words.get(1) == Some(&"leg") {
+            3
+        } else {
+            2
+        };
+        let command = words
+            .iter()
+            .take(count)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let Some((_, flags)) = table.iter().find(|(name, _)| *name == command) else {
+            found.push(format!("command `{command}`"));
+            continue;
+        };
+        for word in words.iter().skip(count) {
+            let flag = word.trim_end_matches(')');
+            if flag.starts_with("--") && !flags.contains(&flag) {
+                found.push(format!("`{command}` has no flag `{flag}`"));
+            }
+        }
+    }
+    found
+}
+
 /// The script of the step for `names`, as run on a runner of `class`.
 pub(super) fn script(names: &[&str], class: &str) -> String {
     debug_assert!(names.iter().all(|name| KNOWN.contains(name)));
@@ -25,6 +105,57 @@ pub(super) fn script(names: &[&str], class: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_declared_flags_describe_the_pinned_release_tool() {
+        // The channel file pins the tool once a release of it is published (`tools.cidr`); the table must describe that revision.
+        let channel: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/channel.json")).unwrap(),
+        )
+        .unwrap();
+        if let Some(revision) = channel["tools"]["cidr"]["default"]["revision"].as_str() {
+            assert!(
+                revision.starts_with(CIDR_REVISION),
+                "channel.json pins cidr {revision}, but CIDR_FLAGS describes {CIDR_REVISION}: read the tool's --help and move the table"
+            );
+        }
+        // `--to-release` is not in the tool yet; the delivery `release` destination is refused until the table has it.
+        assert!(!cidr_has("worker publish", "--to-release"));
+        assert!(cidr_has("worker publish", "--owner"));
+    }
+
+    #[test]
+    fn every_cidr_call_of_a_golden_workflow_uses_only_declared_commands_and_flags() {
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it/fixtures/pipeline");
+        let mut calls = 0;
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            calls += text.matches("\"$CIDR_BIN\" ").count();
+            assert_eq!(
+                undeclared(&text, CIDR_FLAGS),
+                Vec::<String>::new(),
+                "{}",
+                path.display()
+            );
+        }
+        assert!(calls > 10, "{calls}");
+    }
+
+    #[test]
+    fn a_call_with_an_undeclared_command_or_flag_is_found() {
+        let text = "x: \"$CIDR_BIN\" worker publish --out d --to-release\n\"$CIDR_BIN\" release leg run macos --repo . --nope\n\"$CIDR_BIN\" release tap x\nplatforms=$(\"$CIDR_BIN\" release platforms --repo . --program 'p')\n";
+        let found = undeclared(text, CIDR_FLAGS);
+        assert_eq!(
+            found,
+            [
+                "`worker publish` has no flag `--to-release`",
+                "`release leg run` has no flag `--nope`",
+                "command `release tap`"
+            ]
+        );
+    }
 
     #[test]
     fn the_script_names_the_tools_and_the_class_once() {

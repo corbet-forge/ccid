@@ -83,9 +83,11 @@ pub struct Deliver {
     pub unit: String,
     /// The command that starts it (`<start> start --no-block <unit>@<instance>.service`): default `systemctl`, found on `PATH`.
     pub start: String,
-    /// Where the `release` job puts the bundle with `release.json` and `SHA256SUMS`: `release` (assets of a forge release of this
-    /// repository: what the job token can write and the host unit fetches) or `package` (the generic package registry, which the
-    /// job token cannot write on the forge these workflows were tested on). Default `release`.
+    /// Where what is delivered comes from. `unit` (the default): the host unit builds from the commit it verified itself; the
+    /// workflow's `build` job is a CI check and nothing it makes goes out. `release`: for a deployment that has no host unit, a
+    /// `release` job puts the bundle into a forge release of this repository (writable by every run of the repository; not used where
+    /// a host unit exists); refused until the release tool has `worker publish --to-release`. `package`: refused (the job token
+    /// cannot write generic packages on this forge).
     pub destination: String,
     // The keys earlier releases took, kept only to refuse them with the route that replaces them.
     secret: Option<toml::Value>,
@@ -100,7 +102,7 @@ impl Default for Deliver {
         Deliver {
             unit: "delivery".to_owned(),
             start: "systemctl".to_owned(),
-            destination: "release".to_owned(),
+            destination: "unit".to_owned(),
             secret: None,
             permit_repo: None,
             fetch_keys: None,
@@ -124,9 +126,9 @@ impl Deliver {
         )?;
         unit_name("[deliver] unit", &self.unit)?;
         start_command("[deliver] start", &self.start)?;
-        if !["release", "package"].contains(&self.destination.as_str()) {
+        if !["unit", "release", "package"].contains(&self.destination.as_str()) {
             return Err(failure(format!(
-                "[deliver] destination must be \"release\" or \"package\", got {:?}",
+                "[deliver] destination must be \"unit\", \"release\" or \"package\", got {:?}",
                 self.destination
             )));
         }

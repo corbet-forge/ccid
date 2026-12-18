@@ -3,7 +3,8 @@
 # `upload` makes ONE draft of the exact commit, the platform legs test it on their own runners, `promote` makes it the public release.
 # Dispatch it on main; that is the one deliberate act. A newer dispatch waits for the run that holds the draft.
 # Steps that run the repository's code hold no credential; the other steps hold the job token and run only our own binary (see docs/pipeline.md).
-# The channels are published by the host unit `release-publish@<commit>`, which holds the keys; the last job only starts it.
+# The last job holds no key and only starts the host unit `release-publish@<commit>`; what this run builds before it is the CI check,
+# and the unit, which holds the keys, verifies the commit itself (signed by an allowed key, on main, CI green) and publishes the channels.
 # Declared channels: homebrew, scoop.
 name: release
 on:

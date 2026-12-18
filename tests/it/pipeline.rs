@@ -270,8 +270,9 @@ fn a_delivery_starts_the_unit_with_a_request_that_names_the_repository_the_targe
     assert!(text.contains("case \"${ROLLBACK_VERSION:?}\" in *[!A-Za-z0-9._-]*)"));
     let step = &steps(job(&workflow, "rollback-site"))[0].2;
     assert!(step.contains("ROLLBACK_VERSION: ${{ inputs.version }}") && !step.contains("secrets"));
-    // The sums of the build are still handed over as artifacts of the run (the unit rebuilds, the run's own build is the early check).
-    assert!(job(&workflow, "build").contains("name: release-sums-site"));
+    // The run's build is the CI check: nothing it makes is handed on (the host side builds from the commit it verified itself).
+    assert!(!job(&workflow, "build").contains("upload-artifact"));
+    assert!(!workflow.contains("release-sums-site"));
 }
 
 #[test]
@@ -330,8 +331,8 @@ fn deliveries_are_serialised_per_target_and_run_on_main_only() {
             "{id}"
         );
     }
-    // A delivery starts only after the build of the same run is green.
-    assert!(job(&workflow, "deliver-site").contains("needs: [release]"));
+    // A delivery starts only after the check (the build) of the same run is green; no job in between holds anything.
+    assert!(job(&workflow, "deliver-site").contains("needs: [build]"));
     let rollback = job(&workflow, "rollback-site");
     assert!(rollback.contains("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.target == 'site'"));
 }
@@ -1431,12 +1432,11 @@ fn the_source_step_asks_the_forge_itself_when_the_runners_local_copy_lacks_the_c
 }
 
 #[test]
-fn every_command_of_the_release_tool_a_workflow_calls_exists_in_the_tool() {
+fn every_command_and_flag_of_the_release_tool_a_workflow_calls_exists_in_the_tool() {
     // The commands of cidr at dfc5207 (`cidr release ...` and `cidr worker build`). A job that calls anything else could only fail
-    // at run time (`release publish` and the taps belong to the host unit): ccid renders none.
-    // `worker publish` exists; its destination `--to-release` (assets of a forge release of the repository, written with the job token)
-    // is what the delivery workflow waits for in the tool: the flag is the one rendered word that is not in the tool yet.
-    const EXISTING: [&str; 12] = [
+    // at run time (`release publish` and the taps belong to the host unit): ccid renders none. The flags are checked against the
+    // table the generators ask (`CIDR_FLAGS`) by the library's own test over these goldens; here the commands are listed.
+    const EXISTING: [&str; 11] = [
         "release preflight",
         "release platforms",
         "release build",
@@ -1448,7 +1448,6 @@ fn every_command_of_the_release_tool_a_workflow_calls_exists_in_the_tool() {
         "release seal",
         "release promote",
         "worker build",
-        "worker publish",
     ];
     let mut seen = std::collections::BTreeSet::new();
     for root in [releasing(BINARY_TOML), delivering()] {
@@ -1480,66 +1479,78 @@ fn every_command_of_the_release_tool_a_workflow_calls_exists_in_the_tool() {
 }
 
 #[test]
-fn the_release_job_of_the_delivery_puts_the_bundle_into_a_release_of_this_repository_with_the_job_token(
-) {
+fn the_delivery_is_the_check_and_the_hand_off_by_default_and_has_no_release_job() {
     let root = delivering();
     render(root.path(), false).unwrap();
     let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
-    let text = job(&workflow, "release");
-    // The job token alone (it writes releases and assets, not generic packages), after the build, only on main.
-    assert!(text.contains("needs: [build]") && text.contains("contents: write"));
-    assert!(
-        text.contains("if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}")
-    );
-    assert!(!text.contains("secrets."));
-    let all = steps(text);
-    let publish = all
-        .iter()
-        .find(|(name, _, _)| name == "Publish site")
-        .unwrap();
-    assert_eq!(publish.1, "holder");
-    assert!(publish.2.contains("CIDR_FORGE_TOKEN: ${{ github.token }}"));
-    let command = script(&workflow, "release", "Publish site");
-    assert!(
-        command.contains("\"$CIDR_BIN\" worker publish --out \"$RUNNER_TEMP/release/site\" --forge \"$GITHUB_SERVER_URL\" --owner \"$FORGE_OWNER\" --program 'site' --commit \"$GITHUB_SHA\" --token-file \"$token_file\" --to-release --repo \"$GITHUB_REPOSITORY\""),
-        "{command}"
-    );
-    assert!(command.contains("trap 'rm -f \"$token_file\"' EXIT"));
-    // It takes the build of this run, and the unit is started only after it.
-    assert!(all
-        .iter()
-        .any(|(_, _, body)| body.contains("name: release-site")));
-    assert!(job(&workflow, "deliver-site").contains("needs: [release]"));
-    // The destination is a parameter: the generic package registry takes no extra word; anything else is refused.
-    let manifest = format!("{MANIFEST}\n[deliver]\ndestination = \"package\"\n");
-    let package = repository(
-        &manifest,
+    // build (the check, no credential) -> deliver-<target> (one hand-off step); no job publishes anything.
+    assert!(!workflow.contains("\n  release:\n"), "{workflow}");
+    assert!(!workflow.contains("--to-release") && !workflow.contains("worker publish"));
+    assert!(!workflow.contains("contents: write") && !workflow.contains("packages:"));
+    assert!(!workflow.contains("secrets."));
+    for (name, role, body) in steps(job(&workflow, "build")) {
+        assert!(!body.contains("github.token") || role == "fetch", "{name}");
+    }
+    assert!(job(&workflow, "deliver-site").contains("needs: [build]"));
+    for id in ["deliver-site", "rollback-site"] {
+        let all = steps(job(&workflow, id));
+        assert_eq!(all.len(), 1, "{id}");
+        assert_eq!(all[0].1, "handoff", "{id}");
+    }
+    // Spelled out, the default is the same render.
+    let spelled = repository(
+        &format!("{MANIFEST}\n[deliver]\ndestination = \"unit\"\n"),
         &[
             (".ci/release.toml", RELEASE_TOML),
             (".ci/delivery.toml", DELIVERY_TOML),
         ],
     );
-    render(package.path(), false).unwrap();
-    let command = script(
-        &read(package.path(), ".forgejo/workflows/deliver.yml"),
-        "release",
-        "Publish site",
+    render(spelled.path(), false).unwrap();
+    assert_eq!(
+        read(spelled.path(), ".forgejo/workflows/deliver.yml"),
+        workflow
     );
-    assert!(
-        command.contains("--token-file \"$token_file\"\n") && !command.contains("--to-release"),
-        "{command}"
-    );
-    let bad = repository(
-        &format!("{MANIFEST}\n[deliver]\ndestination = \"cloud\"\n"),
-        &[
-            (".ci/release.toml", RELEASE_TOML),
-            (".ci/delivery.toml", DELIVERY_TOML),
-        ],
-    );
-    assert!(render(bad.path(), false)
-        .unwrap_err()
-        .to_string()
-        .contains("destination"));
+}
+
+#[test]
+fn a_destination_the_pinned_release_tool_cannot_run_is_refused_in_every_spelling() {
+    let files = [
+        (".ci/release.toml", RELEASE_TOML),
+        (".ci/delivery.toml", DELIVERY_TOML),
+    ];
+    // `release` needs `cidr worker publish --to-release` (not released); `package` needs a package credential no job token has.
+    for (spelling, word) in [
+        ("release", "--to-release"),
+        ("Release", "--to-release"),
+        ("RELEASE", "--to-release"),
+        (" release ", "--to-release"),
+        ("\\trelease", "--to-release"),
+        ("package", "generic packages"),
+        ("Package", "generic packages"),
+        (" PACKAGE\\t", "generic packages"),
+    ] {
+        let root = repository(
+            &format!("{MANIFEST}\n[deliver]\ndestination = \"{spelling}\"\n"),
+            &files,
+        );
+        let error = render(root.path(), false).unwrap_err().to_string();
+        assert!(
+            error.contains("is refused") && error.contains(word),
+            "{spelling:?}: {error}"
+        );
+        // Neither `render` nor `render --check` leaves a workflow behind.
+        assert!(!root.path().join(".forgejo/workflows/deliver.yml").exists());
+        assert!(render(root.path(), true).is_err(), "{spelling:?}");
+    }
+    // Anything else is no destination at all.
+    for bad in ["cloud", "host", ""] {
+        let root = repository(
+            &format!("{MANIFEST}\n[deliver]\ndestination = \"{bad}\"\n"),
+            &files,
+        );
+        let error = render(root.path(), false).unwrap_err().to_string();
+        assert!(error.contains("destination must be"), "{bad:?}: {error}");
+    }
 }
 
 #[test]
