@@ -6,11 +6,12 @@
 //! verification failed" while an uncached check of the same job, which inherits the environment, fetches the same revision
 //! fine. The refusal moves that failure to `ccid render` and `ccid render --check`, with the fix named.
 //!
-//! What can be detected from the declaration: a command of the check (and the repository script it names) that names an ssh URL,
-//! an scp-style git address, `GIT_SSH_COMMAND`, `ssh` or `scp`, or fetches with git; and, for a cargo check, a lock that names a
-//! git dependency over ssh. What cannot: a fetch a tool makes by itself from a lock or manifest other than `Cargo.lock` (npm,
-//! pip, go, submodules), a script that reaches git through another script, a fetch whose address is built from the environment
-//! or a file the check reads, and ssh configured on the runner. Those still fail at run time.
+//! The rule is per check and about what the check's OWN commands fetch over ssh: a command of the check (and the repository script
+//! it names, one level) that names an ssh URL, an scp-style git address, `GIT_SSH_COMMAND`, or runs `ssh`, `scp` or `sftp`. A fetch
+//! over https is not one, and neither is a lock that names an ssh source: a check that only reads such a lock fetches nothing at run
+//! time (a cached `lock-sync` of a real repository passes). What cannot be detected: a fetch a tool makes by itself from a lock or
+//! manifest (cargo, npm, pip, go, submodules), a script that reaches git through another script, an address built from the
+//! environment or a file the check reads, and ssh configured on the runner. Those still fail at run time.
 
 use crate::checks::cache_eligible;
 use crate::jobs::Plan;
@@ -23,15 +24,12 @@ const SCRIPT_LIMIT: u64 = 256 * 1024;
 
 fn scan(text: &str) -> Option<&'static str> {
     let scp = Regex::new(r"\bgit@[A-Za-z0-9._-]+:").expect("a valid pattern");
-    let git = Regex::new(r"\bgit\s+(fetch|clone|ls-remote|submodule)\b").expect("a valid pattern");
     if text.contains("GIT_SSH_COMMAND") {
         Some("GIT_SSH_COMMAND")
     } else if text.contains("ssh://") {
         Some("an ssh URL")
     } else if scp.is_match(text) {
         Some("an scp-style git address")
-    } else if git.is_match(text) {
-        Some("a git fetch")
     } else {
         None
     }
@@ -40,10 +38,8 @@ fn scan(text: &str) -> Option<&'static str> {
 /// Why the check needs an ssh fetch, when its declaration shows it.
 fn reason(repo: &Path, check: &Check) -> Option<String> {
     if check.kind == "cargo" {
-        let lock = fs::read_to_string(repo.join("Cargo.lock")).ok()?;
-        return lock
-            .contains("git+ssh://")
-            .then(|| "Cargo.lock names a git dependency over ssh".to_owned());
+        // A cargo check names no command of its own; a lock that names an ssh source is not a fetch of the check.
+        return None;
     }
     for command in &check.commands {
         if matches!(
@@ -193,12 +189,13 @@ mod tests {
     }
 
     #[test]
-    fn a_script_of_the_repository_and_a_cargo_lock_are_read() {
+    fn a_script_of_the_repository_is_read_and_a_fetch_over_https_or_a_lock_is_not_a_fetch_over_ssh()
+    {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join(".ci")).unwrap();
         fs::write(
             dir.path().join(".ci/sync.sh"),
-            "set -e\ngit fetch origin main\n",
+            "set -e\ngit fetch ssh://git@h/o/r.git main\n",
         )
         .unwrap();
         let error = run(
@@ -211,7 +208,7 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(error.contains(".ci/sync.sh names a git fetch"), "{error}");
+        assert!(error.contains(".ci/sync.sh names an ssh URL"), "{error}");
         // A path that leaves the repository is not followed.
         run(
             dir.path(),
@@ -222,17 +219,36 @@ mod tests {
             &["K"],
         )
         .unwrap();
+        // A git fetch over https trips nothing.
+        fs::write(
+            dir.path().join(".ci/https.sh"),
+            "set -e\ngit fetch https://forge.example/o/r.git main\ngit clone https://forge.example/o/s.git\ngit submodule update\n",
+        )
+        .unwrap();
+        run(
+            dir.path(),
+            &[(
+                "pull",
+                "kind = 'commands'\ncommands = [['bash', '.ci/https.sh'], ['git', 'fetch', 'https://forge.example/o/r.git']]",
+            )],
+            &["K"],
+        )
+        .unwrap();
+        // A lock that names an ssh source is not a fetch of the check, cargo or not.
         fs::write(
             dir.path().join("Cargo.lock"),
             "[[package]]\nname = \"x\"\nsource = \"git+ssh://git@h/o/x.git#abc\"\n",
         )
         .unwrap();
-        let error = run(dir.path(), &[("t", "kind = 'cargo'")], &["K"])
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("Cargo.lock names a git dependency over ssh"),
-            "{error}"
-        );
+        run(dir.path(), &[("t", "kind = 'cargo'")], &["K"]).unwrap();
+        run(
+            dir.path(),
+            &[(
+                "lock-sync",
+                "kind = 'commands'\ncommands = [['cargo', 'metadata', '--locked']]",
+            )],
+            &["K"],
+        )
+        .unwrap();
     }
 }

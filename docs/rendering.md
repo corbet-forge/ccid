@@ -76,11 +76,12 @@ of a check, so that the environment is passed and the fetched revision enters th
 thing is `siblings` for a repository the job can read (the runner stages it with the job token, and
 `CCID_SIBLINGS_REVISIONS` goes into `cache_env`).
 
-What is detected: a command of the check, or a repository script it names (one level), that names an ssh URL, an scp-style git
-address, `GIT_SSH_COMMAND`, `ssh`/`scp`/`sftp`, or a `git fetch`, `clone`, `ls-remote` or `submodule`; and for a `cargo` check a
-`Cargo.lock` that names a `git+ssh://` dependency. What is not: a fetch a tool makes itself from another lock (npm, pip, go,
-submodules), a script reached through another script, an address built from the environment or a file the check reads, and ssh
-configured on the runner. Those still fail at run time.
+The rule is per check and about what the check's OWN commands fetch over ssh, never about the job's `fetch_keys` alone: a cached
+check of the same job that fetches nothing renders. Detected: a command of the check, or a repository script it names (one
+level), that names an ssh URL, an scp-style git address or `GIT_SSH_COMMAND`, or runs `ssh`, `scp` or `sftp`. Not a fetch: git over
+https, and a lock that names an ssh source (a check that only reads one fetches nothing at run time). Not detectable, and still
+failing at run time: a fetch a tool makes itself from a lock or manifest (cargo, npm, pip, go, submodules), a script reached
+through another script, an address built from the environment or a file the check reads, and ssh configured on the runner.
 
 ### Registry read tokens: `fetch_tokens`
 
