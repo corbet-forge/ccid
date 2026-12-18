@@ -37,6 +37,24 @@ fn refuse_credential_keys(table: &str, keys: &[(&str, &Option<toml::Value>)]) ->
     Ok(())
 }
 
+/// The command that starts a unit (`systemctl`, or a path to it): one word of plain characters, found on `PATH` when it has no `/`.
+fn start_command(what: &str, command: &str) -> Result<()> {
+    let plain = !command.is_empty()
+        && command.len() <= 128
+        && command
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+        && !command.contains("..")
+        && !command.starts_with('-');
+    if plain {
+        Ok(())
+    } else {
+        Err(failure(format!(
+            "{what} must be one command word of letters, digits and . _ - /, got {command:?}"
+        )))
+    }
+}
+
 /// A systemd unit template name, `[a-z0-9-]+` (the instance is written after `@`).
 fn unit_name(what: &str, name: &str) -> Result<()> {
     let plain = !name.is_empty()
@@ -63,6 +81,12 @@ fn unit_name(what: &str, name: &str) -> Result<()> {
 pub struct Deliver {
     /// The template of the host unit the job starts (`<unit>@<instance>.service`); not deployed by ccid. Default `delivery`.
     pub unit: String,
+    /// The command that starts it (`<start> start --no-block <unit>@<instance>.service`): default `systemctl`, found on `PATH`.
+    pub start: String,
+    /// Where the `release` job puts the bundle with `release.json` and `SHA256SUMS`: `release` (assets of a forge release of this
+    /// repository: what the job token can write and the host unit fetches) or `package` (the generic package registry, which the
+    /// job token cannot write on the forge these workflows were tested on). Default `release`.
+    pub destination: String,
     // The keys earlier releases took, kept only to refuse them with the route that replaces them.
     secret: Option<toml::Value>,
     permit_repo: Option<toml::Value>,
@@ -75,6 +99,8 @@ impl Default for Deliver {
     fn default() -> Deliver {
         Deliver {
             unit: "delivery".to_owned(),
+            start: "systemctl".to_owned(),
+            destination: "release".to_owned(),
             secret: None,
             permit_repo: None,
             fetch_keys: None,
@@ -96,7 +122,15 @@ impl Deliver {
                 ("deadline_secs", &self.deadline_secs),
             ],
         )?;
-        unit_name("[deliver] unit", &self.unit)
+        unit_name("[deliver] unit", &self.unit)?;
+        start_command("[deliver] start", &self.start)?;
+        if !["release", "package"].contains(&self.destination.as_str()) {
+            return Err(failure(format!(
+                "[deliver] destination must be \"release\" or \"package\", got {:?}",
+                self.destination
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -108,6 +142,8 @@ impl Deliver {
 pub struct Publish {
     /// The template of the host unit the job starts (`<unit>@<commit>.service`). Default `release-publish`.
     pub unit: String,
+    /// The command that starts it: default `systemctl`, found on `PATH`.
+    pub start: String,
     // The keys earlier releases took, kept only to refuse them with the route that replaces them.
     read_secret: Option<toml::Value>,
     package_secret: Option<toml::Value>,
@@ -128,6 +164,7 @@ impl Default for Publish {
     fn default() -> Publish {
         Publish {
             unit: "release-publish".to_owned(),
+            start: "systemctl".to_owned(),
             read_secret: None,
             package_secret: None,
             crates_secret: None,
@@ -166,7 +203,8 @@ impl Publish {
                 ("scoop_tap", &self.scoop_tap),
             ],
         )?;
-        unit_name("[publish] unit", &self.unit)
+        unit_name("[publish] unit", &self.unit)?;
+        start_command("[publish] start", &self.start)
     }
 }
 

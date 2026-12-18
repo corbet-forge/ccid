@@ -796,7 +796,7 @@ jobs:
           "$CIDR_BIN" release promote --repo . --program 'tool' --work "$RUNNER_TEMP/promote"
   handoff:
     needs: [promote]
-    if: ${{ !cancelled() && needs.promote.result == 'success' }}
+    if: ${{ !cancelled() && needs.promote.result == 'success' && github.ref == 'refs/heads/main' }}
     runs-on: linux
     permissions:
       contents: read
@@ -811,5 +811,5 @@ jobs:
           printf 'REPO=%s\n' "$GITHUB_REPOSITORY" > "$dir/.$GITHUB_SHA.tmp"
           mv -f "$dir/.$GITHUB_SHA.tmp" "$dir/$GITHUB_SHA"
           # --no-block: the job only starts the unit; releases queue on the unit's own lock (one upload run at a time).
-          /run/current-system/sw/bin/systemctl start --no-block "release-publish@$GITHUB_SHA.service"
+          systemctl start --no-block "release-publish@$GITHUB_SHA.service"
           echo "started release-publish@$GITHUB_SHA; its outcome is the commit status release-publish"

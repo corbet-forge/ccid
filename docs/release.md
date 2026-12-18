@@ -208,8 +208,8 @@ committed; advisories stay a check on every commit, so a vulnerable lock is red 
 source archive), so a pack check has no key for it. Until 2026-12 it was refused, and an upload failed on the publisher host:
 `deno publish` takes the token only as `--token <value>`, and a key never goes into a command line there, so the release
 tool's publication of JSR is dry-run only. The repair is not in the table: the upload goes through JSR's HTTP API with the
-credential read from a file (the `Authorization` header from a file for `curl`), which the pipeline's `publish-jsr` job
-([pipeline.md](pipeline.md)) hands to the release tool as `--token-file`. The workflow
+credential read from a file (the `Authorization` header from a file for `curl`). That upload runs in the host unit that publishes the
+release ([pipeline.md](pipeline.md)), which holds the token as a systemd credential; no workflow job holds it. The workflow
 `.github/workflows/jsr-publish.yml` that earlier releases rendered (GitHub's OIDC) stays retired
 ([mirror-forges.md](mirror-forges.md)).
 

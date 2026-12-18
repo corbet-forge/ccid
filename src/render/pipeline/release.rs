@@ -192,7 +192,11 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
     // The hand-off: the channels are published by the host unit, which holds the keys. The job only starts it.
     let mut handoff = Job::new("handoff", RUNNER);
     handoff.needs = vec!["promote".into()];
-    handoff.condition = Some("${{ !cancelled() && needs.promote.result == 'success' }}".into());
+    // Only a dispatch on main hands anything to the unit (the same condition the delivery jobs have).
+    handoff.condition = Some(
+        "${{ !cancelled() && needs.promote.result == 'success' && github.ref == 'refs/heads/main' }}"
+            .into(),
+    );
     handoff.permissions = vec![("contents".into(), "read".into())];
     handoff.timeout_minutes = Some(5);
     handoff.steps.push(Step::run(
@@ -207,9 +211,7 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
              # --no-block: the job only starts the unit; releases queue on the unit's own lock (one upload run at a time).\n\
              {} start --no-block \"{}@$GITHUB_SHA.service\"\n\
              echo \"started {}@$GITHUB_SHA; its outcome is the commit status release-publish\"\n",
-            super::deliver::SYSTEMCTL,
-            config.unit,
-            config.unit
+            config.start, config.unit, config.unit
         ),
     ));
     jobs.push(handoff);

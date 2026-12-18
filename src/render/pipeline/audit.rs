@@ -9,7 +9,7 @@
 //! | `code`: runs the repository's or a dependency's code | no credential at all | remove every variable named like one first; never `uses:` |
 //! | `fetch`: fetches our tool, the source or an artifact, shows a status | the job token | never run a build, leg or seal command |
 //! | `holder`: runs one of our own binaries on files whose sums it checks | the job token and the read-only fetch credentials | run our binary (`$CIDR_BIN`, `$CIDD_BIN`, `ccid step-run`) and none of the build, leg and seal commands |
-//! | `handoff`: writes a request and starts a host unit | no credential at all | contain `systemctl start --no-block`, run no build, leg or seal command |
+//! | `handoff`: writes a request and starts a host unit | no credential at all | contain `start --no-block`, run no build, leg or seal command |
 //!
 //! No registry, provider or signing credential is an Actions secret, ever: a run of a push to any branch receives the repository's
 //! secrets, and the forge cannot scope a secret to a branch. Those credentials live in a HOST UNIT (a systemd credential of a unit
@@ -325,9 +325,9 @@ pub(crate) fn check(workflow: &str) -> Result<(), Vec<String>> {
                             "{at}: hands a request to a host unit and maps {variable}"
                         ));
                     }
-                    if !text.contains("systemctl start --no-block") {
+                    if !text.contains("start --no-block") {
                         problems.push(format!(
-                            "{at}: a handoff starts a host unit with systemctl start --no-block"
+                            "{at}: a handoff starts a host unit with start --no-block"
                         ));
                     }
                     if runs_code || text.contains("        uses:") {

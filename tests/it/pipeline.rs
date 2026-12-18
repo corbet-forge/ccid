@@ -254,9 +254,7 @@ fn a_delivery_starts_the_unit_with_a_request_that_names_the_repository_the_targe
     );
     assert!(text.contains("instance=\"$GITHUB_SHA.site\""));
     assert!(text.contains("printf 'REPO=%s\\nTARGET=%s\\nRUN=%s-%s\\n' \"$GITHUB_REPOSITORY\" 'site' \"${GITHUB_RUN_ID:?}\" \"${GITHUB_RUN_ATTEMPT:?}\""));
-    assert!(text.contains(
-        "/run/current-system/sw/bin/systemctl start --no-block \"delivery@$instance.service\""
-    ));
+    assert!(text.contains("systemctl start --no-block \"delivery@$instance.service\""));
     assert!(!text.contains("ROLLBACK_TO"));
     // The rollback names the version and refuses anything but a plain version id before it writes anything.
     let text = script(
@@ -333,7 +331,7 @@ fn deliveries_are_serialised_per_target_and_run_on_main_only() {
         );
     }
     // A delivery starts only after the build of the same run is green.
-    assert!(job(&workflow, "deliver-site").contains("needs: [build]"));
+    assert!(job(&workflow, "deliver-site").contains("needs: [release]"));
     let rollback = job(&workflow, "rollback-site");
     assert!(rollback.contains("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.target == 'site'"));
 }
@@ -1042,7 +1040,7 @@ fn a_binary_release_renders_the_flow_of_the_release_tool_as_the_golden() {
     assert!(
         handoff.contains("printf 'REPO=%s\\n' \"$GITHUB_REPOSITORY\" > \"$dir/.$GITHUB_SHA.tmp\"")
     );
-    assert!(handoff.contains("/run/current-system/sw/bin/systemctl start --no-block \"release-publish@$GITHUB_SHA.service\""));
+    assert!(handoff.contains("systemctl start --no-block \"release-publish@$GITHUB_SHA.service\""));
     assert!(job(&workflow, "handoff").contains("needs: [promote]"));
     assert_eq!(steps(job(&workflow, "handoff"))[0].1, "handoff");
     assert!(workflow.contains("# Declared channels: homebrew, scoop.\n"));
@@ -1436,7 +1434,9 @@ fn the_source_step_asks_the_forge_itself_when_the_runners_local_copy_lacks_the_c
 fn every_command_of_the_release_tool_a_workflow_calls_exists_in_the_tool() {
     // The commands of cidr at dfc5207 (`cidr release ...` and `cidr worker build`). A job that calls anything else could only fail
     // at run time (`release publish` and the taps belong to the host unit): ccid renders none.
-    const EXISTING: [&str; 11] = [
+    // `worker publish` exists; its destination `--to-release` (assets of a forge release of the repository, written with the job token)
+    // is what the delivery workflow waits for in the tool: the flag is the one rendered word that is not in the tool yet.
+    const EXISTING: [&str; 12] = [
         "release preflight",
         "release platforms",
         "release build",
@@ -1448,6 +1448,7 @@ fn every_command_of_the_release_tool_a_workflow_calls_exists_in_the_tool() {
         "release seal",
         "release promote",
         "worker build",
+        "worker publish",
     ];
     let mut seen = std::collections::BTreeSet::new();
     for root in [releasing(BINARY_TOML), delivering()] {
@@ -1476,4 +1477,122 @@ fn every_command_of_the_release_tool_a_workflow_calls_exists_in_the_tool() {
     }
     // The flow of a binary with both legs and a seal, and a worker build, call all of them but the repeat of `platforms`.
     assert_eq!(seen.len(), EXISTING.len(), "{seen:?}");
+}
+
+#[test]
+fn the_release_job_of_the_delivery_puts_the_bundle_into_a_release_of_this_repository_with_the_job_token(
+) {
+    let root = delivering();
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
+    let text = job(&workflow, "release");
+    // The job token alone (it writes releases and assets, not generic packages), after the build, only on main.
+    assert!(text.contains("needs: [build]") && text.contains("contents: write"));
+    assert!(
+        text.contains("if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}")
+    );
+    assert!(!text.contains("secrets."));
+    let all = steps(text);
+    let publish = all
+        .iter()
+        .find(|(name, _, _)| name == "Publish site")
+        .unwrap();
+    assert_eq!(publish.1, "holder");
+    assert!(publish.2.contains("CIDR_FORGE_TOKEN: ${{ github.token }}"));
+    let command = script(&workflow, "release", "Publish site");
+    assert!(
+        command.contains("\"$CIDR_BIN\" worker publish --out \"$RUNNER_TEMP/release/site\" --forge \"$GITHUB_SERVER_URL\" --owner \"$FORGE_OWNER\" --program 'site' --commit \"$GITHUB_SHA\" --token-file \"$token_file\" --to-release --repo \"$GITHUB_REPOSITORY\""),
+        "{command}"
+    );
+    assert!(command.contains("trap 'rm -f \"$token_file\"' EXIT"));
+    // It takes the build of this run, and the unit is started only after it.
+    assert!(all
+        .iter()
+        .any(|(_, _, body)| body.contains("name: release-site")));
+    assert!(job(&workflow, "deliver-site").contains("needs: [release]"));
+    // The destination is a parameter: the generic package registry takes no extra word; anything else is refused.
+    let manifest = format!("{MANIFEST}\n[deliver]\ndestination = \"package\"\n");
+    let package = repository(
+        &manifest,
+        &[
+            (".ci/release.toml", RELEASE_TOML),
+            (".ci/delivery.toml", DELIVERY_TOML),
+        ],
+    );
+    render(package.path(), false).unwrap();
+    let command = script(
+        &read(package.path(), ".forgejo/workflows/deliver.yml"),
+        "release",
+        "Publish site",
+    );
+    assert!(
+        command.contains("--token-file \"$token_file\"\n") && !command.contains("--to-release"),
+        "{command}"
+    );
+    let bad = repository(
+        &format!("{MANIFEST}\n[deliver]\ndestination = \"cloud\"\n"),
+        &[
+            (".ci/release.toml", RELEASE_TOML),
+            (".ci/delivery.toml", DELIVERY_TOML),
+        ],
+    );
+    assert!(render(bad.path(), false)
+        .unwrap_err()
+        .to_string()
+        .contains("destination"));
+}
+
+#[test]
+fn the_start_command_is_a_key_that_defaults_to_systemctl_and_the_release_handoff_runs_on_main_only()
+{
+    let root = releasing(BINARY_TOML);
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/release.yml");
+    let handoff = script(
+        &workflow,
+        "handoff",
+        "Hand the release to the publication unit",
+    );
+    assert!(
+        handoff.contains("\nsystemctl start --no-block \"release-publish@$GITHUB_SHA.service\"\n"),
+        "{handoff}"
+    );
+    assert!(!workflow.contains("/run/current-system"));
+    assert!(job(&workflow, "handoff")
+        .contains("needs.promote.result == 'success' && github.ref == 'refs/heads/main'"));
+    // A path to the command, for a host where it is not on PATH; a word that is no command is refused.
+    let manifest = format!("{MANIFEST}\n[publish]\nstart = \"/usr/bin/systemctl\"\n");
+    let custom = repository(&manifest, &[(".ci/release.toml", BINARY_TOML)]);
+    render(custom.path(), false).unwrap();
+    assert!(read(custom.path(), ".forgejo/workflows/release.yml")
+        .contains("/usr/bin/systemctl start --no-block "));
+    for bad in ["a b", "x;y", "../x", "-x", ""] {
+        let manifest = format!("{MANIFEST}\n[publish]\nstart = \"{bad}\"\n");
+        let root = repository(&manifest, &[(".ci/release.toml", BINARY_TOML)]);
+        assert!(
+            render(root.path(), false)
+                .unwrap_err()
+                .to_string()
+                .contains("command word"),
+            "{bad:?}"
+        );
+    }
+    let delivery = delivering();
+    render(delivery.path(), false).unwrap();
+    let deliver = read(delivery.path(), ".forgejo/workflows/deliver.yml");
+    assert!(
+        deliver.contains("\n          systemctl start --no-block \"delivery@$instance.service\"\n")
+            && !deliver.contains("/run/current-system")
+    );
+    let manifest = format!("{MANIFEST}\n[deliver]\nstart = \"/usr/bin/systemctl\"\n");
+    let custom = repository(
+        &manifest,
+        &[
+            (".ci/release.toml", RELEASE_TOML),
+            (".ci/delivery.toml", DELIVERY_TOML),
+        ],
+    );
+    render(custom.path(), false).unwrap();
+    assert!(read(custom.path(), ".forgejo/workflows/deliver.yml")
+        .contains("/usr/bin/systemctl start --no-block"));
 }

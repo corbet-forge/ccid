@@ -29,39 +29,63 @@ recorded release with the JOB TOKEN alone, and their LAST job only hands a reque
 | delivery | `deliver-<target>` after `build` | `<unit>@<commit>.<target>.service`, default unit `delivery` | named `<commit>.<target>`: `REPO`, `TARGET`, `RUN=<run id>-<attempt>` |
 | rollback | `rollback-<target>` (dispatch on main) | `<unit>@<commit>.<target>.rollback-<run id>.service` | as a delivery, plus `ROLLBACK_TO=<version id>` (a plain version id: letters, digits, `.`, `_`, `-`) |
 
-The unit's name is the `unit` key of `[publish]` / `[deliver]` (a lowercase name with digits and hyphens). The command is
-`/run/current-system/sw/bin/systemctl start --no-block`, the one the build host's own hand-off has always used; the job returns at
-once and the unit queues its own runs. The release unit exists on the build host today (`release-publish@`); the delivery unit is
-not deployed yet, and its request shape above is the proposal it is built to. ccid refuses the keys earlier releases of it took
-(`secret`, `package_secret`, `permit_repo`, `fetch_keys`, `deadline_secs` of `[deliver]`; `read_secret`, `package_secret`,
-`*_secret` and the tap repositories of `[publish]`), naming this route.
+The unit's name is the `unit` key of `[publish]` / `[deliver]` (a lowercase name with digits and hyphens), and the command that starts
+it is the `start` key (default `systemctl`, found on `PATH`; a path for a host where it is not): `<start> start --no-block
+<unit>@<instance>.service`. The job returns at once and the unit queues its own runs. The runner account may start exactly the unit
+templates for a 40-hex instance (a rule of the host, not of ccid). The release unit exists on some hosts today; the delivery unit is
+not deployed, and the request shape above is the proposal it is built to. ccid refuses the keys earlier drafts took (`secret`,
+`package_secret`, `permit_repo`, `fetch_keys`, `deadline_secs` of `[deliver]`; `read_secret`, `package_secret`, `*_secret` and the tap
+repositories of `[publish]`), naming this route.
+
+### The unit's contract: the request is an untrusted claim
+
+The request directory is writable by every job of the runner account, and a job of ANY branch of the repository can start the
+unit. So the unit treats everything in a request (`REPO`, `TARGET`, `RUN`, `ROLLBACK_TO`) and the instance name as UNTRUSTED claims
+and re-derives or verifies each one:
+
+| Claim | Verified or re-derived from |
+|---|---|
+| the repository | the release the unit fetches: it reads the repository's own forge release by the commit, never the repository named in a request file it did not check |
+| the commit | the commit's signature (an allowed key) and that it is main's head or an ancestor of it, read from the forge |
+| the target | the permit of the product family, which names the targets, their accounts and Workers; a target the permit does not name is refused |
+| the bundle | the release's `SHA256SUMS` and `release.json`, hash by hash, before anything is unpacked |
+| the CI status and the version to roll back to | the commit statuses of the forge; a rollback version only from the versions the Worker holds |
+| the run id | used only to name the journal; a repeated one is refused, never overwritten |
+
+The unit never builds: it holds the provider's token and the product's build code (and its dependencies' build scripts) must never
+run beside it. The `release` job of the delivery workflow builds nothing with a credential either; it only publishes what the
+credential-free `build` job made.
 
 ## Delivery: `[deliver]`
 
 ```toml
 [deliver]
-unit = "delivery"      # optional: the template of the host unit that holds the provider's token
+unit = "delivery"        # optional: the template of the host unit that holds the provider's token
+start = "systemctl"      # optional: the command that starts it
+destination = "release"  # optional: where the release job puts the bundle: "release" (a forge release of this repository) or "package"
 ```
 
 The targets are the file's: every `[[target]]` of `.ci/delivery.toml` must use the `cloudflare-worker` driver and name a
 `kind = "worker"` program of `.ci/release.toml`.
 
 ```text
-push to main:   build (no credential) -> deliver-<target> (starts the unit)
-dispatch:       rollback-<target>      (starts the unit with the rollback request)
+push to main:   build (no credential) -> release (job token) -> deliver-<target> (starts the unit)
+dispatch:       rollback-<target>                                (starts the unit with the rollback request)
 ```
 
-* `build` runs the repository's code (the release tool's `worker build`) in a job that holds no credential. It shows that the
-  release builds and hands the bundle and its `SHA256SUMS` over as artifacts of the run.
-* `deliver-<target>` and `rollback-<target>` hold nothing and run on `linux`: one `handoff` step. The unit reads the permit from
-  the product family's private declarations repository with its own read key, builds and publishes the release itself without the
-  provider's token, runs the delivery tool with it, and sets the commit status `delivery/<target>` (`pending` with `awaiting the
-  permit` or `awaiting first activation` when the permit says so).
+* `build` runs the repository's code (the release tool's `worker build`) in a job that holds no credential and hands the bundle,
+  `release.json` and `SHA256SUMS` over as artifacts of the run.
+* `release` puts those files where the unit can fetch them with nothing but the forge: as ASSETS of a forge release of this
+  repository, written with the job token (it can write releases and assets; it cannot write generic packages, see below). It runs
+  `cidr worker publish ... --to-release --repo <this repository>`: **`--to-release` is the flag the release tool does not have yet**
+  (its `worker publish` writes to the generic package registry today; `destination = "package"` renders that older form, which the
+  job token cannot complete on the tested forge). The job goes with the tool's change of destination.
+* `deliver-<target>` and `rollback-<target>` hold nothing and run on `linux`: one `handoff` step, after the release exists. The
+  unit fetches the release's assets, verifies them (the contract above), reads the permit from the product family's private
+  declarations repository with its own read key, runs the delivery tool with the provider's token, and sets the commit status
+  `delivery/<target>` (`pending` with `awaiting the permit` or `awaiting first activation` when the permit says so).
 * `deliver-<target>` of a newer push waits for the one running (`concurrency: deliver-<target>`, no cancel); the delivery tool ends
   "superseded" through its own comparison with the live version.
-
-Why the unit builds again instead of taking the job's bundle: the job token cannot write generic packages on the forge these
-workflows run on (see below), and a host unit is the one place that may hold a credential that can.
 
 ## Release: `[publish]`
 
@@ -87,7 +111,7 @@ preflight -> build -> upload -> leg-windows -> leg-macos -> promote -> handoff
 | `upload` | tools, source, the build of this run, `release upload --from` (the draft of the exact commit, every file checked by size) | the job token |
 | `leg-<os>` | on that OS label, only when the version holds a platform of it (the `build` job says so in its outputs), one after the other: `leg fetch`, `leg run` (the leg's command), `leg put` | the job token, except `leg run`: none |
 | `promote` | `stage`, `seal` (the repository's seal command: none), `promote`: the draft becomes the public release | the job token, except `seal`: none |
-| `handoff` | writes `REPO=<owner/name>` to the request directory and starts `<unit>@<commit>.service` | nothing |
+| `handoff` | after `promote`, on main only: writes `REPO=<owner/name>` to the request directory and starts `<unit>@<commit>.service` | nothing |
 
 Every step of the tool runs with the run's commit in `CI_COMMIT_SHA`. The legs fetch the tool for their own label
 (`CCID_TOOL_TRIPLE` of the runner); the release tool's names (`CIDR_*`) win over the old `CCID_*` ones, which are read for one
@@ -128,12 +152,20 @@ configuration. The runner's git configuration may route the forge's address to a
 repository (a real run found this); the step asks again and then the forge itself with the system configuration off, like the check
 shim.
 
+### The name rule is defence in depth, not the boundary
+
+The refusal of a secret named like a registry, provider or signing credential (`render` and `render --check`; the dotted and the
+bracket form, and a computed name or `toJSON(secrets)`) is a rule about NAMES: a secret called `X1` that holds a registry token
+passes it. It stops the mistake and the plain hand edit, and it makes the host-unit route the one the tooling points to. The
+boundary is the host unit, which a branch can only start, not this check.
+
 ### Starting a tool with the read-only fetch keys: `ccid step-run`
 
 `ccid step-run --fetch-key NAME --known-host LINE -- COMMAND` is the preparation `job-run` does for `fetch_keys` (key files, host
 keys never accepted on first use, `GIT_SSH_COMMAND`, every `CCID_FETCH_KEY_*` removed from the command's environment) for one
-command, with no checkout and no manifest; the command is exec'd. No rendered workflow uses it at the moment (the delivery tool
-runs in the host unit); it remains for a job that has to start a tool that reads a private repository over ssh.
+command, with no checkout and no manifest; the command is exec'd. No rendered workflow uses it any more (the delivery tool runs in the host
+unit). It stays as a documented subcommand for users: a job of any repository that has to start a tool that reads a private repository
+over ssh with the read-only deploy keys of `fetch_keys` (tested, and the same preparation `job-run` gives a job).
 
 ### Assumptions about the runner and the forge
 

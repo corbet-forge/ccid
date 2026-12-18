@@ -5,12 +5,14 @@
 - Release and delivery are jobs of the repository's pipeline, and no publishing credential is an Actions secret. A manifest with
   a `[publish]` table and a `.ci/release.toml` renders `.forgejo/workflows/release.yml` (or `release-<program>.yml`): `preflight`,
   `build`, `upload`, one leg per declared OS on its own label, `promote` (stage, seal, promote) and `handoff`; a `[deliver]`
-  table and a `.ci/delivery.toml` render `.forgejo/workflows/deliver.yml`: `build`, `deliver-<target>` and `rollback-<target>`.
+  table and a `.ci/delivery.toml` render `.forgejo/workflows/deliver.yml`: `build`, `release`, `deliver-<target>` and `rollback-<target>`.
   Everything up to the built, recorded release uses the job token alone; the last job only writes a request file and starts a HOST
-  UNIT (`<unit>@<instance>.service`, `unit` is a parameter: default `release-publish` and `delivery`) that holds the keys, checks
-  the gates again and publishes every channel the release table declares. The keys earlier drafts took (`secret`, `permit_repo`,
+  UNIT (`<unit>@<instance>.service`, `unit` is a parameter: default `release-publish` and `delivery`) that holds the keys and `start` is the command that starts it (default `systemctl`); the unit never builds: the delivery
+  workflow's `release` job (job token) puts the bundle, `release.json` and `SHA256SUMS` into a forge release of the repository (`[deliver] destination`;
+  it waits for `cidr worker publish --to-release`), and the unit fetches and verifies them, checks the gates again and publishes every channel the release table declares. The keys earlier drafts took (`secret`, `permit_repo`,
   `fetch_keys`, `read_secret`, every `*_secret`) are refused naming that route; so is any workflow that maps a secret named like a
-  registry, provider or signing credential (`render` and `render --check`). Channels (`crate`, `npm`, `pypi` kinds, `channels`,
+  registry, provider or signing credential (`render` and `render --check`; a name rule, defence in depth: the boundary is the host unit, whose request is an untrusted claim,
+  `docs/pipeline.md`). The release `handoff` runs on main only. Channels (`crate`, `npm`, `pypi` kinds, `channels`,
   `[program.homebrew]`, `[program.scoop]`) are declared, validated and listed in the workflow header; an Intel macOS platform is
   refused; JSR is accepted in `[release] registries` (it was refused). New subcommand `ccid step-run`, the `job-run` preparation of
   `fetch_keys` for one command; `tools.<name>` channel members for our tools; the source step falls back to the forge when the
