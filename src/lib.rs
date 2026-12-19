@@ -15,7 +15,6 @@ use std::{
 pub const DEV_PROFILE: &str = include_str!("../profiles/dev.toml");
 
 pub use ccidl::fleet;
-use ccidl::runner;
 #[cfg(all(windows, feature = "windows-experimental"))]
 use ccidl::windows;
 pub(crate) use ccidl::{event, failure, read_named, set, strings, validate_command, value};
@@ -36,7 +35,7 @@ pub mod contributed;
 pub mod coverage;
 mod dependency;
 pub mod first_party;
-mod fixtures;
+pub mod fixtures;
 pub mod float;
 mod heavy_lock;
 #[cfg(unix)]

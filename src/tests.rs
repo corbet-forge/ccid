@@ -532,3 +532,45 @@ fn history_checks_are_commit_keyed_or_uncached() {
         .get("history")
         .is_none());
 }
+
+#[test]
+fn the_standard_check_joins_the_verify_job_in_the_mode_of_the_manifest() {
+    let base = "schema = 1\nproject = \"demo\"\n\n[render]\nrender_schema = 3\n\n[checks.test]\nkind = \"commands\"\ncommands = [[\"true\"]]\n\n[jobs.verify]\nscheduler = \"forgejo\"\nchecks = [\"test\"]\nworkflow = \"ci\"\ncommand = [\"ccid:run-declared-checks\"]\n";
+    let m = crate::parse_manifest(base.as_bytes()).unwrap();
+    assert!(m.checks.contains_key(crate::portable_paths::CHECK));
+    assert!(m.jobs["verify"].names_check(crate::portable_paths::CHECK));
+    let enforce = format!("{base}\n[portable_paths]\nmode = \"enforce\"\n");
+    let m = crate::parse_manifest(enforce.as_bytes()).unwrap();
+    assert!(format!("{:?}", m.checks[crate::portable_paths::CHECK]).contains("enforce"));
+    let bad = format!("{base}\n[portable_paths]\nmode = \"x\"\n");
+    assert!(crate::parse_manifest(bad.as_bytes()).is_err());
+    // a repository's own check of that name wins; a job of another kind is left alone
+    let own =
+        format!("{base}\n[checks.portable-paths]\nkind = \"commands\"\ncommands = [[\"true\"]]\n");
+    let m = crate::parse_manifest(own.as_bytes()).unwrap();
+    assert!(!m.jobs["verify"].names_check(crate::portable_paths::CHECK));
+    // a verify job with its own command: the check runs INSIDE that job after its command (one checkout, one slot), in the manifest's mode, and there is no second job
+    let own_command = base.replace("[\"ccid:run-declared-checks\"]", "[\"bash\", \"run.sh\"]");
+    let m = crate::parse_manifest(own_command.as_bytes()).unwrap();
+    assert!(!m.jobs["verify"].names_check(crate::portable_paths::CHECK));
+    assert!(!m.jobs.contains_key(crate::portable_paths::CHECK));
+    assert!(format!("{:?}", m.jobs["verify"]).contains("fold_portable_paths: Some(\"report\")"));
+    let m = crate::parse_manifest(
+        format!("{own_command}\n[portable_paths]\nmode = \"enforce\"\n").as_bytes(),
+    )
+    .unwrap();
+    assert!(format!("{:?}", m.jobs["verify"]).contains("fold_portable_paths: Some(\"enforce\")"));
+    // no verify job at all: the check is a small job of its own
+    let no_verify = "schema = 1\nproject = \"demo\"\n\n[render]\nrender_schema = 3\n\n[checks.test]\nkind = \"commands\"\ncommands = [[\"true\"]]\n";
+    let m = crate::parse_manifest(no_verify.as_bytes()).unwrap();
+    assert!(m.jobs[crate::portable_paths::CHECK].names_check(crate::portable_paths::CHECK));
+    assert!(
+        format!("{:?}", m.jobs[crate::portable_paths::CHECK]).contains("runs_on: Some(\"linux\")")
+    );
+    // no render_schema (the repository pins its own ccid): left alone
+    let none = "schema = 1\nproject = \"demo\"\n\n[checks.test]\nkind = \"commands\"\ncommands = [[\"true\"]]\n";
+    assert!(!crate::parse_manifest(none.as_bytes())
+        .unwrap()
+        .checks
+        .contains_key(crate::portable_paths::CHECK));
+}
