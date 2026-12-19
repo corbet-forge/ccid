@@ -17,7 +17,8 @@
 //! workflow: no registry, provider or signing credential is an Actions secret. The last job, `handoff`, holds no key; it writes a
 //! request and starts the HOST UNIT (`<unit>@<commit>.service`, by default `release-publish`), which holds the keys as systemd credentials,
 //! re-checks the gates itself (signed commit, on main, CI status, the record's hashes) and publishes every declared channel with a
-//! journal for each destination. The request file is `REPO=<owner/name>`, named after the commit. What this workflow builds before
+//! journal for each destination. The request file is `REPO=<owner/name>` and `TAG=<tag>` (`v<version>`, or
+//! `<program>-v<version>` when the repository declares several programs), named after the commit. What this workflow builds before
 //! the hand-off is a CI check of the release, never the authority for what goes out: the unit verifies the commit itself.
 
 use super::decl::Program;
@@ -146,10 +147,17 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
         "release-build",
         "${{ runner.temp }}/build",
     ));
-    draft.steps.push(token_step(
-        "Upload",
-        &format!("\"$CIDR_BIN\" release upload --repo . {which} --from \"$RUNNER_TEMP/build\""),
-    ));
+    draft.steps.push(
+        token_step(
+            "Upload",
+            &format!("\"$CIDR_BIN\" release upload --repo . {which} --from \"$RUNNER_TEMP/build\""),
+        )
+        .id("upload"),
+    );
+    draft.outputs = vec![(
+        "version".into(),
+        "${{ steps.upload.outputs.version }}".into(),
+    )];
     jobs.push(draft);
 
     // The legs, one after the other, each on its own label, each only when the version holds a platform of that OS.
@@ -225,28 +233,37 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
 
     // The hand-off: the channels are published by the host unit, which holds the keys. The job only starts it.
     let mut handoff = Job::new("handoff", RUNNER);
-    handoff.needs = vec!["promote".into()];
+    handoff.needs = vec!["upload".into(), "promote".into()];
     // Only a dispatch on main hands anything to the unit (the same condition the delivery jobs have).
     handoff.condition = Some(format!(
         "${{{{ !cancelled() && needs.promote.result == 'success' && {MAIN_ONLY} }}}}"
     ));
     handoff.permissions = vec![("contents".into(), "read".into())];
     handoff.timeout_minutes = Some(5);
-    handoff.steps.push(Step::run(
-        "Hand the release to the publication unit",
-        Role::Handoff,
-        format!(
-            "set -eu\n\
-             # The host declares the request directory once; it lies in the runner's state directory, the HOME of the job.\n\
-             dir=\"${{CCID_RELEASE_REQUEST_DIR:-$HOME/requests/release}}\"\n\
-             printf 'REPO=%s\\n' \"$GITHUB_REPOSITORY\" > \"$dir/.$GITHUB_SHA.tmp\"\n\
-             mv -f \"$dir/.$GITHUB_SHA.tmp\" \"$dir/$GITHUB_SHA\"\n\
-             # --no-block: the job only starts the unit; releases queue on the unit's own lock (one upload run at a time).\n\
-             {} start --no-block \"{}@$GITHUB_SHA.service\"\n\
-             echo \"started {}@$GITHUB_SHA; its outcome is the commit status release-publish\"\n",
-            config.start, config.unit, config.unit
-        ),
-    ));
+    let tag = if several {
+        format!("{}-v\"$RELEASE_VERSION\"", quote(&program.name))
+    } else {
+        "\"v$RELEASE_VERSION\"".to_owned()
+    };
+    handoff.steps.push(
+        Step::run(
+            "Hand the release to the publication unit",
+            Role::Handoff,
+            format!(
+                "set -eu\n\
+                 # The host declares the request directory once; it lies in the runner's state directory, the HOME of the job.\n\
+                 dir=\"${{CCID_RELEASE_REQUEST_DIR:-$HOME/requests/release}}\"\n\
+                 case \"$RELEASE_VERSION\" in ''|*[!0-9.]*) echo \"the release names no plain version: $RELEASE_VERSION\" >&2; exit 1 ;; esac\n\
+                 printf 'REPO=%s\\nTAG=%s\\n' \"$GITHUB_REPOSITORY\" {tag} > \"$dir/.$GITHUB_SHA.tmp\"\n\
+                 mv -f \"$dir/.$GITHUB_SHA.tmp\" \"$dir/$GITHUB_SHA\"\n\
+                 # --no-block: the job only starts the unit; releases queue on the unit's own lock (one upload run at a time).\n\
+                 {} start --no-block \"{}@$GITHUB_SHA.service\"\n\
+                 echo \"started {}@$GITHUB_SHA; its outcome is the commit status release-publish\"\n",
+                config.start, config.unit, config.unit
+            ),
+        )
+        .env("RELEASE_VERSION", "${{ needs.upload.outputs.version }}"),
+    );
     jobs.push(handoff);
 
     let name = if several {
@@ -340,7 +357,7 @@ mod tests {
         ));
         assert!(text.contains("what this run builds before it is the CI check"));
         assert!(!text.contains("publish-") && !text.contains("secrets."));
-        assert!(text.contains("\n  handoff:\n    needs: [promote]\n"));
+        assert!(text.contains("\n  handoff:\n    needs: [upload, promote]\n"));
         crate::render::pipeline::audit::check(text).unwrap();
     }
 

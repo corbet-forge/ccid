@@ -1036,10 +1036,17 @@ fn a_binary_release_renders_the_flow_of_the_release_tool_as_the_golden() {
         "{handoff}"
     );
     assert!(
-        handoff.contains("printf 'REPO=%s\\n' \"$GITHUB_REPOSITORY\" > \"$dir/.$GITHUB_SHA.tmp\"")
+        handoff.contains("printf 'REPO=%s\\nTAG=%s\\n' \"$GITHUB_REPOSITORY\" \"v$RELEASE_VERSION\" > \"$dir/.$GITHUB_SHA.tmp\""),
+        "{handoff}"
     );
     assert!(handoff.contains("systemctl start --no-block \"release-publish@$GITHUB_SHA.service\""));
-    assert!(job(&workflow, "handoff").contains("needs: [promote]"));
+    assert!(job(&workflow, "handoff").contains("needs: [upload, promote]"));
+    assert!(job(&workflow, "upload").contains("        id: upload\n"));
+    assert!(job(&workflow, "upload")
+        .contains("    outputs:\n      version: ${{ steps.upload.outputs.version }}\n"));
+    assert!(job(&workflow, "handoff").contains(
+        "        env:\n          RELEASE_VERSION: ${{ needs.upload.outputs.version }}\n"
+    ));
     assert_eq!(steps(job(&workflow, "handoff"))[0].1, "handoff");
     assert!(workflow.contains("# Declared channels: homebrew, scoop.\n"));
     // A release is a deliberate dispatch, never a push.
@@ -1261,6 +1268,83 @@ fn a_release_workflow_that_exposes_a_credential_to_the_build_is_refused_by_check
         let error = render(root.path(), true).unwrap_err().to_string();
         assert!(error.contains("exposes a credential"), "{what}: {error}");
     }
+}
+
+#[test]
+fn the_release_handoff_names_the_public_tag_when_the_repository_declares_several_programs() {
+    let second = BINARY_TOML.replace(
+        "[[program]]\nname = \"wheel\"\nkind = \"tap\"\n",
+        "[[program]]\nname = \"other\"\nkind = \"crate\"\nversion = \"Cargo.toml\"\n",
+    );
+    assert_ne!(second, BINARY_TOML);
+    let root = releasing(&second);
+    let report = render(root.path(), false).unwrap();
+    assert!(report
+        .files
+        .contains(&".forgejo/workflows/release-other.yml".into()));
+    let workflow = read(root.path(), ".forgejo/workflows/release-other.yml");
+    let handoff = script(
+        &workflow,
+        "handoff",
+        "Hand the release to the publication unit",
+    );
+    assert!(
+        handoff.contains("'other'-v\"$RELEASE_VERSION\""),
+        "{handoff}"
+    );
+    assert!(!handoff.contains("\"v$RELEASE_VERSION\""), "{handoff}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_release_handoff_writes_the_repository_and_the_tag() {
+    let root = releasing(BINARY_TOML);
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/release.yml");
+    let handoff = script(
+        &workflow,
+        "handoff",
+        "Hand the release to the publication unit",
+    );
+    let work = tempfile::tempdir().unwrap();
+    let requests = work.path().join("requests");
+    fs::create_dir_all(&requests).unwrap();
+    executable(&work.path().join("systemctl"), "#!/bin/sh\nexit 0\n");
+    let path = format!(
+        "{}:{}",
+        work.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let home = work.path().to_str().unwrap().to_owned();
+    let requests_dir = requests.to_str().unwrap().to_owned();
+    let run = |version: &str| {
+        bash(
+            &handoff,
+            work.path(),
+            &[
+                ("HOME", home.as_str()),
+                ("CCID_RELEASE_REQUEST_DIR", requests_dir.as_str()),
+                ("GITHUB_REPOSITORY", "o/r"),
+                ("GITHUB_SHA", "abc"),
+                ("RELEASE_VERSION", version),
+                ("PATH", path.as_str()),
+            ],
+        )
+    };
+    let output = run("1.2.3");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(requests.join("abc")).unwrap(),
+        "REPO=o/r\nTAG=v1.2.3\n"
+    );
+    fs::remove_file(requests.join("abc")).unwrap();
+    let output = run("1.2.3;rm");
+    assert!(!output.status.success(), "{output:?}");
+    assert!(!requests.join("abc").exists());
 }
 
 #[cfg(unix)]

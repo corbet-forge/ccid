@@ -282,6 +282,8 @@ jobs:
       statuses: read
     env:
       CI_COMMIT_SHA: ${{ github.sha }}
+    outputs:
+      version: ${{ steps.upload.outputs.version }}
     steps:
       # ccid-role: fetch
       - name: Fetch our tools
@@ -390,6 +392,7 @@ jobs:
           path: ${{ runner.temp }}/build
       # ccid-role: holder
       - name: Upload
+        id: upload
         env:
           CIDR_FORGE_TOKEN: ${{ github.token }}
         run: |
@@ -798,7 +801,7 @@ jobs:
           set -eu
           "$CIDR_BIN" release promote --repo . --program 'tool' --work "$RUNNER_TEMP/promote"
   handoff:
-    needs: [promote]
+    needs: [upload, promote]
     if: ${{ !cancelled() && needs.promote.result == 'success' && github.ref == 'refs/heads/main' }}
     runs-on: linux
     permissions:
@@ -807,11 +810,14 @@ jobs:
     steps:
       # ccid-role: handoff
       - name: Hand the release to the publication unit
+        env:
+          RELEASE_VERSION: ${{ needs.upload.outputs.version }}
         run: |
           set -eu
           # The host declares the request directory once; it lies in the runner's state directory, the HOME of the job.
           dir="${CCID_RELEASE_REQUEST_DIR:-$HOME/requests/release}"
-          printf 'REPO=%s\n' "$GITHUB_REPOSITORY" > "$dir/.$GITHUB_SHA.tmp"
+          case "$RELEASE_VERSION" in ''|*[!0-9.]*) echo "the release names no plain version: $RELEASE_VERSION" >&2; exit 1 ;; esac
+          printf 'REPO=%s\nTAG=%s\n' "$GITHUB_REPOSITORY" "v$RELEASE_VERSION" > "$dir/.$GITHUB_SHA.tmp"
           mv -f "$dir/.$GITHUB_SHA.tmp" "$dir/$GITHUB_SHA"
           # --no-block: the job only starts the unit; releases queue on the unit's own lock (one upload run at a time).
           systemctl start --no-block "release-publish@$GITHUB_SHA.service"
