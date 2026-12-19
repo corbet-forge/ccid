@@ -115,13 +115,30 @@ impl Command {
 }
 
 /// What [`Command::new`] gives every child: the placement fixture, no machine admission gates, a private heavy-eval
-/// lock, and none of the job's routing: a child derives its own target directory, as it does outside a job.
+/// lock, a private cache root, and none of the job's routing or `CCID_` variables.
 fn isolate(command: &mut std::process::Command) {
-    command.env("CCID_PLACEMENT_FILE", PLACEMENT_FIXTURE);
     for name in MACHINE_ADMISSION.iter().chain(&JOB_ROUTING) {
         command.env_remove(name);
     }
+    // Every `CCID_` name the job exported (result and remote caches, scratch root, channel and fleet files, tokens): a test
+    // that needs one sets it after `new`.
+    let named: Vec<std::ffi::OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .chain(command.get_envs().map(|(name, _)| name.to_owned()))
+        .filter(|name| name.to_string_lossy().starts_with("CCID_"))
+        .collect();
+    for name in named {
+        command.env_remove(name);
+    }
+    command.env("CCID_PLACEMENT_FILE", PLACEMENT_FIXTURE);
     command.env("CCID_HEAVY_LOCK", private_heavy_lock());
+    // A child that names no target derives a pool under the cache root: this process's own, never the machine's.
+    command.env("CI_CACHE_ROOT", private_cache_root());
+}
+
+/// The cache root children of this test process derive their target directories under (see [`isolate`]).
+fn private_cache_root() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("ccid-it-{}.cache", std::process::id()))
 }
 
 impl std::ops::Deref for Command {
@@ -190,16 +207,13 @@ fn test_processes_never_inherit_the_machine_admission_or_heavy_lock() {
     );
 }
 
-/// No child of a test sees the job's target or cache-child state, whatever the job exported.
+/// No child of a test sees the job's target, cache-child state or any other `CCID_` variable, whatever the job exported,
+/// and a child that derives its target does so under this process's own cache root.
 #[cfg(unix)]
 #[test]
 fn a_test_child_never_builds_in_the_jobs_target() {
-    let mut command = std::process::Command::new("sh");
-    command.args([
-        "-c",
-        "printf '%s|%s|%s|%s|%s|%s' \"${CARGO_TARGET_DIR-unset}\" \"${CARGO_BUILD_TARGET_DIR-unset}\" \"${CCID_TARGET_LOCK_HELD-unset}\" \"${CCID_CACHE_CHILD-unset}\" \"${CCID_RECEIPT-unset}\" \"${CCID_TOOL_IDENTITY-unset}\"",
-    ]);
     // The job's values, as a runner's `test` check hands them to cargo test (set on this child only: no race).
+    let mut command = std::process::Command::new("sh");
     for (name, value) in [
         ("CARGO_TARGET_DIR", "/job/target"),
         ("CARGO_BUILD_TARGET_DIR", "/job/target"),
@@ -207,13 +221,24 @@ fn a_test_child_never_builds_in_the_jobs_target() {
         ("CCID_CACHE_CHILD", "1"),
         ("CCID_RECEIPT", ".ccid/results/test.jsonl"),
         ("CCID_TOOL_IDENTITY", "x"),
+        ("CCID_RESULT_CACHE", "/job/verdicts"),
+        ("CI_CACHE_ROOT", "/job/cache"),
     ] {
         command.env(name, value);
     }
     isolate(&mut command);
-    let output = command.output().unwrap();
+    let output = command
+        .args([
+            "-c",
+            "printf '%s|%s|%s|%s|%s|%s|%s|%s' \"${CARGO_TARGET_DIR-unset}\" \"${CARGO_BUILD_TARGET_DIR-unset}\" \"${CCID_TARGET_LOCK_HELD-unset}\" \"${CCID_CACHE_CHILD-unset}\" \"${CCID_RECEIPT-unset}\" \"${CCID_TOOL_IDENTITY-unset}\" \"${CCID_RESULT_CACHE-unset}\" \"$CI_CACHE_ROOT\"",
+        ])
+        .output()
+        .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "unset|unset|unset|unset|unset|unset"
+        format!(
+            "unset|unset|unset|unset|unset|unset|unset|{}",
+            private_cache_root().display()
+        )
     );
 }
