@@ -3251,3 +3251,62 @@ fn bind_tool_is_order_independent_for_three_tools() {
     assert_eq!(first, second);
     assert_eq!(first.len(), 3);
 }
+
+/// The runners' shape (read on a runner): `CC="sccache-corbet cc"`, `CXX="sccache-corbet c++"`, `RUSTC_WRAPPER=kache-corbet`,
+/// every program on `PATH` by its bare name. A cargo check keys the compilers, not the whole `CC` value as one program name.
+#[cfg(unix)]
+#[test]
+fn a_cargo_check_on_the_runners_keys_the_compiler_behind_a_launcher() {
+    let tools = tempfile::tempdir().unwrap();
+    fake_toolchain(tools.path(), "1.100.0 stable");
+    for (name, answer) in [
+        ("cc", "cc (GCC) 15.3.0"),
+        ("c++", "c++ (GCC) 15.3.0"),
+        ("sccache-corbet", "launcher one"),
+        ("kache-corbet", "wrapper one"),
+    ] {
+        ccidl::testkit::write_program(
+            &tools.path().join(name),
+            format!("#!/bin/sh\nif [ \"$1\" = -dumpmachine ]; then echo x86_64-linux-gnu; else echo '{answer}'; fi\n"),
+        );
+    }
+    let mut env = environment();
+    env.insert("PATH".into(), tools.path().as_os_str().to_owned());
+    env.insert("CC".into(), "sccache-corbet cc".into());
+    env.insert("CXX".into(), "sccache-corbet c++".into());
+    env.insert("RUSTC_WRAPPER".into(), "kache-corbet".into());
+    let cargo = crate::Check {
+        kind: "cargo".into(),
+        ..Default::default()
+    };
+    let tools_of = |env: &Environment| toolchain(&cargo, env);
+    let keyed = tools_of(&env).expect("the verdict key resolves the runner's CC and CXX");
+    assert!(
+        keyed.contains_key("cc") && keyed.contains_key("cxx"),
+        "{keyed:?}"
+    );
+    // The compilers are keyed by what they answer: another gcc release is another key.
+    ccidl::testkit::write_program(
+        &tools.path().join("cc"),
+        "#!/bin/sh\necho 'cc (GCC) 15.4.0'\n",
+    );
+    assert_ne!(tools_of(&env).unwrap()["cc"], keyed["cc"]);
+    ccidl::testkit::write_program(
+        &tools.path().join("cc"),
+        "#!/bin/sh\nif [ \"$1\" = -dumpmachine ]; then echo x86_64-linux-gnu; else echo 'cc (GCC) 15.3.0'; fi\n",
+    );
+    // The launcher and the wrapper are cache plumbing, outside the verdict key: another release of either keys the same.
+    ccidl::testkit::write_program(
+        &tools.path().join("sccache-corbet"),
+        "#!/bin/sh\necho 'launcher two'\n",
+    );
+    ccidl::testkit::write_program(
+        &tools.path().join("kache-corbet"),
+        "#!/bin/sh\necho 'wrapper two'\n",
+    );
+    assert_eq!(tools_of(&env).unwrap(), keyed);
+    // A missing compiler is still no verdict, named by its program.
+    env.insert("CC".into(), "sccache-corbet missing-cc".into());
+    let error = tools_of(&env).unwrap_err().to_string();
+    assert_eq!(error, "Verdict key cannot resolve tool \"missing-cc\"");
+}

@@ -202,7 +202,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "cmnp",
- "process-wrap 11.1.0",
+ "process-wrap",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -382,9 +382,9 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cmnp"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cmnp.git?rev=592d0a119e6d5abbb47cea9bfb3e0eb1f83ce7ff#592d0a119e6d5abbb47cea9bfb3e0eb1f83ce7ff"
+source = "git+https://git.corbet.ch/corbet-forge/cmnp.git?rev=303b51560385cf48e55bcba658c6aff71644e84f#303b51560385cf48e55bcba658c6aff71644e84f"
 dependencies = [
- "process-wrap 10.0.2",
+ "process-wrap",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -487,7 +487,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e3856ec917bc75acd6f710368fe26b352b5d274c20642d2c0a3ee620e27f818"
 dependencies = [
  "dispatch2",
- "nix 0.32.0",
+ "nix",
  "windows-sys 0.61.2",
 ]
 
@@ -1041,18 +1041,6 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
-dependencies = [
- "bitflags",
- "cfg-if",
- "cfg_aliases",
- "libc",
-]
-
-[[package]]
-name = "nix"
 version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
@@ -1136,23 +1124,13 @@ dependencies = [
 
 [[package]]
 name = "process-wrap"
-version = "10.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89291549ac1d51b93677833a3de18d4ad0bc97b25cbea8a7b3dc5377c3990dab"
-dependencies = [
- "indexmap",
- "nix 0.31.4",
-]
-
-[[package]]
-name = "process-wrap"
 version = "11.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a09c5e166b18572c1a5a18ba88b6626bb6c869fb63f1f20da7246b173e9e140"
 dependencies = [
  "futures",
  "indexmap",
- "nix 0.32.0",
+ "nix",
  "tokio",
  "windows",
 ]

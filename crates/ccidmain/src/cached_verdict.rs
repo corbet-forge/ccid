@@ -845,12 +845,12 @@ fn git_dependencies(root: &Path, commit: &str) -> Result<BTreeMap<String, String
 /// The executable of a declared compiler/linker value: `CC` may be a whole command line
 /// (`"sccache-corbet cc"`, `"cc -m32"`). The compiler is the program it runs, whose bytes are
 /// part of the toolchain; a compile-cache wrapper and flags are not the compiler (flags belong
-/// in `CFLAGS`, which stays a declared input).
+/// in `CFLAGS`, which stays a declared input). The value is split by cmnp's rule, so the result cache and the verdict
+/// key read a selector alike; the compiler is its last program.
 fn program_of(value: &str) -> &str {
-    value
-        .split_whitespace()
-        .rev()
-        .find(|token| !token.starts_with('-'))
+    cmnp::executor::selector_programs(value)
+        .last()
+        .copied()
         .unwrap_or(value)
 }
 
@@ -1251,10 +1251,11 @@ fn toolchain(check: &crate::Check, environment: &Environment) -> Result<BTreeMap
             }
             for (role, variable) in [("cc", "CC"), ("cxx", "CXX")] {
                 if let Some(program) = value(environment, variable) {
+                    // The runners' `CC` is a command line (`sccache-corbet cc`): the compiler is keyed, the launcher is not.
                     add_tool(
                         &mut tools,
                         role,
-                        &find_program(&program, environment)?,
+                        &find_program(program_of(&program), environment)?,
                         environment,
                         &[],
                     )?;
