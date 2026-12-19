@@ -225,6 +225,7 @@ pub(crate) fn run_cached_with_environment(
     let root = repo.canonicalize()?;
     let (mut parsed, bytes) = load_manifest(&root, manifest)?;
     let selected = select_checks(&parsed, selectors)?;
+    crate::provide_release_fleet(&mut environment);
     // Before any verdict key or moon task is computed: the digest of the fleet data a
     // `fleet = true` check will read (declared in its cache_env by the manifest load).
     crate::fleet::bind_selection(&parsed.checks, &selected, &mut environment, false)?;

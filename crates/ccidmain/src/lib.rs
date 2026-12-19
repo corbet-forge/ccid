@@ -417,6 +417,38 @@ pub fn run_archive_checks(
     )
 }
 
+/// The names that mark a check as run by a release: the release tool's own (`CIDR_RELEASE_DIR`) and
+/// its transition alias (`CCID_RELEASE_DIR`, F14).
+const RELEASE_MARKS: [&str; 2] = ["CIDR_RELEASE_DIR", "CCID_RELEASE_DIR"];
+
+fn is_release_run(environment: &Environment) -> bool {
+    RELEASE_MARKS
+        .iter()
+        .any(|key| environment.contains_key(std::ffi::OsStr::new(key)))
+}
+
+/// A release build runs its checks through `ccid check`, which no job runner stands in front of, so
+/// nothing has handed it fleet data (`CCID_FLEET_FILE`). A run the release tool marks gets it as a check
+/// job does: `fleet::provide_for_job`, the runner's channel copy else the shim's last fetched one, pinned
+/// as the same immutable snapshot, and without a valid copy nothing is added, so whatever reads fleet data
+/// (the float of first-party git dependencies among it) fails closed as before. The release shim names the
+/// copy it read `CIDR_CHANNEL_FILE`: it stands for `CCID_CHANNEL_FILE` when that is not set. A run not marked
+/// as a release, and one whose `CCID_FLEET_FILE` is already named, are left alone.
+fn provide_release_fleet(environment: &mut Environment) {
+    if !is_release_run(environment) {
+        return;
+    }
+    let mut runner = environment.clone();
+    if value(&runner, "CCID_CHANNEL_FILE").is_none() {
+        if let Some(copy) = value(&runner, "CIDR_CHANNEL_FILE") {
+            set(&mut runner, "CCID_CHANNEL_FILE", copy);
+        }
+    }
+    if let Some(path) = fleet::provide_for_job("check (release run)", &runner, &BTreeMap::new()) {
+        set(environment, fleet::FLEET_FILE_ENV, path);
+    }
+}
+
 #[derive(Default)]
 struct CheckContext<'a> {
     verified_commit: Option<&'a str>,
@@ -470,6 +502,7 @@ fn run_checks_inner(
     ] {
         environment.remove(std::ffi::OsStr::new(key));
     }
+    provide_release_fleet(&mut environment);
     // Before any key is computed or any check runs: a `fleet = true` check fails closed without
     // fleet data, and every key of this selection sees the digest of the data it will read.
     fleet::bind_selection(&manifest.checks, &selected, &mut environment, cache_child)?;
@@ -744,11 +777,7 @@ fn run_checks_inner(
         // The standard portable-paths check starts this very binary: its path is the one thing the check cannot know.
         // A check that a release runs gets it too, as ccid's own release flow gave it: the release tool's own name
         // (`CIDR_RELEASE_DIR`) or its transition alias (`CCID_RELEASE_DIR`, F14) marks the run.
-        if name == portable_paths::CHECK
-            || ["CIDR_RELEASE_DIR", "CCID_RELEASE_DIR"]
-                .iter()
-                .any(|key| runner.environment.contains_key(std::ffi::OsStr::new(key)))
-        {
+        if name == portable_paths::CHECK || is_release_run(&runner.environment) {
             if let Ok(exe) = std::env::current_exe() {
                 set(&mut runner.environment, "CCID_BIN", exe.as_os_str());
             }
