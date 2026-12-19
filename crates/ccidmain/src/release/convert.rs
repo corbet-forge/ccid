@@ -139,191 +139,145 @@ fn tarball_stem(name: &str) -> String {
     name.trim_start_matches('@').replace('/', "-")
 }
 
-/// The packages of one directory of each registry kind, as `packages` tables.
-///
-/// `crates` is a workspace directory when `cargo metadata --no-deps` names more packed
-/// members than the one in `Cargo.toml` itself: those crates come in dependency order.
-fn pack_packages(
-    repo: &Path,
-    check: &crate::Check,
-    program_name: &str,
-) -> Result<Vec<PackageDecl>> {
-    let mut packages: Vec<PackageDecl> = Vec::new();
-    if let Some(dir) = &check.crates {
-        let manifest_file = joined(dir, "Cargo.toml");
-        let text = read_named(repo, &manifest_file)?;
-        let table: toml::Value = toml::from_str(&text)
-            .map_err(|error| failure(format!("{manifest_file} is not TOML: {error}")))?;
-        let root_name = string_at(&table, &["package", "name"]).map(str::to_owned);
-        let fallback = root_name.as_ref().map(|name| {
-            vec![PackageDecl {
-                registry: "crates".to_owned(),
-                file: format!("{name}-{{version}}.crate"),
-                name: name.clone(),
-            }]
-        });
-        let expanded = crate_packages(
-            repo,
-            dir,
-            root_name.as_deref(),
-            fallback.clone().unwrap_or_default(),
-        );
-        match expanded? {
-            v if !v.is_empty() => packages.extend(v),
-            _ => {
-                return Err(failure(format!(
-                    "[release] {program_name}: {manifest_file} holds no [package].name"
-                )))
-            }
-        }
-    }
-    if let Some(dir) = &check.npm {
-        let file = joined(dir, "package.json");
-        let text = read_named(repo, &file)?;
-        let json: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|error| failure(format!("{file} is not JSON: {error}")))?;
-        let name = json
-            .get("name")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| failure(format!("[release] {program_name}: {file} holds no name")))?;
-        packages.push(PackageDecl {
-            registry: "npm".to_owned(),
-            name: name.to_owned(),
-            file: format!("{}-{{version}}.tgz", tarball_stem(name)),
-        });
-    }
-    if let Some(dir) = &check.pypi {
-        let file = joined(dir, "pyproject.toml");
-        let text = read_named(repo, &file)?;
-        let table: toml::Value = toml::from_str(&text)
-            .map_err(|error| failure(format!("{file} is not TOML: {error}")))?;
-        let name = string_at(&table, &["project", "name"]).ok_or_else(|| {
-            failure(format!(
-                "[release] {program_name}: {file} holds no [project].name"
-            ))
-        })?;
-        let norm = norm_pypi(name);
-        packages.push(PackageDecl {
-            registry: "pypi".to_owned(),
-            name: name.to_owned(),
-            file: format!("{norm}-{{version}}.tar.gz"),
-        });
-        packages.push(PackageDecl {
-            registry: "pypi".to_owned(),
-            name: name.to_owned(),
-            file: format!("{norm}-{{version}}-py3-none-any.whl"),
-        });
-    }
-    Ok(packages)
+/// One packed crate: its name and the directory of its `Cargo.toml`.
+struct PackedCrate {
+    name: String,
+    dir: String,
 }
 
-/// The packed crates of `dir`, in dependency order.
+/// The packages of the pack checks of one library, as `packages` tables: crates first (in
+/// dependency order), then npm, then pypi, each in the order of the checks in `build`.
 ///
-/// pack.rs packs the one crate whose `Cargo.toml` is in `dir`. When `dir` is a workspace
-/// root, `cargo metadata --no-deps --format-version 1 --offline` there names every member
-/// that is packed; their path dependencies between the packed crates order them. A member
-/// directory, a single-package directory, or a metadata read that does not run keeps the
-/// one crate `Cargo.toml` names.
-fn crate_packages(
+/// pack.rs packs, per pack check, the one crate whose `Cargo.toml` is in its `crates`
+/// directory (`cargo package --package <its [package].name>`), so several crates come from
+/// several pack checks. A crate that depends by path on another packed crate is published
+/// after it.
+fn pack_packages(
     repo: &Path,
-    dir: &str,
-    root: Option<&str>,
-    fallback: Vec<PackageDecl>,
+    packs: &[&crate::Check],
+    program_name: &str,
 ) -> Result<Vec<PackageDecl>> {
-    let dirpath = repo.join(dir);
-    let output = std::process::Command::new("cargo")
-        .args([
-            "metadata",
-            "--no-deps",
-            "--format-version",
-            "1",
-            "--offline",
-        ])
-        .current_dir(&dirpath)
-        .output();
-    let Ok(output) = output else {
-        return Ok(fallback);
-    };
-    if !output.status.success() {
-        return Ok(fallback);
-    }
-    let metadata: serde_json::Value = match serde_json::from_slice(&output.stdout) {
-        Ok(v) => v,
-        Err(_) => return Ok(fallback),
-    };
-    // Only a workspace root packs every member; a member directory packs its own crate,
-    // as pack.rs does. The root's `workspace_root` is this directory then.
-    let workspace_root = metadata
-        .get("workspace_root")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    let canonical_dir = std::fs::canonicalize(&dirpath).unwrap_or_else(|_| dirpath.clone());
-    if std::path::Path::new(workspace_root) != canonical_dir.as_path() {
-        return Ok(fallback);
-    }
-    let Some(members) = metadata.get("workspace_members").and_then(|v| v.as_array()) else {
-        return Ok(fallback);
-    };
-    let member_ids: BTreeSet<String> = members
-        .iter()
-        .filter_map(|v| v.as_str().map(str::to_owned))
-        .collect();
-    let Some(packages_json) = metadata.get("packages").and_then(|v| v.as_array()) else {
-        return Ok(fallback);
-    };
-    let mut deps_by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut member_names: BTreeSet<String> = BTreeSet::new();
-    for package in packages_json {
-        let Some(id) = package.get("id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if !member_ids.contains(id) {
-            continue;
+    let mut crates: Vec<PackedCrate> = Vec::new();
+    let mut others: Vec<PackageDecl> = Vec::new();
+    let mut pypi: Vec<PackageDecl> = Vec::new();
+    for check in packs {
+        if let Some(dir) = &check.crates {
+            let manifest_file = joined(dir, "Cargo.toml");
+            let text = read_named(repo, &manifest_file)?;
+            let table: toml::Value = toml::from_str(&text)
+                .map_err(|error| failure(format!("{manifest_file} is not TOML: {error}")))?;
+            let name = string_at(&table, &["package", "name"]).ok_or_else(|| {
+                failure(format!(
+                    "[release] {program_name}: {manifest_file} holds no [package].name (pack.rs packs that one crate)"
+                ))
+            })?;
+            crates.push(PackedCrate {
+                name: name.to_owned(),
+                dir: dir.clone(),
+            });
         }
-        let Some(name) = package.get("name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        member_names.insert(name.to_owned());
-        let mut deps = Vec::new();
-        if let Some(list) = package.get("dependencies").and_then(|v| v.as_array()) {
-            for dep in list {
-                // A path dependency (`path` present, `source` null) to a packed crate.
-                if dep.get("path").is_some() && dep.get("source").is_none() {
-                    if let Some(dep_name) = dep.get("name").and_then(|v| v.as_str()) {
-                        deps.push(dep_name.to_owned());
-                    }
-                }
+        if let Some(dir) = &check.npm {
+            let file = joined(dir, "package.json");
+            let text = read_named(repo, &file)?;
+            let json: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|error| failure(format!("{file} is not JSON: {error}")))?;
+            let name = json.get("name").and_then(|v| v.as_str()).ok_or_else(|| {
+                failure(format!("[release] {program_name}: {file} holds no name"))
+            })?;
+            others.push(PackageDecl {
+                registry: "npm".to_owned(),
+                name: name.to_owned(),
+                file: format!("{}-{{version}}.tgz", tarball_stem(name)),
+            });
+        }
+        if let Some(dir) = &check.pypi {
+            let file = joined(dir, "pyproject.toml");
+            let text = read_named(repo, &file)?;
+            let table: toml::Value = toml::from_str(&text)
+                .map_err(|error| failure(format!("{file} is not TOML: {error}")))?;
+            let name = string_at(&table, &["project", "name"]).ok_or_else(|| {
+                failure(format!(
+                    "[release] {program_name}: {file} holds no [project].name"
+                ))
+            })?;
+            let norm = norm_pypi(name);
+            for file in [
+                format!("{norm}-{{version}}.tar.gz"),
+                format!("{norm}-{{version}}-py3-none-any.whl"),
+            ] {
+                pypi.push(PackageDecl {
+                    registry: "pypi".to_owned(),
+                    name: name.to_owned(),
+                    file,
+                });
             }
         }
-        deps_by_name.insert(name.to_owned(), deps);
     }
-    if member_names.len() <= 1 {
-        return Ok(fallback);
-    }
-    if let Some(root) = root {
-        if !member_names.contains(root) {
-            return Ok(fallback);
-        }
-    }
-    // Edges: crate -> crates it depends on (path deps between packed crates only).
-    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (name, deps) in &deps_by_name {
-        let inside: BTreeSet<String> = deps
-            .iter()
-            .filter(|d| member_names.contains(*d))
-            .cloned()
-            .collect();
-        edges.insert(name.clone(), inside);
-    }
-    let ordered = topo_sort(&member_names, &edges)?;
-    Ok(ordered
+    let mut packages: Vec<PackageDecl> = crate_order(repo, &crates)?
         .into_iter()
         .map(|name| PackageDecl {
             registry: "crates".to_owned(),
             file: format!("{name}-{{version}}.crate"),
             name,
         })
-        .collect())
+        .collect();
+    packages.extend(others);
+    packages.extend(pypi);
+    Ok(packages)
+}
+
+/// The packed crates in dependency order: an edge for every path dependency (normal, build or
+/// target-specific; dev-dependencies are not published) that points at another packed crate's
+/// directory. A crate packed twice is refused.
+fn crate_order(repo: &Path, crates: &[PackedCrate]) -> Result<Vec<String>> {
+    let canonical = |dir: &Path| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut by_dir: BTreeMap<std::path::PathBuf, String> = BTreeMap::new();
+    let mut nodes: BTreeSet<String> = BTreeSet::new();
+    for packed in crates {
+        if !nodes.insert(packed.name.clone()) {
+            return Err(failure(format!(
+                "convert: the crate {} is packed twice",
+                packed.name
+            )));
+        }
+        by_dir.insert(canonical(&repo.join(&packed.dir)), packed.name.clone());
+    }
+    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for packed in crates {
+        let manifest = read_named(repo, &joined(&packed.dir, "Cargo.toml"))?;
+        let table: toml::Value = toml::from_str(&manifest)
+            .map_err(|error| failure(format!("{}/Cargo.toml is not TOML: {error}", packed.dir)))?;
+        let mut tables: Vec<&toml::Value> = ["dependencies", "build-dependencies"]
+            .iter()
+            .filter_map(|key| table.get(key))
+            .collect();
+        if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
+            for target in targets.values() {
+                tables.extend(
+                    ["dependencies", "build-dependencies"]
+                        .iter()
+                        .filter_map(|key| target.get(key)),
+                );
+            }
+        }
+        let base = repo.join(&packed.dir);
+        let mut deps = BTreeSet::new();
+        for dependency in tables
+            .iter()
+            .filter_map(|t| t.as_table())
+            .flat_map(|t| t.values())
+        {
+            if let Some(path) = dependency.get("path").and_then(toml::Value::as_str) {
+                if let Some(name) = by_dir.get(&canonical(&base.join(path))) {
+                    if *name != packed.name {
+                        deps.insert(name.clone());
+                    }
+                }
+            }
+        }
+        edges.insert(packed.name.clone(), deps);
+    }
+    topo_sort(&nodes, &edges)
 }
 
 /// Topological order (dependencies first); ties by name. A cycle is refused naming it.
@@ -446,33 +400,33 @@ pub fn convert_in(
                 .map(registry_name)
                 .map(str::to_owned)
                 .collect();
-            // The pack check is the one named `build` check that is kind = "pack";
-            // the converter reads its keys (and refuses a registry with none).
-            let pack_name = config
+            // The pack checks are the named `build` checks that are kind = "pack"; the
+            // converter reads their keys (and refuses a registry none of them packs).
+            let packs: Vec<&crate::Check> = config
                 .build
                 .iter()
-                .find(|n| checks.get(*n).is_some_and(|c| c.kind == crate::pack::KIND))
-                .ok_or_else(|| {
-                    failure(format!(
-                        "[release] {program_name}: no pack check in build (a library names its pack check in build)"
-                    ))
-                })?;
-            let pack = &checks[pack_name];
+                .filter_map(|n| checks.get(n).filter(|c| c.kind == crate::pack::KIND))
+                .collect();
+            if packs.is_empty() {
+                return Err(failure(format!(
+                    "[release] {program_name}: no pack check in build (a library names its pack check in build)"
+                )));
+            }
             for registry in &config.registries {
                 let key = registry_name(registry);
                 let packed = match registry {
-                    Registry::Crates => pack.crates.is_some(),
-                    Registry::Npm => pack.npm.is_some(),
-                    Registry::Pypi => pack.pypi.is_some(),
+                    Registry::Crates => packs.iter().any(|p| p.crates.is_some()),
+                    Registry::Npm => packs.iter().any(|p| p.npm.is_some()),
+                    Registry::Pypi => packs.iter().any(|p| p.pypi.is_some()),
                     Registry::Aur | Registry::Jsr => true,
                 };
                 if !packed {
                     return Err(failure(format!(
-                        "[release] {program_name}: registries names {key} but the pack check {pack_name} has no {key} key (published, never packed)"
+                        "[release] {program_name}: registries names {key} but no pack check in build has a {key} key (published, never packed)"
                     )));
                 }
             }
-            let packages = pack_packages(repo, pack, &program_name)?;
+            let packages = pack_packages(repo, &packs, &program_name)?;
             programs.push(Program {
                 product: single && config.product.is_some(),
                 name: program_name,
@@ -997,35 +951,91 @@ mod tests {
     }
 
     #[test]
-    fn workspace_crates_come_in_dependency_order() {
+    fn packed_crates_come_in_dependency_order() {
+        // `a` depends on `z` by path: name order would put `a` first, the build order names `a`
+        // first too, and still `z` is published first. `m` is unrelated and keeps its name place.
         let repo = library_repo(&[
             (
                 "Cargo.toml",
-                "[workspace]\nmembers = [\"crates/b\", \"crates/a\"]\nresolver = \"2\"\n",
+                "[workspace]\nmembers = [\"crates/a\", \"crates/m\", \"crates/z\"]\nresolver = \"2\"\n",
             ),
             (
                 "crates/a/Cargo.toml",
-                "[package]\nname = \"a\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+                "[package]\nname = \"a\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\
+                 [dependencies]\nz = { path = \"../z\", version = \"1.0.0\" }\n",
             ),
-            ("crates/a/src/lib.rs", ""),
             (
-                "crates/b/Cargo.toml",
-                "[package]\nname = \"b\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\
-                 [dependencies]\na = { path = \"../a\" }\n",
+                "crates/m/Cargo.toml",
+                "[package]\nname = \"m\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\
+                 [dev-dependencies]\na = { path = \"../a\" }\n",
             ),
-            ("crates/b/src/lib.rs", ""),
+            (
+                "crates/z/Cargo.toml",
+                "[package]\nname = \"z\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+            ),
         ]);
-        // `crates = "."` names the workspace root, whose members are packed in order.
-        let checks = BTreeMap::from([("pack".to_owned(), pack_check(Some("."), None, None))]);
+        let checks = BTreeMap::from([
+            (
+                "pack-a".to_owned(),
+                pack_check(Some("crates/a"), None, None),
+            ),
+            (
+                "pack-m".to_owned(),
+                pack_check(Some("crates/m"), None, None),
+            ),
+            (
+                "pack-z".to_owned(),
+                pack_check(Some("crates/z"), None, None),
+            ),
+        ]);
         let text = library_convert(
+            repo.path(),
+            "kind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"pack-a\", \"pack-m\", \"pack-z\"]\nregistries = [\"crates\"]\n",
+            &checks,
+        )
+        .unwrap();
+        let at = |name: &str| text.find(&format!("\"{name}-{{version}}.crate\"")).unwrap();
+        assert!(at("m") < at("z") && at("z") < at("a"), "m, z, a: {text}");
+    }
+
+    #[test]
+    fn a_crate_cycle_between_pack_checks_is_refused_naming_it() {
+        let repo = library_repo(&[
+            (
+                "a/Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"1.0.0\"\n[dependencies]\nb = { path = \"../b\" }\n",
+            ),
+            (
+                "b/Cargo.toml",
+                "[package]\nname = \"b\"\nversion = \"1.0.0\"\n[build-dependencies]\na = { path = \"../a\" }\n",
+            ),
+        ]);
+        let checks = BTreeMap::from([
+            ("pack-a".to_owned(), pack_check(Some("a"), None, None)),
+            ("pack-b".to_owned(), pack_check(Some("b"), None, None)),
+        ]);
+        let error = library_convert(
+            repo.path(),
+            "kind = \"library\"\nversion = \"a/Cargo.toml\"\nbuild = [\"pack-a\", \"pack-b\"]\nregistries = [\"crates\"]\n",
+            &checks,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("cycle: a, b"), "{error}");
+    }
+
+    #[test]
+    fn a_workspace_root_without_a_package_is_refused_as_pack_rs_refuses_it() {
+        let repo = library_repo(&[("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n")]);
+        let checks = BTreeMap::from([("pack".to_owned(), pack_check(Some("."), None, None))]);
+        let error = library_convert(
             repo.path(),
             "kind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"pack\"]\nregistries = [\"crates\"]\n",
             &checks,
         )
-        .unwrap();
-        let a_at = text.find("\"a-{version}.crate\"").unwrap();
-        let b_at = text.find("\"b-{version}.crate\"").unwrap();
-        assert!(a_at < b_at, "a before b whatever the order found: {text}");
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("holds no [package].name"), "{error}");
     }
 
     #[test]
