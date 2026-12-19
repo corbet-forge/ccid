@@ -1,3 +1,6 @@
 //! ccid m: compile-cache metrics.
-//! Skeleton: its modules arrive in their own slice.
 #![forbid(unsafe_code)]
+
+pub(crate) use ccidl::{value, Environment};
+
+pub mod kache_metrics;
