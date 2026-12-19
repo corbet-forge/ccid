@@ -2,7 +2,7 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "3bd0c9a089abd341f65f7cabd44cf608e8400b03",
-  "manifest_sha256": "7ade5e0518b298775a97411eb8bc1a1540244aaf406874b006473fecb24df3ac",
+  "manifest_sha256": "e0a4260ed1d258e9569b3c68ac268d4be1eeffe329f7935ac1306ac52821ce5c",
   "jobs": {
     "cache-acceptance": {
       "job": "cache-acceptance",
@@ -77,6 +77,7 @@
       "runs_on": "linux",
       "paths": [
         "src/**",
+        "crates/**",
         "tests/**",
         "Cargo.*",
         "build.rs",

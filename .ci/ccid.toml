@@ -9,6 +9,7 @@ tool_sha256 = "c1467201662056492c89968ad2c38bcd6eef30e1359466a54bac978cacbca9b3"
 # release profile the compile job and the shipped binary share.
 [checks.test]
 kind = "cargo"
+workspace = true
 release = true
 
 # A narrow Rust compile gate: the binary every release publishes (with the commit embedded by the release's own build).
@@ -73,7 +74,7 @@ commands = [["cargo", "test", "--release", "--locked", "--test", "it", "--", "--
 # `--all-targets` also builds the unit tests, so unix-only test code needs `cfg(unix)`.
 [checks.windows-compile]
 kind = "commands"
-commands = [["cargo", "check", "--target", "x86_64-pc-windows-gnullvm", "--features", "windows-experimental", "--locked", "--all-targets"]]
+commands = [["cargo", "check", "--target", "x86_64-pc-windows-gnullvm", "--features", "windows-experimental", "--locked", "--all-targets", "--workspace"]]
 
 # Its own workflow, so the path filter applies (a workflow filters by path only when every job in it declares paths): a
 # commit that touches no code (a README, a doc, the channel file) does not run a cross compile.
@@ -83,7 +84,7 @@ runs_on = "linux"
 checks = ["windows-compile"]
 workflow = "windows"
 command = ["ccid:run-declared-checks"]
-paths = ["src/**", "tests/**", "Cargo.*", "build.rs", "profiles/**", ".ci/ccid.toml"]
+paths = ["src/**", "crates/**", "tests/**", "Cargo.*", "build.rs", "profiles/**", ".ci/ccid.toml"]
 
 [jobs.native-compile-cache]
 scheduler = "forgejo"

@@ -37,7 +37,7 @@ export SDKROOT=$sdk CARGO_TARGET_DIR=$xroot/target CCID_SOURCE_REVISION=$sha
 cargo zigbuild --release --locked --target "$triple" --bin ccid
 bin=$xroot/target/$triple/release/ccid
 test "$(head -c 8 "$bin" | od -An -tx1 | tr -d ' \n')" = cffaedfe07000001 || { echo "release-darwin-cross: $bin is not an x86_64 Mach-O" >&2; exit 1; }
-cargo zigbuild --release --locked --target "$triple" --tests --message-format=json > "$scratch/tests.json"
+cargo zigbuild --release --locked --target "$triple" --workspace --tests --message-format=json > "$scratch/tests.json"
 jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable' "$scratch/tests.json" | sort -u > "$scratch/exes"
 [ -s "$scratch/exes" ] || { echo 'release-darwin-cross: no test executable was built' >&2; exit 1; }
 

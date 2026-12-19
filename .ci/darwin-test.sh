@@ -29,7 +29,7 @@ while IFS= read -r line; do
   skips+=(--skip "${line%%[[:space:]]*}")
 done < "$root/.ci/darwin-skipped-tests.txt"
 set +e
-cargo test --release --locked --no-fail-fast -- ${skips[@]+"${skips[@]}"} > "$scratch/test.log" 2>&1
+cargo test --workspace --release --locked --no-fail-fast -- ${skips[@]+"${skips[@]}"} > "$scratch/test.log" 2>&1
 rc=$?
 set -e
 tail -n 25 "$scratch/test.log"
