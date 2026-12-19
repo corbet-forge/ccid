@@ -1721,18 +1721,6 @@ fn a_converted_release_renders_the_release_workflow() {
     assert!(workflow.contains("--program 'prog'"), "{workflow}");
     assert!(job(&workflow, "build").contains("release build --repo . --program 'prog'"));
     assert!(job(&workflow, "leg-windows").contains("runs-on: windows"));
-    // The converted commands start `ccid`: the jobs that run them fetch it by digest and put it on PATH; the others do not.
-    for id in ["build", "leg-windows", "promote"] {
-        let job = job(&workflow, id);
-        assert!(job.contains("for tool_name in cidr ccid"), "{id}: {job}");
-        assert!(
-            job.contains("dirname \"$CCID_BIN\" >> \"$GITHUB_PATH\""),
-            "{id}: {job}"
-        );
-    }
-    for id in ["preflight", "upload"] {
-        assert!(!job(&workflow, id).contains("ccid on PATH"), "{id}");
-    }
 }
 
 #[test]

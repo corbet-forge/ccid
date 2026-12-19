@@ -353,7 +353,6 @@ mod tests {
                 kind: Kind::Worker,
                 legs: Vec::new(),
                 seal: false,
-                calls_ccid: false,
                 channels: Vec::new(),
             }],
         )
