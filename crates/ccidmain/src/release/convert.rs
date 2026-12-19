@@ -23,11 +23,34 @@ struct ReleaseFile {
     program: Vec<Program>,
 }
 
+/// What a platform ships: one own file (as cidr's single form), or a list of own files and pinned upstream bundles.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Artifact {
+    One(String),
+    Several(Vec<Entry>),
+}
+
+/// One file of a platform: an own file name with `{version}`, or `{ upstream = "<name>" }`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Entry {
+    Own(String),
+    Upstream { upstream: String },
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// One `[[program]]` of `.ci/release.toml` (field order as in the target format).
 #[derive(Serialize)]
 struct Program {
     name: String,
     kind: String,
+    /// A single `[release.<product>]`: it keeps the tag `<product>-v<version>` it had.
+    #[serde(skip_serializing_if = "is_false")]
+    product: bool,
     version: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     platforms: Vec<String>,
@@ -47,7 +70,7 @@ struct Program {
     #[serde(skip_serializing_if = "Option::is_none")]
     notes: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    artifacts: BTreeMap<String, String>,
+    artifacts: BTreeMap<String, Artifact>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     legs: BTreeMap<String, Vec<String>>,
 }
@@ -71,13 +94,14 @@ fn check_argv(names: &[String]) -> Vec<String> {
 ///
 /// One `[[program]]` per config in `releases.iter()`, in that order. A config's name is
 /// its `product` when set, else `name` (the single `[release]` form needs `--name`).
-/// `artifacts` maps a program name to platform → file-name template.
+/// `artifacts` maps a program name to platform → what it ships.
 pub fn convert(
     releases: &Releases,
     name: Option<&str>,
-    artifacts: &BTreeMap<String, BTreeMap<String, String>>,
+    artifacts: &BTreeMap<String, BTreeMap<String, Artifact>>,
 ) -> Result<String> {
     let mut programs = Vec::new();
+    let single = releases.iter().count() == 1;
     for config in releases.iter() {
         if config.kind == Kind::Library {
             return Err(failure(
@@ -138,6 +162,8 @@ pub fn convert(
             .map(|(os, check)| (os.clone(), check_argv(std::slice::from_ref(check))))
             .collect();
         programs.push(Program {
+            // Several programs are products in cidr anyway; a single one keeps its product tag only when declared.
+            product: single && config.product.is_some(),
             name: program_name,
             kind: "binary".to_owned(),
             version: config.version.clone(),
@@ -163,46 +189,88 @@ pub fn convert(
     Ok(format!("schema = 1\n\n{text}"))
 }
 
-/// Parse `--artifact` specs (`[<program>/]<platform>=<template>`; without `<program>/`
-/// the spec applies to `name`, the single form's `--name`).
+/// Parse `--artifact` and `--upstream` specs (`[<program>/]<platform>=<name>`; without `<program>/` the spec applies to
+/// `name`, the single form's `--name`). A platform given once with an own file is the single form; anything more is a list,
+/// own files first, in the order given. A name given twice is refused.
 fn artifact_map(
-    specs: &[String],
+    own: &[String],
+    upstream: &[String],
     name: Option<&str>,
-) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
-    let mut artifacts: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for spec in specs {
+) -> Result<BTreeMap<String, BTreeMap<String, Artifact>>> {
+    let mut entries: BTreeMap<String, BTreeMap<String, Vec<Entry>>> = BTreeMap::new();
+    let specs = own
+        .iter()
+        .map(|spec| ("--artifact", spec, false))
+        .chain(upstream.iter().map(|spec| ("--upstream", spec, true)));
+    let mut names: Vec<(String, String)> = Vec::new();
+    for (flag, spec, is_upstream) in specs {
         let usage = || {
             failure(format!(
-                "--artifact {spec:?}: expected [<program>/]<platform>=<template>"
+                "{flag} {spec:?}: expected [<program>/]<platform>=<name>"
             ))
         };
-        let (lhs, template) = spec.split_once('=').ok_or_else(usage)?;
+        let (lhs, file) = spec.split_once('=').ok_or_else(usage)?;
         let (program, platform) = match lhs.split_once('/') {
             Some((program, platform)) => (program.to_owned(), platform.to_owned()),
             None => {
                 let program = name.ok_or_else(|| {
                     failure(format!(
-                        "--artifact {spec:?} names no program and --name is not given"
+                        "{flag} {spec:?} names no program and --name is not given"
                     ))
                 })?;
                 (program.to_owned(), lhs.to_owned())
             }
         };
-        if program.is_empty() || platform.is_empty() || template.is_empty() {
+        if program.is_empty() || platform.is_empty() || file.is_empty() {
             return Err(usage());
         }
-        // cidr names ONE file per platform: a second one would silently replace the first.
-        if let Some(first) = artifacts
-            .entry(program.clone())
-            .or_default()
-            .insert(platform.clone(), template.to_owned())
-        {
+        if is_upstream && file.contains('{') {
             return Err(failure(format!(
-                "--artifact {program}/{platform} is given twice ({first:?} and {template:?}): cidr names one file per platform"
+                "--upstream {spec:?}: an upstream bundle is named by its upstream version and holds no placeholder"
             )));
         }
+        if !is_upstream && !file.contains("{version}") {
+            return Err(failure(format!(
+                "--artifact {spec:?}: an own file carries the released version as {{version}} (a pinned upstream bundle is --upstream)"
+            )));
+        }
+        let key = (program.clone(), file.to_owned());
+        if names.contains(&key) {
+            return Err(failure(format!(
+                "{program}: the file {file:?} is given twice"
+            )));
+        }
+        names.push(key);
+        let entry = if is_upstream {
+            Entry::Upstream {
+                upstream: file.to_owned(),
+            }
+        } else {
+            Entry::Own(file.to_owned())
+        };
+        entries
+            .entry(program)
+            .or_default()
+            .entry(platform)
+            .or_default()
+            .push(entry);
     }
-    Ok(artifacts)
+    Ok(entries
+        .into_iter()
+        .map(|(program, platforms)| {
+            let platforms = platforms
+                .into_iter()
+                .map(|(platform, mut list)| {
+                    let artifact = match list.as_slice() {
+                        [Entry::Own(file)] => Artifact::One(file.clone()),
+                        _ => Artifact::Several(std::mem::take(&mut list)),
+                    };
+                    (platform, artifact)
+                })
+                .collect();
+            (program, platforms)
+        })
+        .collect())
 }
 
 /// `ccid release convert`: print `.ci/release.toml` for the repository, or write it with
@@ -211,6 +279,7 @@ pub fn run(
     repo: &Path,
     name: Option<&str>,
     artifact_specs: &[String],
+    upstream_specs: &[String],
     write: bool,
 ) -> Result<ExitCode> {
     let (manifest, _) = crate::load_manifest(repo, Path::new(".ci/ccid.toml"))?;
@@ -218,7 +287,7 @@ pub fn run(
         .release
         .as_ref()
         .ok_or_else(|| failure(".ci/ccid.toml declares no [release] to convert"))?;
-    let artifacts = artifact_map(artifact_specs, name)?;
+    let artifacts = artifact_map(artifact_specs, upstream_specs, name)?;
     let text = convert(releases, name, &artifacts)?;
     if write {
         let path: PathBuf = repo.join(".ci/release.toml");
@@ -251,7 +320,7 @@ mod tests {
 
     fn artifacts(
         entries: &[(&str, &[(&str, &str)])],
-    ) -> BTreeMap<String, BTreeMap<String, String>> {
+    ) -> BTreeMap<String, BTreeMap<String, Artifact>> {
         entries
             .iter()
             .map(|(program, map)| {
@@ -259,7 +328,10 @@ mod tests {
                     (*program).to_owned(),
                     map.iter()
                         .map(|(platform, template)| {
-                            ((*platform).to_owned(), (*template).to_owned())
+                            (
+                                (*platform).to_owned(),
+                                Artifact::One((*template).to_owned()),
+                            )
                         })
                         .collect(),
                 )
@@ -279,7 +351,7 @@ mod tests {
         receipt_identity = [\"source\", \"sha256\"]\n\
         notes = \"CHANGELOG.md\"\n";
 
-    fn single_artifacts() -> BTreeMap<String, BTreeMap<String, String>> {
+    fn single_artifacts() -> BTreeMap<String, BTreeMap<String, Artifact>> {
         artifacts(&[(
             "prog",
             &[
@@ -404,7 +476,7 @@ mod tests {
         let mut map = single_artifacts();
         map.get_mut("prog").unwrap().insert(
             "macos-arm64".to_owned(),
-            "prog-v{version}-macos-arm64".to_owned(),
+            Artifact::One("prog-v{version}-macos-arm64".to_owned()),
         );
         let error = convert(&releases(SINGLE), Some("prog"), &map)
             .unwrap_err()
@@ -414,21 +486,103 @@ mod tests {
     }
 
     #[test]
-    fn a_second_artifact_for_the_same_platform_is_refused_not_dropped() {
-        let specs = [
-            "linux-x86_64=a-v{version}".to_owned(),
-            "linux-x86_64=b-v{version}".to_owned(),
+    fn several_files_of_a_platform_become_a_list_and_a_name_twice_is_refused() {
+        let own = [
+            "linux-x86_64=cimx-v{version}-musl".to_owned(),
+            "linux-x86_64=immich-mount-v{version}-musl".to_owned(),
         ];
-        let error = artifact_map(&specs, Some("prog")).unwrap_err().to_string();
+        let upstream = ["linux-x86_64=seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz".to_owned()];
+        let map = artifact_map(&own, &upstream, Some("prog")).unwrap();
+        assert_eq!(
+            map["prog"]["linux-x86_64"],
+            Artifact::Several(vec![
+                Entry::Own("cimx-v{version}-musl".to_owned()),
+                Entry::Own("immich-mount-v{version}-musl".to_owned()),
+                Entry::Upstream {
+                    upstream: "seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz".to_owned()
+                },
+            ])
+        );
+        // One own file stays the single form.
+        let map = artifact_map(&own[..1], &[], Some("prog")).unwrap();
+        assert_eq!(
+            map["prog"]["linux-x86_64"],
+            Artifact::One("cimx-v{version}-musl".to_owned())
+        );
+        // A name given twice, an own file without {version}, an upstream name with a placeholder: refused.
+        let twice = [own[0].clone(), own[0].clone()];
+        let error = artifact_map(&twice, &[], Some("prog"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("given twice"), "{error}");
+        let error = artifact_map(&["linux-x86_64=cv-linux".to_owned()], &[], Some("prog"))
+            .unwrap_err()
+            .to_string();
         assert!(
-            error.contains("prog/linux-x86_64 is given twice"),
+            error.contains("{version}") && error.contains("--upstream"),
             "{error}"
         );
+        let error = artifact_map(&[], &["linux-x86_64=x-{version}".to_owned()], Some("prog"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no placeholder"), "{error}");
+        // Two programs may share a platform name.
         let specs = [
-            "cli/linux-x86_64=a".to_owned(),
-            "tui/linux-x86_64=b".to_owned(),
+            "cli/linux-x86_64=a-v{version}".to_owned(),
+            "tui/linux-x86_64=b-v{version}".to_owned(),
         ];
-        assert_eq!(artifact_map(&specs, None).unwrap().len(), 2);
+        assert_eq!(artifact_map(&specs, &[], None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_list_is_written_as_cidr_reads_it() {
+        let own = [
+            "linux-x86_64=cimx-v{version}-musl".to_owned(),
+            "linux-x86_64=immich-mount-v{version}-musl".to_owned(),
+        ];
+        let upstream = ["linux-x86_64=bundle-1.0.tar.gz".to_owned()];
+        let text = "kind = \"binary\"\n\
+            version = \"Cargo.toml\"\n\
+            platforms = [\"linux-x86_64\"]\n\
+            build = [\"b\"]\n";
+        let map = artifact_map(&own, &upstream, Some("prog")).unwrap();
+        let converted = convert(&releases(text), Some("prog"), &map).unwrap();
+        let parsed: toml::Table = toml::from_str(&converted).unwrap();
+        let list = parsed["program"][0]["artifacts"]["linux-x86_64"]
+            .as_array()
+            .unwrap();
+        assert_eq!(list[0].as_str(), Some("cimx-v{version}-musl"));
+        assert_eq!(
+            list[2]["upstream"].as_str(),
+            Some("bundle-1.0.tar.gz"),
+            "{converted}"
+        );
+    }
+
+    /// cbkp, cnfr and csec released as `[release.<product>]` alone, tagged `<product>-v<version>`: the converted program
+    /// declares `product = true` so the tag stays; the single `[release]` form and several products do not.
+    #[test]
+    fn a_single_product_declares_itself_a_product() {
+        for (product, file) in [
+            ("cbkp", "cbkp-v{version}-x86_64-unknown-linux-musl"),
+            ("cnfr", "infra-v{version}-x86_64-unknown-linux-musl"),
+            ("csec", "vars-v{version}-x86_64-unknown-linux-musl"),
+        ] {
+            let text = format!(
+                "[{product}]\nkind = \"binary\"\nversion = \"{product}/Cargo.toml\"\n\
+                 platforms = [\"linux-x86_64\"]\nbuild = [\"{product}-release-build\"]\n"
+            );
+            let map = artifacts(&[(product, &[("linux-x86_64", file)])]);
+            let converted = convert(&releases(&text), None, &map).unwrap();
+            assert!(
+                converted.contains(&format!(
+                    "name = \"{product}\"\nkind = \"binary\"\nproduct = true\n"
+                )),
+                "{converted}"
+            );
+        }
+        let text = convert(&releases(SINGLE), Some("prog"), &single_artifacts()).unwrap();
+        assert!(!text.contains("product"), "{text}");
     }
 
     #[test]
@@ -453,10 +607,14 @@ mod tests {
             "tui/linux-x64=tui-v{version}-linux-x64".to_owned(),
         ]
         .to_vec();
-        let map = artifact_map(&specs, Some("prog")).unwrap();
-        assert_eq!(map["prog"]["linux-x86_64"], "prog-v{version}-linux-x86_64");
-        assert_eq!(map["tui"]["linux-x64"], "tui-v{version}-linux-x64");
-        assert!(artifact_map(&specs, None).is_err());
-        assert!(artifact_map(&["linux-x86_64".to_owned()], Some("prog")).is_err());
+        let map = artifact_map(&specs, &[], Some("prog")).unwrap();
+        let one = |file: &str| Artifact::One(file.to_owned());
+        assert_eq!(
+            map["prog"]["linux-x86_64"],
+            one("prog-v{version}-linux-x86_64")
+        );
+        assert_eq!(map["tui"]["linux-x64"], one("tui-v{version}-linux-x64"));
+        assert!(artifact_map(&specs, &[], None).is_err());
+        assert!(artifact_map(&["linux-x86_64".to_owned()], &[], Some("prog")).is_err());
     }
 }

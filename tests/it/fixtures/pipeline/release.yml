@@ -284,6 +284,7 @@ jobs:
       CI_COMMIT_SHA: ${{ github.sha }}
     outputs:
       version: ${{ steps.upload.outputs.version }}
+      tag: ${{ steps.upload.outputs.tag }}
     steps:
       # ccid-role: fetch
       - name: Fetch our tools
@@ -811,13 +812,14 @@ jobs:
       # ccid-role: handoff
       - name: Hand the release to the publication unit
         env:
-          RELEASE_VERSION: ${{ needs.upload.outputs.version }}
+          RELEASE_TAG: ${{ needs.upload.outputs.tag }}
         run: |
           set -eu
           # The host declares the request directory once; it lies in the runner's state directory, the HOME of the job.
           dir="${CCID_RELEASE_REQUEST_DIR:-$HOME/requests/release}"
-          case "$RELEASE_VERSION" in ''|*[!0-9.]*) echo "the release names no plain version: $RELEASE_VERSION" >&2; exit 1 ;; esac
-          printf 'REPO=%s\nTAG=%s\n' "$GITHUB_REPOSITORY" "v$RELEASE_VERSION" > "$dir/.$GITHUB_SHA.tmp"
+          # The tag is the release tool's (`v<version>`, or `<program>-v<version>` for a product), taken as it is.
+          case "$RELEASE_TAG" in ''|*[!A-Za-z0-9._-]*) echo "the release names no plain tag: $RELEASE_TAG" >&2; exit 1 ;; esac
+          printf 'REPO=%s\nTAG=%s\n' "$GITHUB_REPOSITORY" "$RELEASE_TAG" > "$dir/.$GITHUB_SHA.tmp"
           mv -f "$dir/.$GITHUB_SHA.tmp" "$dir/$GITHUB_SHA"
           # --no-block: the job only starts the unit; releases queue on the unit's own lock (one upload run at a time).
           systemctl start --no-block "release-publish@$GITHUB_SHA.service"

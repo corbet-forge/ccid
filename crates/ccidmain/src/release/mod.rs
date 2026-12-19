@@ -735,9 +735,14 @@ pub enum Command {
         repo: PathBuf,
         #[arg(long)]
         name: Option<String>,
-        /// `[<program>/]<platform>=<template>`, once per platform (repeatable).
+        /// `[<program>/]<platform>=<template>`: a file the build writes for that platform, `{version}` for the version
+        /// (repeatable; a platform given several times gets a list).
         #[arg(long)]
         artifact: Vec<String>,
+        /// `[<program>/]<platform>=<name>`: a pinned upstream bundle the build ships for that platform, named by its upstream
+        /// version, so without `{version}` (repeatable).
+        #[arg(long)]
+        upstream: Vec<String>,
         /// Write `<repo>/.ci/release.toml` instead of printing it (refuses an existing file).
         #[arg(long)]
         write: bool,
@@ -786,8 +791,9 @@ pub fn run(command: &Command) -> Result<std::process::ExitCode> {
             repo,
             name,
             artifact,
+            upstream,
             write,
-        } => convert::run(repo, name.as_deref(), artifact, *write),
+        } => convert::run(repo, name.as_deref(), artifact, upstream, *write),
     }
 }
 

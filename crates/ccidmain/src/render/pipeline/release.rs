@@ -17,8 +17,8 @@
 //! workflow: no registry, provider or signing credential is an Actions secret. The last job, `handoff`, holds no key; it writes a
 //! request and starts the HOST UNIT (`<unit>@<commit>.service`, by default `release-publish`), which holds the keys as systemd credentials,
 //! re-checks the gates itself (signed commit, on main, CI status, the record's hashes) and publishes every declared channel with a
-//! journal for each destination. The request file is `REPO=<owner/name>` and `TAG=<tag>` (`v<version>`, or
-//! `<program>-v<version>` when the repository declares several programs), named after the commit. What this workflow builds before
+//! journal for each destination. The request file is `REPO=<owner/name>` and `TAG=<tag>`, the tag the release tool's upload
+//! names in its outputs (`v<version>`, or `<program>-v<version>` for a product), named after the commit. What this workflow builds before
 //! the hand-off is a CI check of the release, never the authority for what goes out: the unit verifies the commit itself.
 
 use super::decl::Program;
@@ -154,10 +154,14 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
         )
         .id("upload"),
     );
-    draft.outputs = vec![(
-        "version".into(),
-        "${{ steps.upload.outputs.version }}".into(),
-    )];
+    // The release tool names the public tag beside the version; the tag rule lives there alone.
+    draft.outputs = vec![
+        (
+            "version".into(),
+            "${{ steps.upload.outputs.version }}".into(),
+        ),
+        ("tag".into(), "${{ steps.upload.outputs.tag }}".into()),
+    ];
     jobs.push(draft);
 
     // The legs, one after the other, each on its own label, each only when the version holds a platform of that OS.
@@ -240,11 +244,6 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
     ));
     handoff.permissions = vec![("contents".into(), "read".into())];
     handoff.timeout_minutes = Some(5);
-    let tag = if several {
-        format!("{}-v\"$RELEASE_VERSION\"", quote(&program.name))
-    } else {
-        "\"v$RELEASE_VERSION\"".to_owned()
-    };
     handoff.steps.push(
         Step::run(
             "Hand the release to the publication unit",
@@ -253,8 +252,9 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
                 "set -eu\n\
                  # The host declares the request directory once; it lies in the runner's state directory, the HOME of the job.\n\
                  dir=\"${{CCID_RELEASE_REQUEST_DIR:-$HOME/requests/release}}\"\n\
-                 case \"$RELEASE_VERSION\" in ''|*[!0-9.]*) echo \"the release names no plain version: $RELEASE_VERSION\" >&2; exit 1 ;; esac\n\
-                 printf 'REPO=%s\\nTAG=%s\\n' \"$GITHUB_REPOSITORY\" {tag} > \"$dir/.$GITHUB_SHA.tmp\"\n\
+                 # The tag is the release tool's (`v<version>`, or `<program>-v<version>` for a product), taken as it is.\n\
+                 case \"$RELEASE_TAG\" in ''|*[!A-Za-z0-9._-]*) echo \"the release names no plain tag: $RELEASE_TAG\" >&2; exit 1 ;; esac\n\
+                 printf 'REPO=%s\\nTAG=%s\\n' \"$GITHUB_REPOSITORY\" \"$RELEASE_TAG\" > \"$dir/.$GITHUB_SHA.tmp\"\n\
                  mv -f \"$dir/.$GITHUB_SHA.tmp\" \"$dir/$GITHUB_SHA\"\n\
                  # --no-block: the job only starts the unit; releases queue on the unit's own lock (one upload run at a time).\n\
                  {} start --no-block \"{}@$GITHUB_SHA.service\"\n\
@@ -262,7 +262,7 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
                 config.start, config.unit, config.unit
             ),
         )
-        .env("RELEASE_VERSION", "${{ needs.upload.outputs.version }}"),
+        .env("RELEASE_TAG", "${{ needs.upload.outputs.tag }}"),
     );
     jobs.push(handoff);
 

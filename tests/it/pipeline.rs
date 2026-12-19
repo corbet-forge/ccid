@@ -1066,17 +1066,17 @@ fn a_binary_release_renders_the_flow_of_the_release_tool_as_the_golden() {
         "{handoff}"
     );
     assert!(
-        handoff.contains("printf 'REPO=%s\\nTAG=%s\\n' \"$GITHUB_REPOSITORY\" \"v$RELEASE_VERSION\" > \"$dir/.$GITHUB_SHA.tmp\""),
+        handoff.contains("printf 'REPO=%s\\nTAG=%s\\n' \"$GITHUB_REPOSITORY\" \"$RELEASE_TAG\" > \"$dir/.$GITHUB_SHA.tmp\""),
         "{handoff}"
     );
     assert!(handoff.contains("systemctl start --no-block \"release-publish@$GITHUB_SHA.service\""));
     assert!(job(&workflow, "handoff").contains("needs: [upload, promote]"));
     assert!(job(&workflow, "upload").contains("        id: upload\n"));
     assert!(job(&workflow, "upload")
-        .contains("    outputs:\n      version: ${{ steps.upload.outputs.version }}\n"));
-    assert!(job(&workflow, "handoff").contains(
-        "        env:\n          RELEASE_VERSION: ${{ needs.upload.outputs.version }}\n"
-    ));
+        .contains("    outputs:\n      version: ${{ steps.upload.outputs.version }}\n      tag: ${{ steps.upload.outputs.tag }}\n"));
+    // The tag is the release tool's, never derived here.
+    assert!(job(&workflow, "handoff")
+        .contains("        env:\n          RELEASE_TAG: ${{ needs.upload.outputs.tag }}\n"));
     assert_eq!(steps(job(&workflow, "handoff"))[0].1, "handoff");
     assert!(workflow.contains("# Declared channels: homebrew, scoop.\n"));
     // A release is a deliberate dispatch, never a push.
@@ -1300,29 +1300,37 @@ fn a_release_workflow_that_exposes_a_credential_to_the_build_is_refused_by_check
     }
 }
 
+/// The handoff derives no tag: a repository of several programs and a single program that declares itself a product (both
+/// `<program>-v<version>` in the release tool) hand off the tag the upload named, like any other release.
 #[test]
-fn the_release_handoff_names_the_public_tag_when_the_repository_declares_several_programs() {
+fn the_release_handoff_takes_the_tag_the_upload_named_for_every_program() {
     let second = BINARY_TOML.replace(
         "[[program]]\nname = \"wheel\"\nkind = \"tap\"\n",
         "[[program]]\nname = \"other\"\nkind = \"crate\"\nversion = \"Cargo.toml\"\n",
     );
     assert_ne!(second, BINARY_TOML);
-    let root = releasing(&second);
-    let report = render(root.path(), false).unwrap();
-    assert!(report
-        .files
-        .contains(&".forgejo/workflows/release-other.yml".into()));
-    let workflow = read(root.path(), ".forgejo/workflows/release-other.yml");
-    let handoff = script(
-        &workflow,
-        "handoff",
-        "Hand the release to the publication unit",
+    let product = BINARY_TOML.replacen(
+        "kind = \"binary\"\n",
+        "kind = \"binary\"\nproduct = true\n",
+        1,
     );
-    assert!(
-        handoff.contains("'other'-v\"$RELEASE_VERSION\""),
-        "{handoff}"
-    );
-    assert!(!handoff.contains("\"v$RELEASE_VERSION\""), "{handoff}");
+    assert_ne!(product, BINARY_TOML);
+    for (text, file) in [
+        (&second, ".forgejo/workflows/release-other.yml"),
+        (&product, ".forgejo/workflows/release.yml"),
+    ] {
+        let root = releasing(text);
+        let report = render(root.path(), false).unwrap();
+        assert!(report.files.contains(&file.into()), "{file}");
+        let workflow = read(root.path(), file);
+        let handoff = script(
+            &workflow,
+            "handoff",
+            "Hand the release to the publication unit",
+        );
+        assert!(handoff.contains("\"$RELEASE_TAG\" >"), "{handoff}");
+        assert!(!handoff.contains("RELEASE_VERSION"), "{handoff}");
+    }
 }
 
 #[cfg(unix)]
@@ -1356,12 +1364,12 @@ fn the_release_handoff_writes_the_repository_and_the_tag() {
                 ("CCID_RELEASE_REQUEST_DIR", requests_dir.as_str()),
                 ("GITHUB_REPOSITORY", "o/r"),
                 ("GITHUB_SHA", "abc"),
-                ("RELEASE_VERSION", version),
+                ("RELEASE_TAG", version),
                 ("PATH", path.as_str()),
             ],
         )
     };
-    let output = run("1.2.3");
+    let output = run("v1.2.3");
     assert!(
         output.status.success(),
         "{}",
@@ -1372,7 +1380,7 @@ fn the_release_handoff_writes_the_repository_and_the_tag() {
         "REPO=o/r\nTAG=v1.2.3\n"
     );
     fs::remove_file(requests.join("abc")).unwrap();
-    let output = run("1.2.3;rm");
+    let output = run("v1.2.3;rm");
     assert!(!output.status.success(), "{output:?}");
     assert!(!requests.join("abc").exists());
 }
