@@ -11,47 +11,20 @@ repository = "https://git.corbet.ch/corbet-forge/ccid"
 members = ["crates/*"]
 
 [features]
-windows-experimental = ["ccidl/windows-experimental", "ccidmain/windows-experimental"]
+windows-experimental = ["ccidmain/windows-experimental"]
 
 [dependencies]
-ccidl = { path = "crates/ccidl" }
 ccidmain = { path = "crates/ccidmain" }
 ccidh = { path = "crates/ccidh" }
-ccidv = { path = "crates/ccidv" }
-ccidz = { path = "crates/ccidz" }
-ccidm = { path = "crates/ccidm" }
-ccido = { path = "crates/ccido" }
-ccidf = { path = "crates/ccidf" }
-ccidx = { path = "crates/ccidx" }
-ccidb = { path = "crates/ccidb" }
-ccidt = { path = "crates/ccidt" }
-ccidc = { path = "crates/ccidc" }
-ccidtor = { path = "crates/ccidtor" }
 cqlt = { git = "https://git.corbet.ch/corbet-libre/cqlt", rev = "bc6a5a8f64f1ed3dcc95bb082a3acb23f8f95735" }
 cmnp = { git = "https://git.corbet.ch/corbet-forge/cmnp.git", rev = "d36c018df8bb8e8792d09fcf57214445dcea5a6a" }
 clap = { version = "4.5", features = ["derive", "env"] }
 ctrlc = { version = "3.5", features = ["termination"] }
-process-wrap = { version = "10.0", default-features = false, features = ["std", "process-group", "job-object"] }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-tar = "0.4"
 toml = "0.8"
-regex = "1"
 base64 = "0.22"
-url = "2"
-
 tempfile = "3"
-hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
-fantoccini = { version = "0.22.1", default-features = false }
-tokio = { version = "1", features = ["rt", "time", "process", "io-util", "net", "sync"] }
-
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.4", features = ["fs", "process"] }
-
-[target.'cfg(windows)'.dependencies]
-process-wrap = { version = "10.0", default-features = false, features = ["tokio1", "job-object", "kill-on-drop"] }
-tokio = { version = "1", features = ["rt", "process", "io-util", "time"] }
 
 [lints.rust]
 unsafe_code = "forbid"

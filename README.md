@@ -12,7 +12,7 @@ provides explicit, separately invoked uploads of already-verified archives.
 
 The check executor (`ccid check`, `ccid cached`) does not talk to a forge. The job and
 release commands talk only to the primary forge, through its status and release APIs
-(`src/job_run.rs`, `src/release/forge.rs`). Everything that touches other forges goes through
+(`crates/ccidmain/src/job_run.rs`, `crates/ccidmain/src/release/forge.rs`). Everything that touches other forges goes through
 [cfrg](https://git.corbet.ch/corbet-forge/cfrg): placement and exact cloning,
 reconciliation, status reporting, landing, release upload to copies, evidence collection, access
 mirroring, and the reads behind `check-dependents` and `rollout-verdict`

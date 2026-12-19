@@ -34,7 +34,7 @@ The table names are working names.
 ## Exact-version tools
 
 `tools` entries are attributes of the one nixpkgs pin the runtime and the check-shell share (`NIXPKGS_REVISION` in
-`src/runtime.rs`, equal to the pin of `src/render/check-shell.nix`). Whatever that pin carries can be declared today, so a job
+`crates/ccidb/src/runtime.rs`, equal to the pin of `crates/ccidmain/src/render/check-shell.nix`). Whatever that pin carries can be declared today, so a job
 that needs a script interpreter, a JavaScript runtime and a headless browser declares them:
 
 ```toml
@@ -110,7 +110,7 @@ After the source is staged and `render --check` passed, before the job command s
    the same repository that still runs a script excludes them and waits for them; a job that does not
    get it within `CI_TIMEOUT` seconds (default 2700) ends with exit 1.
 3. **Tools.** `nix build --no-link --print-out-paths` of moon, proto and every `tools` entry at the
-   nixpkgs revision and NAR hash of the rendered check-shell (`src/render/check-shell.nix`; a test keeps
+   nixpkgs revision and NAR hash of the rendered check-shell (`crates/ccidmain/src/render/check-shell.nix`; a test keeps
    the two pins equal). Each output's `bin` goes in front of `PATH`, the last one first. moon and
    proto are always built: `ccid cached` runs checks through moon, and the toolchain lock provisions
    Rust through proto. A failed build stops the job (exit 2).

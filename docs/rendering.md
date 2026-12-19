@@ -187,12 +187,12 @@ refer to a worker-validated build that supports this adapter contract.
 
 ### Declared template transitions
 
-A changed template (`src/render/*`) changes the committed files of every
+A changed template (`crates/ccidmain/src/render/*`) changes the committed files of every
 repository that renders it, and `job-run` checks them byte for byte, so a
 channel bump would otherwise fail every such repository until each one is
 re-rendered. A template change therefore declares a transition in
 `render.rs` (`TRANSITIONS`): the template, the release whose renders carry the
-previous body, and that body, kept under `src/render/previous/`. `--check`
+previous body, and that body, kept under `crates/ccidmain/src/render/previous/`. `--check`
 accepts a file this release renders with a declared previous body, lists it
 under `transitional` in its report and says so on stderr; `render` writes
 the current body, so a repository moves at its next normal render and a bump

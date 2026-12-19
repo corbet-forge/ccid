@@ -88,7 +88,7 @@ dispatch:       rollback-<target>                   (starts the unit with the ro
     digest of its `SHA256SUMS` as the commit status `release-sums/<tag>`, so the job holds `contents: write` and `statuses: write` (main only). It is the
     weaker route: every workflow run of a repository holds a job token that can write its releases, so the bundle the delivery side
     fetches is an untrusted source. It is refused until the release tool this ccid renders for has `worker publish --to-release`: the
-    declared flags of that tool (`CIDR_FLAGS` in `src/render/pipeline/tools.rs`, cidr dfc5207 today, held equal to the `tools.cidr` revision of
+    declared flags of that tool (`CIDR_FLAGS` in `crates/ccidmain/src/render/pipeline/tools.rs`, cidr dfc5207 today, held equal to the `tools.cidr` revision of
     `channel.json` by a test once the channel file names one) are the one place that turns it on.
   * `package` is refused: the job token cannot write generic packages on this forge, and no package credential reaches a job.
 * `deliver-<target>` and `rollback-<target>` hold nothing and run on `linux`: one `handoff` step, after the check. The

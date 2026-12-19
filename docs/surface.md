@@ -55,7 +55,7 @@ tracked files and new files git does not ignore.
 | script | named by the manifest (a check or job argv, `cache_inputs`, a job environment value), used by such a script, or listed in `[surface] keep` with a reason | leaves | - |
 | community | issue and pull-request templates, CODEOWNERS, FUNDING, SECURITY, CONTRIBUTING, `.ci/README.md`, ... | leaves | - |
 | upstream | matches `[surface] upstream` | never touches | - |
-| legacy | a retired family (table in `src/render/surface.rs`) | see below | red |
+| legacy | a retired family (table in `crates/ccidmain/src/render/surface.rs`) | see below | red |
 | unknown | anything else | refuses the render | red |
 
 No rendered file is for a mirror forge: a copy on GitHub, GitLab or Bitbucket runs no CI (R6, R7). The files that

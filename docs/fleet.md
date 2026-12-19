@@ -8,7 +8,7 @@ release. It is never compiled into ccid and never copied into a repository. **An
 edit of `fleet` in `channel.json`**: no ccid rebuild, no repository change. Retiring owners (and
 every alias) is the same kind of edit; a smaller fleet is still valid data. The next run of every
 `fleet = true` check misses its cached result once (the digest changed); nothing else is
-invalidated. The code is `src/fleet.rs`.
+invalidated. The code is `crates/ccidl/src/fleet.rs`.
 
 ## Schema
 

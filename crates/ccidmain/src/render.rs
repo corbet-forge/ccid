@@ -53,7 +53,7 @@ impl Template {
         Template::ReleaseWorkflow,
     ];
 
-    /// The template's file under `src/render/`.
+    /// The template's file under `crates/ccidmain/src/render/`.
     fn file(self) -> &'static str {
         match self {
             Template::ForgejoSteps => "forgejo-steps.yml",

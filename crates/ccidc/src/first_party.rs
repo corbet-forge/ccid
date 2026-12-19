@@ -4,7 +4,7 @@
 //! 25 variants) into one shared check. Every first-party git dependency must
 //! declare `branch = "main"` (or the branch of a matching retained entry) and
 //! every first-party lock entry must resolve to exactly one full 40-hex
-//! revision. The fleet data (`src/fleet.rs`) decides what is first-party; no
+//! revision. The fleet data (`crates/ccidl/src/fleet.rs`) decides what is first-party; no
 //! owner list lives here.
 //!
 //! `--metadata FILE` adds the same policy on the resolved `cargo metadata`

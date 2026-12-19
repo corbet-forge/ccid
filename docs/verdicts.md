@@ -4,7 +4,7 @@
 exact content?** Its answer is a *verdict* in the store named by `CCID_RESULT_CACHE` (the
 `verdicts/` namespace). A land gate and CI both write to and read from that one store, so CI's
 verification of a pushed commit is a lookup for work the land already did instead of a second
-build. This document is the interface; the code is `src/cached_verdict.rs`.
+build. This document is the interface; the code is `crates/ccidmain/src/cached_verdict.rs`.
 
 ## The key
 

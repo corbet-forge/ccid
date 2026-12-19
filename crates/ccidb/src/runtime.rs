@@ -92,7 +92,7 @@ pub(crate) const FREEBSD_SUFFIX: &str = ":x86_64-unknown-freebsd";
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const FREEBSD_CC: &str = "pkgsCross.x86_64-freebsd.stdenv.cc";
 
-/// The nixpkgs revision and NAR hash of the rendered check-shell (`src/render/check-shell.nix`).
+/// The nixpkgs revision and NAR hash of the rendered check-shell (`crates/ccidmain/src/render/check-shell.nix`).
 /// One pin for the shell and the runtime's tools; a test keeps the two equal.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const NIXPKGS_REVISION: &str = "b7c2ada94fe99c15b0dbcf4d11fd7850b957a436";

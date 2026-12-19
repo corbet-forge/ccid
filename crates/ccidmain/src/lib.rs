@@ -20,51 +20,52 @@ use ccidl::windows;
 pub(crate) use ccidl::{event, failure, read_named, set, strings, validate_command, value};
 pub use ccidl::{Check, Environment, HistoryMode, Result, INTERRUPTED, SOURCE_REVISION};
 
-mod admission;
 pub mod advisories;
-mod budget;
-mod cache;
 mod cached;
 mod cached_outputs;
 mod cached_verdict;
-pub mod check_shell;
 mod checks;
-pub mod compile_cache;
-pub mod content_pins;
 pub mod contributed;
-pub mod coverage;
 mod dependency;
-pub mod first_party;
-pub mod fixtures;
-pub mod float;
-mod heavy_lock;
 #[cfg(unix)]
 pub mod job_run;
 pub mod jobs;
-mod kache_metrics;
-pub mod lock_refresh;
 mod narrowing;
 mod pack;
-pub mod portable_paths;
 #[cfg(unix)]
 pub mod read_set;
 pub mod release;
 pub mod render;
 pub mod render_previous;
 pub mod resolve_lock;
-pub mod resolver;
-pub mod retained;
-pub mod runtime;
-pub mod rustc_diag;
-pub mod security;
-mod source;
-#[cfg(unix)]
-pub mod toolchain;
-pub mod tor;
-pub(crate) mod tor_inputs;
-pub mod typescript_cache;
 pub mod verdict;
-pub mod wasm_runner;
+
+// Modules that moved to their letter crates, at their old paths.
+use ccidb::cache;
+pub use ccidb::check_shell;
+pub use ccidb::compile_cache;
+pub use ccidb::runtime;
+pub use ccidb::rustc_diag;
+#[cfg(unix)]
+pub use ccidb::toolchain;
+pub use ccidb::typescript_cache;
+pub use ccidc::content_pins;
+pub use ccidc::coverage;
+pub use ccidc::first_party;
+pub use ccidc::fixtures;
+pub use ccidc::portable_paths;
+pub use ccidc::wasm_runner;
+pub use ccidf::resolver;
+use ccidm::kache_metrics;
+pub use ccido::retained;
+pub use ccidt::float;
+pub use ccidt::lock_refresh;
+pub use ccidtor::tor;
+use ccidv::source;
+pub use ccidx::security;
+use ccidz::admission;
+use ccidz::budget::{self};
+use ccidz::heavy_lock;
 
 pub use budget::{budget, Budget};
 pub use cached::run_cached;

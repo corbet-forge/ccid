@@ -50,7 +50,7 @@ checks = ["test", "compile", "registry-publisher"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
 
-# The rendered check-shell's runtime contract (src/render/check-shell.nix): a
+# The rendered check-shell's runtime contract (crates/ccidmain/src/render/check-shell.nix): a
 # C++ program and a Rust binary with a C++ dependency linked inside it have
 # only existing RUNPATH entries and start under `env -i`.
 [checks.check-shell-probe]
