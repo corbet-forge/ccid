@@ -5,7 +5,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs, io,
+    fs,
     path::Path,
     sync::atomic::Ordering,
     time::{Duration, Instant},
@@ -67,7 +67,6 @@ pub mod typescript_cache;
 pub mod verdict;
 pub mod wasm_runner;
 
-use budget::positive;
 pub use budget::{budget, Budget};
 pub use cached::run_cached;
 pub use ccidl::Runner;
