@@ -1896,7 +1896,9 @@ fn a_check_run_by_a_release_gets_this_binary_as_ccid_bin() {
          commands = [[\"sh\", \"-c\", \"printf '%s' \\\"$CCID_BIN\\\" > \\\"$OUT\\\"\"]]\n"
     );
     let root = repository(&manifest, &[]);
-    let run = |release_dir: Option<&Path>| {
+    // The release tool's own name (`CIDR_RELEASE_DIR`) and its transition alias (`CCID_RELEASE_DIR`) both mark a release run,
+    // so the alias can be retired without a release-run check losing CCID_BIN.
+    let run = |release_dir: Option<(&str, &Path)>| {
         let out = root.path().join("bin.txt");
         let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
         command
@@ -1904,15 +1906,18 @@ fn a_check_run_by_a_release_gets_this_binary_as_ccid_bin() {
             .current_dir(root.path())
             .env("OUT", &out)
             .env_remove("CCID_BIN")
-            .env_remove("CCID_RELEASE_DIR");
-        if let Some(dir) = release_dir {
-            command.env("CCID_RELEASE_DIR", dir);
+            .env_remove("CCID_RELEASE_DIR")
+            .env_remove("CIDR_RELEASE_DIR");
+        if let Some((name, dir)) = release_dir {
+            command.env(name, dir);
         }
         let output = command.output().unwrap();
         assert!(output.status.success(), "{output:?}");
         fs::read_to_string(out).unwrap()
     };
     assert_eq!(run(None), "", "an ordinary check is not given CCID_BIN");
-    let given = run(Some(root.path()));
-    assert!(given.ends_with("ccid"), "{given:?}");
+    for name in ["CIDR_RELEASE_DIR", "CCID_RELEASE_DIR"] {
+        let given = run(Some((name, root.path())));
+        assert!(given.ends_with("ccid"), "{name}: {given:?}");
+    }
 }
