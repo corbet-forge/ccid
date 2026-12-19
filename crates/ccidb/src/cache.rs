@@ -10,6 +10,23 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// Name the operation and path in a filesystem error, so a bare OS error
+/// from CI carries the path it failed on.
+fn at<T>(result: io::Result<T>, operation: &str, path: &Path) -> Result<T> {
+    result.map_err(|error| failure(format!("cannot {operation} {}: {error}", path.display())))
+}
+
+/// Name both paths in a filesystem error, for a copy from one path to another.
+fn at2<T>(result: io::Result<T>, operation: &str, from: &Path, to: &Path) -> Result<T> {
+    result.map_err(|error| {
+        failure(format!(
+            "cannot {operation} {} to {}: {error}",
+            from.display(),
+            to.display()
+        ))
+    })
+}
+
 pub fn repository_identity(root: &Path, env: &Environment, archive: bool) -> Result<String> {
     if archive
         && ![
@@ -598,6 +615,61 @@ fn short_base(parent: &Path) -> Option<PathBuf> {
     (meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0).then_some(base)
 }
 
+/// Make `root` absent and `marker` a valid ownership marker, so the caller creates `root` afresh. A disposable
+/// directory ccid owns in the target cache (the stable source, the stable scratch) never stops a check: an entry
+/// ccid cannot prove it owns (no marker, a foreign or half-written marker, a link or file in the directory's place),
+/// or an owned directory it cannot remove, is moved aside beside it (`<name>.aside-<nanoseconds>`), never deleted,
+/// and the move is logged with both paths.
+fn fresh_owned_directory(root: &Path, marker: &Path, owner: &[u8]) -> Result<()> {
+    let owned = fs::symlink_metadata(marker).is_ok_and(|meta| meta.is_file())
+        && fs::read(marker).is_ok_and(|bytes| bytes == owner);
+    if !owned {
+        if fs::symlink_metadata(marker).is_ok() {
+            move_aside(marker, "not a valid ownership marker")?;
+        }
+        if fs::symlink_metadata(root).is_ok() {
+            move_aside(root, "no valid ownership marker beside it")?;
+        }
+        let mut file = at(
+            OpenOptions::new().write(true).create_new(true).open(marker),
+            "create",
+            marker,
+        )?;
+        at(file.write_all(owner), "write", marker)?;
+    }
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.is_dir() => {
+            if let Err(error) = fs::remove_dir_all(root) {
+                // Whatever is left could not be removed (a read-only subdirectory, a foreign entry): set it aside.
+                move_aside(root, &format!("cannot remove it: {error}"))?;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Ok(_) => move_aside(root, "a link or file in the directory's place")?,
+        Err(error) => {
+            return Err(failure(format!(
+                "cannot inspect {}: {error}",
+                root.display()
+            )))
+        }
+    }
+    Ok(())
+}
+
+/// Rename `path` to `<path>.aside-<nanoseconds>` (a rename moves a link itself, never its target) and log it.
+fn move_aside(path: &Path, reason: &str) -> Result<()> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".aside-{nanos}"));
+    let aside = PathBuf::from(name);
+    at2(fs::rename(path, &aside), "move aside", path, &aside)?;
+    event(json!({"event":"moved-aside","path":path,"to":aside,"reason":reason}));
+    Ok(())
+}
+
 /// Disposable contents at a stable path. Never retain generated files between
 /// runs. The enclosing target lock protects both this path and Cargo's outputs.
 pub struct StableSource(PathBuf);
@@ -621,32 +693,8 @@ impl StableSource {
         let root = target.join(".ccid/source-v1");
         let marker = target.join(".ccid/source-v1.owner");
         const OWNER: &[u8] = b"ccid-verified-source-v1\n";
-        match fs::symlink_metadata(&marker) {
-            Ok(m) if m.is_file() && fs::read(&marker)? == OWNER => (),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if root.symlink_metadata().is_ok() {
-                    return Err(failure(
-                        "Refusing to replace an unowned stable source directory",
-                    ));
-                }
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&marker)?;
-                file.write_all(OWNER)?;
-            }
-            _ => return Err(failure("Invalid stable source ownership marker")),
-        }
-        match fs::symlink_metadata(&root) {
-            Ok(m) if m.is_dir() => fs::remove_dir_all(&root)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            _ => {
-                return Err(failure(
-                    "Stable source path must be an owned directory, never a link",
-                ))
-            }
-        }
-        fs::create_dir(&root)?;
+        fresh_owned_directory(&root, &marker, OWNER)?;
+        at(fs::create_dir(&root), "create", &root)?;
         let owned = Self(root);
         copy_source(source, owned.path(), cached)?;
         event(json!({"event":"stable-source","path":owned.path()}));
@@ -673,26 +721,8 @@ impl StableSource {
         let root = target.join(".ccid/scratch-v1");
         let marker = target.join(".ccid/scratch-v1.owner");
         const OWNER: &[u8] = b"ccid-scratch-v1\n";
-        match fs::symlink_metadata(&marker) {
-            Ok(meta) if meta.is_file() && fs::read(&marker)? == OWNER => (),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if root.symlink_metadata().is_ok() {
-                    return Err(failure("Refusing to replace unowned stable scratch"));
-                }
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&marker)?
-                    .write_all(OWNER)?;
-            }
-            _ => return Err(failure("Invalid stable scratch ownership marker")),
-        }
-        match fs::symlink_metadata(&root) {
-            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&root)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            _ => return Err(failure("Stable scratch must be an owned directory")),
-        }
-        fs::create_dir(&root)?;
+        fresh_owned_directory(&root, &marker, OWNER)?;
+        at(fs::create_dir(&root), "create", &root)?;
         for name in ["TMPDIR", "RUNNER_TEMP", "TEMP", "TMP"] {
             set(environment, name, root.as_os_str());
         }
@@ -738,8 +768,8 @@ impl Drop for StableSource {
 }
 
 pub fn copy_source(source: &Path, destination: &Path, cached: bool) -> Result<()> {
-    for child in fs::read_dir(source)? {
-        let child = child?;
+    for child in at(fs::read_dir(source), "list", source)? {
+        let child = at(child, "list", source)?;
         if cached
             && [
                 ".git",
@@ -756,20 +786,30 @@ pub fn copy_source(source: &Path, destination: &Path, cached: bool) -> Result<()
         }
         let from = child.path();
         let to = destination.join(child.file_name());
-        let kind = child.file_type()?;
+        let kind = at(child.file_type(), "inspect", &from)?;
         if kind.is_dir() {
-            fs::create_dir(&to)?;
+            at(fs::create_dir(&to), "create", &to)?;
             copy_source(&from, &to, cached)?;
         } else if kind.is_file() {
-            fs::copy(&from, &to)?;
+            at2(fs::copy(&from, &to), "copy", &from, &to)?;
         } else if kind.is_symlink() {
             #[cfg(unix)]
-            std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
-            #[cfg(windows)]
-            if from.is_dir() {
-                std::os::windows::fs::symlink_dir(fs::read_link(&from)?, &to)?;
-            } else {
-                std::os::windows::fs::symlink_file(fs::read_link(&from)?, &to)?;
+            {
+                let target = at(fs::read_link(&from), "read", &from)?;
+                at(std::os::unix::fs::symlink(&target, &to), "link", &to)?;
+            }
+            #[cfg(not(unix))]
+            {
+                let target = at(fs::read_link(&from), "read", &from)?;
+                if from.is_dir() {
+                    at(std::os::windows::fs::symlink_dir(&target, &to), "link", &to)?;
+                } else {
+                    at(
+                        std::os::windows::fs::symlink_file(&target, &to),
+                        "link",
+                        &to,
+                    )?;
+                }
             }
         } else {
             return Err(failure("Unexpected special file in verified source"));
@@ -820,7 +860,7 @@ struct State {
 
 fn scan(root: &Path, relative: &Path, entries: &mut BTreeMap<PathBuf, Entry>) -> Result<String> {
     let path = root.join(relative);
-    let metadata = fs::symlink_metadata(&path)?;
+    let metadata = at(fs::symlink_metadata(&path), "inspect", &path)?;
     let mut hash = Sha256::new();
     #[cfg(unix)]
     {
@@ -829,14 +869,15 @@ fn scan(root: &Path, relative: &Path, entries: &mut BTreeMap<PathBuf, Entry>) ->
     }
     let kind = if metadata.is_symlink() {
         hash.update(b"link");
-        hash.update(fs::read_link(&path)?.as_os_str().as_encoded_bytes());
+        let target = at(fs::read_link(&path), "read", &path)?;
+        hash.update(target.as_os_str().as_encoded_bytes());
         "link"
     } else if metadata.is_file() {
         hash.update(b"file");
-        let mut file = File::open(path)?;
+        let mut file = at(File::open(&path), "open", &path)?;
         let mut buffer = [0; 65536];
         loop {
-            let count = file.read(&mut buffer)?;
+            let count = at(file.read(&mut buffer), "read", &path)?;
             if count == 0 {
                 break;
             }
@@ -845,7 +886,11 @@ fn scan(root: &Path, relative: &Path, entries: &mut BTreeMap<PathBuf, Entry>) ->
         "file"
     } else if metadata.is_dir() {
         hash.update(b"directory");
-        let mut children = fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
+        let mut children = at(
+            at(fs::read_dir(&path), "list", &path)?.collect::<io::Result<Vec<_>>>(),
+            "list",
+            &path,
+        )?;
         children.sort_by_key(|entry| entry.file_name());
         for child in children {
             let name = child.file_name();
@@ -860,12 +905,13 @@ fn scan(root: &Path, relative: &Path, entries: &mut BTreeMap<PathBuf, Entry>) ->
         ));
     };
     let digest = format!("{:x}", hash.finalize());
+    let modified = at(metadata.modified(), "inspect", &path)?;
     entries.insert(
         relative.into(),
         Entry {
             digest: digest.clone(),
             kind: kind.into(),
-            mtime: Stamp::from_time(metadata.modified()?)?,
+            mtime: Stamp::from_time(modified)?,
         },
     );
     Ok(digest)
@@ -899,7 +945,7 @@ impl Freshness {
         let path = target.join(".ccid/source-state.json");
         let previous = match fs::read(&path) {
             Ok(bytes) => {
-                fs::remove_file(&path)?; // Only ccid-owned metadata; preserve all compiled artifacts.
+                at(fs::remove_file(&path), "remove", &path)?; // Only ccid-owned metadata; preserve all compiled artifacts.
                 let state: State = serde_json::from_slice(&bytes)?;
                 if state.schema != 1 {
                     return Err(failure("Unknown source-state schema"));
@@ -907,7 +953,7 @@ impl Freshness {
                 Some(state)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
+            Err(error) => return Err(at::<Vec<u8>>(Err(error), "read", &path).unwrap_err()),
         };
         let now = SystemTime::now();
         let fresh = if let Some(old) = &previous {
@@ -941,8 +987,13 @@ impl Freshness {
             } else {
                 fresh
             };
-            File::open(root.join(relative))?
-                .set_times(fs::FileTimes::new().set_modified(entry.mtime.time()?))?;
+            let joined = root.join(relative);
+            let file = at(File::open(&joined), "open", &joined)?;
+            at(
+                file.set_times(fs::FileTimes::new().set_modified(entry.mtime.time()?)),
+                "set the time of",
+                &joined,
+            )?;
         }
         event(
             json!({"event":"source-freshness","reused_inputs":reused,"total_inputs":entries.len()}),
@@ -968,15 +1019,17 @@ impl Freshness {
                 Ok(m) => m,
                 Err(_) => return Ok(()),
             };
-            if Stamp::from_time(metadata.modified()?)? != entry.mtime {
+            let modified = at(metadata.modified(), "inspect", &path)?;
+            if Stamp::from_time(modified)? != entry.mtime {
                 return Ok(());
             }
             if entry.kind == "directory" {
-                for child in fs::read_dir(path)? {
+                for child in at(fs::read_dir(&path), "list", &path)? {
+                    let child = at(child, "list", &path)?;
                     if !self
                         .state
                         .entries
-                        .contains_key(&relative.join(child?.file_name()))
+                        .contains_key(&relative.join(child.file_name()))
                     {
                         return Ok(());
                     }
@@ -999,14 +1052,30 @@ impl Freshness {
             .state
             .completed
             .max(Stamp::from_time(SystemTime::now())?);
-        let mut file = tempfile::NamedTempFile::new_in(
-            self.path
-                .parent()
-                .ok_or_else(|| failure("Missing metadata parent"))?,
-        )?;
-        serde_json::to_writer(&mut file, &self.state)?;
-        file.flush()?;
-        file.persist(&self.path)?;
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| failure("Missing metadata parent"))?;
+        let mut file = at(tempfile::NamedTempFile::new_in(parent), "create", parent)?;
+        match serde_json::to_writer(&mut file, &self.state) {
+            Ok(()) => (),
+            Err(error) => {
+                return Err(failure(format!(
+                    "cannot write {}: {error}",
+                    self.path.display()
+                )));
+            }
+        }
+        at(file.flush(), "write", &self.path)?;
+        match file.persist(&self.path) {
+            Ok(_) => (),
+            Err(error) => {
+                return Err(failure(format!(
+                    "cannot write {}: {error}",
+                    self.path.display()
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -1579,9 +1648,15 @@ mod tests {
         let target = temp.path().join("target");
         fs::create_dir_all(&source).unwrap();
         fs::create_dir_all(target.join(".ccid/source-v1")).unwrap();
+        fs::write(target.join(".ccid/source-v1/foreign"), "kept").unwrap();
         fs::write(source.join("value"), "source").unwrap();
-        assert!(StableSource::prepare(&source, &target).is_err());
-        fs::remove_dir(target.join(".ccid/source-v1")).unwrap();
+        // An unowned directory is set aside with its contents, never deleted, and the source is built afresh.
+        drop(StableSource::prepare(&source, &target).unwrap());
+        assert_eq!(
+            fs::read_to_string(aside(&target, "source-v1").join("foreign")).unwrap(),
+            "kept"
+        );
+        fs::remove_dir_all(aside(&target, "source-v1")).unwrap();
         std::os::unix::fs::symlink("value", source.join("link")).unwrap();
         {
             let owned = StableSource::prepare(&source, &target).unwrap();
@@ -1596,9 +1671,80 @@ mod tests {
             let owned = StableSource::prepare(&source, &target).unwrap();
             assert!(!owned.path().join("generated").exists());
         }
+        // A link in the directory's place is set aside itself; what it points at is never touched.
         std::os::unix::fs::symlink(&source, target.join(".ccid/source-v1")).unwrap();
-        assert!(StableSource::prepare(&source, &target).is_err());
+        drop(StableSource::prepare(&source, &target).unwrap());
+        assert!(fs::symlink_metadata(aside(&target, "source-v1"))
+            .unwrap()
+            .is_symlink());
         assert_eq!(fs::read_to_string(source.join("value")).unwrap(), "source");
+    }
+
+    /// The one entry set aside beside `.ccid/<name>`.
+    fn aside(target: &Path, name: &str) -> PathBuf {
+        let prefix = format!("{name}.aside-");
+        let found: Vec<PathBuf> = fs::read_dir(target.join(".ccid"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&prefix)
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        found.into_iter().next().unwrap()
+    }
+
+    /// A half-written `.ccid` (a marker without its directory, a directory without its marker, a foreign marker) never
+    /// stops a check, for the stable source and the stable scratch alike.
+    #[cfg(unix)]
+    #[test]
+    fn a_half_written_ccid_entry_never_stops_a_check() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let source = temp.path().join("input");
+        let target = temp.path().join("target");
+        let ccid = target.join(".ccid");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&ccid).unwrap();
+        fs::write(source.join("value"), "source").unwrap();
+        // A marker without its directory: the source is built.
+        fs::write(ccid.join("source-v1.owner"), b"ccid-verified-source-v1\n").unwrap();
+        drop(StableSource::prepare(&source, &target).unwrap());
+        // A foreign marker beside a directory: both are set aside.
+        fs::create_dir_all(ccid.join("source-v1")).unwrap();
+        fs::write(ccid.join("source-v1.owner"), b"half").unwrap();
+        drop(StableSource::prepare(&source, &target).unwrap());
+        assert_eq!(
+            fs::read(aside(&target, "source-v1.owner")).unwrap(),
+            b"half"
+        );
+        assert_eq!(
+            fs::read(ccid.join("source-v1.owner")).unwrap(),
+            b"ccid-verified-source-v1\n"
+        );
+        // The scratch, with the short location unavailable: a marker without its directory, then a directory
+        // without its marker.
+        let target = temp.path().join("scratch-target");
+        let ccid = target.join(".ccid");
+        fs::create_dir_all(&ccid).unwrap();
+        for (marker_only, directory_only) in [(true, false), (false, true)] {
+            if marker_only {
+                fs::write(ccid.join("scratch-v1.owner"), b"ccid-scratch-v1\n").unwrap();
+            } else {
+                let _ = fs::remove_file(ccid.join("scratch-v1.owner"));
+            }
+            if directory_only {
+                fs::create_dir_all(ccid.join("scratch-v1")).unwrap();
+            }
+            let root = ccid.join("scratch-v1");
+            let marker = ccid.join("scratch-v1.owner");
+            fresh_owned_directory(&root, &marker, b"ccid-scratch-v1\n").unwrap();
+            assert!(!root.exists());
+            assert_eq!(fs::read(&marker).unwrap(), b"ccid-scratch-v1\n");
+        }
+        assert!(aside(&target, "scratch-v1").is_dir());
     }
     #[test]
     fn identity_preserves_forge_and_owner_not_just_project_slug() {
@@ -1799,6 +1945,52 @@ mod tests {
                 .modified()
                 .unwrap()
                 > legacy_rebuilt
+        );
+    }
+
+    /// A failed removal of an owned stable source names the operation and
+    /// the path, rather than reporting only a bare OS error.
+    #[cfg(unix)]
+    #[test]
+    fn an_owned_stable_source_that_cannot_be_removed_is_set_aside() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::TempDir::new().unwrap();
+        let source = temp.path().join("input");
+        let target = temp.path().join("target");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("value"), "source").unwrap();
+        let ccid = target.join(".ccid");
+        let root = ccid.join("source-v1");
+        fs::create_dir_all(root.join("locked")).unwrap();
+        fs::write(root.join("locked/file"), "held").unwrap();
+        fs::write(ccid.join("source-v1.owner"), b"ccid-verified-source-v1\n").unwrap();
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+        // What cannot be removed is set aside and the source is built afresh: the check goes on.
+        drop(StableSource::prepare(&source, &target).unwrap());
+        let moved = aside(&target, "source-v1");
+        fs::set_permissions(moved.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            fs::read_to_string(moved.join("locked/file")).unwrap(),
+            "held"
+        );
+    }
+
+    #[test]
+    fn a_filesystem_error_names_the_operation_and_the_path() {
+        let path = Path::new("/nowhere/.ccid/source-v1");
+        let error = at::<()>(
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            "remove",
+            path,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("cannot remove /nowhere/.ccid/source-v1"),
+            "{error}"
         );
     }
 }
