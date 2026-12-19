@@ -1322,6 +1322,12 @@ fn folded_exit(
     }
 }
 
+/// The exit status a code becomes: 0 stays 0, 1 to 255 stay as they are, and every other code (a negative NTSTATUS of
+/// a crash on Windows, a signal number past 127) is a failure, 1, never 0.
+fn exit_byte(code: i32) -> u8 {
+    u8::try_from(code).unwrap_or(1)
+}
+
 pub fn run(options: &Options, pace: &Pace) -> Result<ExitCode> {
     // R10/R11: the CI of a contributed project never runs on our compute, from a forge event or from a source export.
     crate::contributed::refuse_repository("job-run", &options.server_url, &options.repository)?;
@@ -1666,9 +1672,7 @@ fn execute_job(
         if let Some(reason) = reason {
             eprintln!("{reason}");
         }
-        return Ok(ExitCode::from(
-            u8::try_from(code.clamp(0, 255)).unwrap_or(1),
-        ));
+        return Ok(ExitCode::from(exit_byte(code)));
     }
     let error = command.exec();
     // Still here: the locks go with this process.
@@ -2418,6 +2422,26 @@ mod tests {
         assert!(artifacts_failure_reason(&healed).is_none());
         assert!(artifacts_failure_reason(&serde_json::json!([])).is_none());
         assert!(artifacts_failure_reason(&serde_json::json!({"message": "not found"})).is_none());
+    }
+
+    #[test]
+    fn an_exit_code_that_fits_no_status_byte_is_a_failure_never_a_pass() {
+        assert_eq!(exit_byte(0), 0);
+        assert_eq!(exit_byte(1), 1);
+        assert_eq!(exit_byte(255), 255);
+        // A crash on Windows: STATUS_ACCESS_VIOLATION as status.code() reports it.
+        let crashed = 0xC000_0005_u32 as i32;
+        assert_eq!(
+            folded_exit("verify", CommandEnd::Code(crashed), "report", true).0,
+            crashed
+        );
+        assert_eq!(exit_byte(crashed), 1);
+        assert_eq!(exit_byte(-1), 1);
+        assert_eq!(exit_byte(256), 1);
+        // A signal past 127 gives a code past 255.
+        let (code, reason) = folded_exit("verify", CommandEnd::Signal(200), "report", true);
+        assert_eq!(exit_byte(code), 1);
+        assert!(reason.is_some());
     }
 
     #[test]
