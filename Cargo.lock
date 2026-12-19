@@ -349,7 +349,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 [[package]]
 name = "cmnp"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cmnp.git?rev=d626e3d2085d19bbb88c5a9e9944e57edea60e08#d626e3d2085d19bbb88c5a9e9944e57edea60e08"
+source = "git+https://git.corbet.ch/corbet-forge/cmnp.git?rev=d36c018df8bb8e8792d09fcf57214445dcea5a6a#d36c018df8bb8e8792d09fcf57214445dcea5a6a"
 dependencies = [
  "process-wrap",
  "serde",
