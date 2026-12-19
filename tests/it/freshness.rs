@@ -54,7 +54,9 @@ mod linux {
                 .env("TMPDIR", self.root.join("scratch"))
                 .env("CI_JOBS", "2")
                 .env("CI_NIX_JOBS", "1")
-                .env("CI_TIMEOUT", "30")
+                // A bound on a hung build, not a speed check: the test runs thirteen cargo builds in a row, and
+                // each gets this whole allowance, which a loaded machine can need far more than 30 s of.
+                .env("CI_TIMEOUT", "600")
                 .env("CARGO_PROFILE_DEV_DEBUG", "0")
                 .env("CARGO_INCREMENTAL", "0")
                 .env_remove("CARGO_BUILD_TARGET_DIR")
