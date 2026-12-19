@@ -639,8 +639,8 @@ fn fresh_owned_directory(root: &Path, marker: &Path, owner: &[u8]) -> Result<()>
     }
     match fs::symlink_metadata(root) {
         Ok(meta) if meta.is_dir() => {
-            if let Err(error) = fs::remove_dir_all(root) {
-                // Whatever is left could not be removed (a read-only subdirectory, a foreign entry): set it aside.
+            if let Err(error) = remove_owned_tree(root) {
+                // Whatever is left could not be removed even writable: set it aside.
                 move_aside(root, &format!("cannot remove it: {error}"))?;
             }
         }
@@ -654,6 +654,56 @@ fn fresh_owned_directory(root: &Path, marker: &Path, owner: &[u8]) -> Result<()>
         }
     }
     Ok(())
+}
+
+/// Remove a tree ccid owns. A tool or test run inside it may leave directories without owner write (a read-only
+/// module cache, a retained store); those are made writable for the owner, never following a link, and the removal is
+/// tried once more.
+fn remove_owned_tree(root: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(root) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            writable_for_owner(root);
+            fs::remove_dir_all(root)
+        }
+        result => result,
+    }
+}
+
+#[cfg(unix)]
+fn writable_for_owner(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_dir() {
+        let mode = meta.permissions().mode() | 0o700;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            writable_for_owner(&entry.path());
+        }
+    }
+}
+
+/// Windows refuses to delete a read-only file, so the attribute is cleared down the tree.
+#[cfg(windows)]
+fn writable_for_owner(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let mut permissions = meta.permissions();
+    if permissions.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        let _ = fs::set_permissions(path, permissions);
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            writable_for_owner(&entry.path());
+        }
+    }
 }
 
 /// Rename `path` to `<path>.aside-<nanoseconds>` (a rename moves a link itself, never its target) and log it.
@@ -742,7 +792,9 @@ impl StableSource {
         let root = Path::new("/tmp").join(format!("ccid-{}", &digest[..16]));
         match fs::symlink_metadata(&root) {
             Ok(meta) if meta.is_dir() && meta.uid() == rustix::process::geteuid().as_raw() => {
-                fs::remove_dir_all(&root).ok()?
+                if remove_owned_tree(&root).is_err() {
+                    move_aside(&root, "cannot remove it").ok()?;
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             _ => return None,
@@ -756,7 +808,7 @@ impl Drop for StableSource {
     fn drop(&mut self) {
         // remove_dir_all does not follow symlinks. Only this versioned,
         // ccid-owned directory is disposable; no cache artifact is removed.
-        if let Err(error) = fs::remove_dir_all(&self.0) {
+        if let Err(error) = remove_owned_tree(&self.0) {
             if error.kind() != io::ErrorKind::NotFound {
                 eprintln!(
                     "ccid: cannot remove owned source {}: {error}",
@@ -798,7 +850,7 @@ pub fn copy_source(source: &Path, destination: &Path, cached: bool) -> Result<()
                 let target = at(fs::read_link(&from), "read", &from)?;
                 at(std::os::unix::fs::symlink(&target, &to), "link", &to)?;
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
             {
                 let target = at(fs::read_link(&from), "read", &from)?;
                 if from.is_dir() {
@@ -1681,6 +1733,7 @@ mod tests {
     }
 
     /// The one entry set aside beside `.ccid/<name>`.
+    #[cfg(unix)]
     fn aside(target: &Path, name: &str) -> PathBuf {
         let prefix = format!("{name}.aside-");
         let found: Vec<PathBuf> = fs::read_dir(target.join(".ccid"))
@@ -1948,12 +2001,11 @@ mod tests {
         );
     }
 
-    /// A failed removal of an owned stable source names the operation and
-    /// the path, rather than reporting only a bare OS error.
+    /// Read-only directories a run leaves in an owned tree (the stable source, its drop, the short scratch) never stop the
+    /// next check: they are made writable and removed, nothing is set aside.
     #[cfg(unix)]
     #[test]
-    fn an_owned_stable_source_that_cannot_be_removed_is_set_aside() {
-        use std::os::unix::fs::PermissionsExt;
+    fn an_owned_tree_with_read_only_directories_is_removed() {
         if rustix::process::geteuid().is_root() {
             return;
         }
@@ -1963,19 +2015,49 @@ mod tests {
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("value"), "source").unwrap();
         let ccid = target.join(".ccid");
-        let root = ccid.join("source-v1");
-        fs::create_dir_all(root.join("locked")).unwrap();
-        fs::write(root.join("locked/file"), "held").unwrap();
+        fs::create_dir_all(&ccid).unwrap();
         fs::write(ccid.join("source-v1.owner"), b"ccid-verified-source-v1\n").unwrap();
-        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o555)).unwrap();
-        // What cannot be removed is set aside and the source is built afresh: the check goes on.
-        drop(StableSource::prepare(&source, &target).unwrap());
-        let moved = aside(&target, "source-v1");
-        fs::set_permissions(moved.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        // The state a slot was left in: a retained store of a test's child, read-only, inside the owned root.
+        read_only_store(&ccid.join("source-v1"));
+        let owned = StableSource::prepare(&source, &target).unwrap();
+        assert!(fs::read_dir(&ccid).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".aside-")));
         assert_eq!(
-            fs::read_to_string(moved.join("locked/file")).unwrap(),
-            "held"
+            fs::read_to_string(owned.path().join("value")).unwrap(),
+            "source"
         );
+        // Dropping the source removes it even when a run left read-only directories in it.
+        read_only_store(owned.path());
+        let path = owned.path().to_owned();
+        drop(owned);
+        assert!(!path.exists());
+        // The short scratch, `/tmp/ccid-<digest>`, in exactly that state.
+        let Some(scratch) = StableSource::short_scratch(&target) else {
+            return; // no writable /tmp here
+        };
+        read_only_store(scratch.path());
+        let root = scratch.path().to_owned();
+        std::mem::forget(scratch);
+        let scratch = StableSource::short_scratch(&target).unwrap();
+        assert_eq!(scratch.path(), root);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        drop(scratch);
+        assert!(!root.exists());
+    }
+
+    /// `<dir>/.tmpX/k/<digest>/content`, every directory 0o555, as the retained store leaves its entries.
+    #[cfg(unix)]
+    fn read_only_store(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let content = dir.join(".tmpX/k").join("ab".repeat(32)).join("content");
+        fs::create_dir_all(&content).unwrap();
+        fs::write(content.join("file"), "held").unwrap();
+        for path in content.ancestors().take(4) {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+        }
     }
 
     #[test]
