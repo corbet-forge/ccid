@@ -15,7 +15,7 @@
 //!   only then runs the repository's build into a spool only it can write, and a unit that holds the provider's token (a systemd
 //!   credential), checks the gates again, NEVER runs repository code, and delivers. A branch of the repository can start the units
 //!   and nothing else; the request is an untrusted claim. The units are not deployed by ccid.
-//! * `destination = "release"` (a deployment that has no host unit; refused until the release tool has `worker publish
+//! * `destination = "release"` (a deployment that has no host unit; rendered while the pinned release tool has `worker publish
 //!   --to-release`) adds a `release` job between them: it puts the bundle, `release.json` and `SHA256SUMS` into a forge release of
 //!   this repository with the job token. A release is writable by every run's job token, so this is the declared weaker route only.
 //!
@@ -41,7 +41,7 @@ fn sums_artifact(program: &str) -> String {
 }
 
 /// Whether the release tool this ccid renders for has `worker publish --to-release`. The answer is the declared table
-/// [`tools::CIDR_FLAGS`] (the flag is not in the tool at dfc5207 or at 2e77ae4, cidr's `main`); it is what turns the `release`
+/// [`tools::CIDR_FLAGS`] (the tool has it since e683837); it is what turns the `release`
 /// destination on, like `Channel::rendered` for the channels.
 fn cidr_publishes_to_release() -> bool {
     tools::cidr_has("worker publish", "--to-release")
@@ -238,7 +238,7 @@ fn render_with(
         "release" if !to_release => {
             return Err(failure(
                 "[deliver] destination = \"release\" is refused: it renders `cidr worker publish --to-release`, which the release tool \
-                 this ccid renders for (cidr dfc5207, the table `CIDR_FLAGS`) does not have yet. A release is also writable by every run of the repository; where a host unit \
+                 this ccid renders for (the table `CIDR_FLAGS`) does not have. A release is also writable by every run of the repository; where a host unit \
                  exists, leave destination at its default (\"unit\")",
             ))
         }
@@ -417,19 +417,13 @@ mod tests {
         assert!(!text.contains("--owner") && !text.contains("FORGE_OWNER"));
         assert!(text.contains("--repo \"$GITHUB_REPOSITORY\" --program 'site'"));
         assert_eq!(undeclared(&text, WITH_TO_RELEASE), Vec::<String>::new());
-        // Against the tool that is pinned today the same job is one that could only fail at run time: the checker names the flag.
-        assert_eq!(
-            undeclared(&text, tools::CIDR_FLAGS),
-            [
-                "`worker publish` has no flag `--repo`",
-                "`worker publish` has no flag `--to-release`"
-            ]
-        );
+        // The pinned tool has every flag the job passes.
+        assert_eq!(undeclared(&text, tools::CIDR_FLAGS), Vec::<String>::new());
         crate::render::pipeline::audit::check(&text).unwrap();
     }
 
     #[test]
-    fn the_pinned_release_tool_has_no_release_destination_and_every_spelling_meets_the_refusal() {
+    fn without_the_flag_the_release_destination_is_refused_and_a_variant_spelling_is_never_it() {
         let (targets, programs) = site();
         for spelling in ["release", "Release", " RELEASE ", "release\n"] {
             let error = render_with("m", &weaker_route(spelling), &targets, &programs, false)
@@ -464,6 +458,7 @@ mod tests {
                 );
             }
         }
-        assert!(render("m", &weaker_route("release"), &targets, &programs).is_err());
+        // The pinned tool has the flag: the real renderer renders the weaker route.
+        assert!(render("m", &weaker_route("release"), &targets, &programs).is_ok());
     }
 }

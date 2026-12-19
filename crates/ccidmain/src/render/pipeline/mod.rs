@@ -86,7 +86,7 @@ pub struct Deliver {
     /// Where what is delivered comes from. `unit` (the default): the host unit builds from the commit it verified itself; the
     /// workflow's `build` job is a CI check and nothing it makes goes out. `release`: for a deployment that has no host unit, a
     /// `release` job puts the bundle into a forge release of this repository (writable by every run of the repository; not used where
-    /// a host unit exists); refused until the release tool has `worker publish --to-release`. `package`: refused (the job token
+    /// a host unit exists), rendered while the pinned release tool has `worker publish --to-release`. `package`: refused (the job token
     /// cannot write generic packages on this forge).
     pub destination: String,
     // The keys earlier releases took, kept only to refuse them with the route that replaces them.

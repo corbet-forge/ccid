@@ -19,7 +19,7 @@ pub(super) const CIDR_REVISION: &str = "e683837";
 
 /// Every command of the release tool a rendered workflow calls, with every flag it passes, as the tool at [`CIDR_REVISION`] has them.
 /// The one declaration of what ccid may render: the generators ask [`cidr_has`] before they render a job that needs a newer flag
-/// (`worker publish --to-release` is not here yet, so `[deliver] destination = "release"` is refused), and a test checks every
+/// (`worker publish --to-release` turns on `[deliver] destination = "release"`), and a test checks every
 /// flag of every rendered `cidr` call against it.
 pub(super) const CIDR_FLAGS: &[(&str, &[&str])] = &[
     ("release platforms", &["--repo", "--program"]),
@@ -42,6 +42,8 @@ pub(super) const CIDR_FLAGS: &[(&str, &[&str])] = &[
             "--out",
             "--forge",
             "--owner",
+            "--to-release",
+            "--repo",
             "--program",
             "--commit",
             "--token-file",
@@ -119,8 +121,8 @@ mod tests {
                 "channel.json pins cidr {revision}, but CIDR_FLAGS describes {CIDR_REVISION}: read the tool's --help and move the table"
             );
         }
-        // `--to-release` is not in the tool yet; the delivery `release` destination is refused until the table has it.
-        assert!(!cidr_has("worker publish", "--to-release"));
+        // The tool publishes a delivery to a release of the repository, which the `release` destination renders.
+        assert!(cidr_has("worker publish", "--to-release") && cidr_has("worker publish", "--repo"));
         assert!(cidr_has("worker publish", "--owner"));
     }
 
@@ -145,12 +147,12 @@ mod tests {
 
     #[test]
     fn a_call_with_an_undeclared_command_or_flag_is_found() {
-        let text = "x: \"$CIDR_BIN\" worker publish --out d --to-release\n\"$CIDR_BIN\" release leg run macos --repo . --nope\n\"$CIDR_BIN\" release tap x\nplatforms=$(\"$CIDR_BIN\" release platforms --repo . --program 'p')\n";
+        let text = "x: \"$CIDR_BIN\" worker publish --out d --to-nowhere\n\"$CIDR_BIN\" release leg run macos --repo . --nope\n\"$CIDR_BIN\" release tap x\nplatforms=$(\"$CIDR_BIN\" release platforms --repo . --program 'p')\n";
         let found = undeclared(text, CIDR_FLAGS);
         assert_eq!(
             found,
             [
-                "`worker publish` has no flag `--to-release`",
+                "`worker publish` has no flag `--to-nowhere`",
                 "`release leg run` has no flag `--nope`",
                 "command `release tap`"
             ]

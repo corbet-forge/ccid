@@ -187,6 +187,36 @@ fn the_delivery_workflow_is_rendered_as_the_golden_and_checks_clean() {
     assert!(render(root.path(), true).is_err());
 }
 
+/// `destination = "release"` (a deployment with no host unit): the pinned release tool has `worker publish --to-release`, so the
+/// workflow renders a `release` job between the build and the hand-off. Only it holds a token (the job token, for the release
+/// and the `release-sums` status), only on main; the build hands the bundle on as an artifact of the run.
+#[test]
+fn the_release_destination_renders_a_release_job_as_the_golden() {
+    let root = repository(
+        &format!("{MANIFEST}[deliver]\ndestination = \"release\"\n"),
+        &[
+            (".ci/release.toml", RELEASE_TOML),
+            (".ci/delivery.toml", DELIVERY_TOML),
+        ],
+    );
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/deliver.yml");
+    golden("deliver-release.yml", &workflow);
+    render(root.path(), true).unwrap();
+    let release = job(&workflow, "release");
+    assert!(release.contains("needs: [build]"), "{release}");
+    assert!(release.contains("contents: write") && release.contains("statuses: write"));
+    let publish = script(&workflow, "release", "Publish site");
+    assert!(
+        publish.contains("worker publish --out \"$RUNNER_TEMP/release/site\" --forge \"$GITHUB_SERVER_URL\" --repo \"$GITHUB_REPOSITORY\" --program 'site' --commit \"$GITHUB_SHA\" --token-file \"$token_file\" --to-release"),
+        "{publish}"
+    );
+    assert!(job(&workflow, "deliver-site").contains("needs: [release]"));
+    // No other job may write: the build holds no write permission, the hand-off nothing.
+    assert_eq!(workflow.matches("contents: write").count(), 1, "{workflow}");
+    assert!(!workflow.contains("secrets."));
+}
+
 #[test]
 fn a_repository_without_the_tables_renders_no_pipeline_file() {
     let root = repository(MANIFEST, &[]);
@@ -1594,43 +1624,43 @@ fn the_delivery_is_the_check_and_the_hand_off_by_default_and_has_no_release_job(
 }
 
 #[test]
-fn a_destination_the_pinned_release_tool_cannot_run_is_refused_in_every_spelling() {
+fn a_package_destination_is_refused_in_every_spelling_and_a_variant_of_release_is_no_destination() {
     let files = [
         (".ci/release.toml", RELEASE_TOML),
         (".ci/delivery.toml", DELIVERY_TOML),
     ];
-    // `release` needs `cidr worker publish --to-release` (not released); `package` needs a package credential no job token has.
-    for (spelling, word) in [
-        ("release", "--to-release"),
-        ("Release", "--to-release"),
-        ("RELEASE", "--to-release"),
-        (" release ", "--to-release"),
-        ("\\trelease", "--to-release"),
-        ("package", "generic packages"),
-        ("Package", "generic packages"),
-        (" PACKAGE\\t", "generic packages"),
-    ] {
+    // `package` needs a package credential no job token has.
+    for spelling in ["package", "Package", " PACKAGE\\t"] {
         let root = repository(
             &format!("{MANIFEST}\n[deliver]\ndestination = \"{spelling}\"\n"),
             &files,
         );
         let error = render(root.path(), false).unwrap_err().to_string();
         assert!(
-            error.contains("is refused") && error.contains(word),
+            error.contains("is refused") && error.contains("generic packages"),
             "{spelling:?}: {error}"
         );
         // Neither `render` nor `render --check` leaves a workflow behind.
         assert!(!root.path().join(".forgejo/workflows/deliver.yml").exists());
         assert!(render(root.path(), true).is_err(), "{spelling:?}");
     }
-    // Anything else is no destination at all.
-    for bad in ["cloud", "host", ""] {
+    // Only the plain word is the release destination; anything else is no destination at all.
+    for bad in [
+        "Release",
+        "RELEASE",
+        " release ",
+        "\\trelease",
+        "cloud",
+        "host",
+        "",
+    ] {
         let root = repository(
             &format!("{MANIFEST}\n[deliver]\ndestination = \"{bad}\"\n"),
             &files,
         );
         let error = render(root.path(), false).unwrap_err().to_string();
         assert!(error.contains("destination must be"), "{bad:?}: {error}");
+        assert!(!root.path().join(".forgejo/workflows/deliver.yml").exists());
     }
 }
 

@@ -79,17 +79,17 @@ dispatch:       rollback-<target>                   (starts the unit with the ro
 * `build` runs the repository's code (the release tool's `worker build`) in a job that holds no credential. It is the CI check that
   the release builds; nothing it makes is handed on, because a build the workflow runs is never the source of what goes out.
 * The destination names where what is delivered comes from. `unit` (the default) is the host units' own build: the build unit
-  builds from the commit it verified, the unit with the keys delivers it. The two other values are the weaker routes and are
-  **refused at render time**, as a job that could only fail at run time is never rendered (the spelling is folded first: `Release`,
-  ` release ` and `PACKAGE` meet the same refusal):
-  * `release` is for a deployment that has no host unit. A `release` job between `build` and `deliver-<target>` would put the bundle,
+  builds from the commit it verified, the unit with the keys delivers it. The two other values are the weaker routes (only the
+  plain lowercase word is a destination: `Release` or ` release ` is refused):
+  * `release` is for a deployment that has no host unit. A `release` job between `build` and `deliver-<target>` puts the bundle,
     `release.json` and `SHA256SUMS` into a forge release of this repository with the job token
     (`cidr worker publish --to-release --out DIR --forge URL --repo OWNER/NAME --program P --commit SHA --token-file F`), and records the
     digest of its `SHA256SUMS` as the commit status `release-sums/<tag>`, so the job holds `contents: write` and `statuses: write` (main only). It is the
     weaker route: every workflow run of a repository holds a job token that can write its releases, so the bundle the delivery side
-    fetches is an untrusted source. It is refused until the release tool this ccid renders for has `worker publish --to-release`: the
-    declared flags of that tool (`CIDR_FLAGS` in `crates/ccidmain/src/render/pipeline/tools.rs`, cidr dfc5207 today, held equal to the `tools.cidr` revision of
-    `channel.json` by a test once the channel file names one) are the one place that turns it on.
+    fetches is an untrusted source. It is rendered while the release tool this ccid renders for has `worker publish --to-release`
+    (since cidr e683837): the declared flags of that tool (`CIDR_FLAGS` in `crates/ccidmain/src/render/pipeline/tools.rs`, held equal
+    to the `tools.cidr` revision of `channel.json` by a test) are the one place that turns it on; without the flag it is refused at
+    render time, as a job that could only fail at run time is never rendered.
   * `package` is refused: the job token cannot write generic packages on this forge, and no package credential reaches a job.
 * `deliver-<target>` and `rollback-<target>` hold nothing and run on `linux`: one `handoff` step, after the check. The
   build unit verifies the commit and builds; the unit with the keys verifies the gates and the build's hashes (the contract above),
