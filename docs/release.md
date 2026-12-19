@@ -195,10 +195,6 @@ A pack that fails stops the release run before the draft exists, so nothing beco
 datacenter side downloads the public release `v<version>` and uploads exactly these files, after checking them against
 its `SHA256SUMS`.
 
-## Moving to `.ci/release.toml`
-
-`ccid release convert --repo . --name <program> --artifact <platform>=<template> …` (add `--write` to write `<repo>/.ci/release.toml` instead of printing it) converts `[release]` / `[release.<product>]` into `.ci/release.toml` for cidr's release flow, keeping each named check as a `ccid check --repo . --check <name>` argv. An `--artifact` spec is `[<program>/]<platform>=<template>` (without `<program>/` it applies to the single form's `--name`); one template is required per declared platform. Kind `library` releases and non-empty `registries` are refused for now. `convert` does not edit `.ci/ccid.toml`: remove `[release]` by hand, add `[publish]` and re-render. The checks stay: cidr runs them. Under cidr a build, leg or seal command holds no forge token, so a check that itself fetches from or puts into the draft (`ccid release fetch`, `ccid release put`) must leave that to cidr's own steps (`leg fetch`, `leg put`) before the repository moves.
-
 ## Locks
 
 A release never moves a lock and never pushes to `main` (R48, A2): it builds the commit it was
