@@ -307,7 +307,10 @@ fn job_run_uses_declared_fetch_keys_without_leaking_them_to_the_command() {
     assert_eq!(fs::read(key).unwrap(), b"test-key-1");
     assert_eq!(key.file_name().unwrap(), "READ_KEY.key");
     let environment = fs::read_to_string(root.join("out.env")).unwrap();
-    assert!(!environment.contains("CCID_FETCH_KEY_"), "{environment}");
+    assert!(
+        !environment.contains("CCID_FETCH_KEY_"),
+        "the job command sees a CCID_FETCH_KEY_ variable"
+    );
 
     // A missing secret fails before the command, naming the secret.
     let _ = fs::remove_file(root.join("out.ssh"));
@@ -417,14 +420,21 @@ fn job_run_fetches_with_the_declared_registry_token_and_runs_the_job_offline_wit
         "fetch\njob\n"
     );
     let fetch = fs::read_to_string(root.join("out.fetch")).unwrap();
-    assert!(fetch.starts_with("args: fetch --locked\n"), "{fetch}");
+    assert!(
+        fetch.starts_with("args: fetch --locked\n"),
+        "{:?}",
+        fetch.lines().next()
+    );
     assert!(
         fetch
             .lines()
             .any(|line| line == "CARGO_REGISTRIES_EXAMPLE_CRATES_TOKEN=read-token-value"),
         "the fetch holds the token under cargo's own name"
     );
-    assert!(!fetch.contains("CCID_FETCH_TOKEN_"), "{fetch}");
+    assert!(
+        !fetch.contains("CCID_FETCH_TOKEN_"),
+        "the fetch sees a CCID_FETCH_TOKEN_ variable"
+    );
     // The job command: offline, and no trace of the token under any name.
     let environment = fs::read_to_string(root.join("out.env")).unwrap();
     assert!(environment
@@ -434,7 +444,7 @@ fn job_run_fetches_with_the_declared_registry_token_and_runs_the_job_offline_wit
         !environment.contains("read-token-value")
             && !environment.contains("CARGO_REGISTRIES_")
             && !environment.contains("CCID_FETCH_TOKEN_"),
-        "{environment}"
+        "the job command sees the token, a CARGO_REGISTRIES_ or a CCID_FETCH_TOKEN_ variable"
     );
 
     // A missing secret stops the job before the fetch, naming the secret and never a value.
@@ -518,7 +528,20 @@ fn job_run_fetches_with_the_job_token_and_rewrites_git_addresses_in_the_fetch_on
         bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_ccid"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+    // The job this test runs inside (a CI runner slot) hands its own git configuration (`GIT_CONFIG_SYSTEM`), fetch
+    // settings and `CCID_*` variables to every child: none of them may reach the job-run under test, whose job command's
+    // environment is what this test asserts on.
+    for (name, _) in std::env::vars_os() {
+        let text = name.to_string_lossy();
+        if ["GIT_", "CCID_", "CARGO_REGISTRIES_", "CARGO_NET_"]
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+        {
+            command.env_remove(&name);
+        }
+    }
+    let output = command
         .current_dir(&repo)
         .args(["job-run", "--local", "--source"])
         .arg(&repo)
@@ -540,9 +563,6 @@ fn job_run_fetches_with_the_job_token_and_rewrites_git_addresses_in_the_fetch_on
         .env("PATH", &path)
         .env("OUT", &out)
         .env_remove("CCID_PLACEMENT_FILE")
-        .env_remove("GIT_SSH_COMMAND")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("CARGO_NET_OFFLINE")
         .output()
         .unwrap();
     assert!(
@@ -557,13 +577,26 @@ fn job_run_fetches_with_the_job_token_and_rewrites_git_addresses_in_the_fetch_on
     );
     let fetch = fs::read_to_string(root.join("out.fetch")).unwrap();
     let has = |text: &str, line: &str| text.lines().any(|l| l == line);
-    assert!(fetch.starts_with("args: fetch --locked\n"), "{fetch}");
+    // A failure names variables, never values or the whole environment: the files hold the environment of a job.
+    let names = |text: &str, prefixes: &[&str]| -> Vec<String> {
+        text.lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+            .filter(|name| prefixes.iter().any(|prefix| name.starts_with(prefix)))
+            .map(str::to_owned)
+            .collect()
+    };
+    assert!(
+        fetch.starts_with("args: fetch --locked\n"),
+        "{:?}",
+        fetch.lines().next()
+    );
     assert!(
         has(
             &fetch,
             "CARGO_REGISTRIES_EXAMPLE_CRATES_TOKEN=job-token-value"
         ),
-        "{fetch}"
+        "{:?}",
+        names(&fetch, &["CARGO_REGISTRIES_"])
     );
     assert!(has(&fetch, "GIT_CONFIG_COUNT=1"));
     assert!(has(
@@ -581,10 +614,13 @@ fn job_run_fetches_with_the_job_token_and_rewrites_git_addresses_in_the_fetch_on
     // The job command: offline, no registry token, no rewrite.
     let environment = fs::read_to_string(root.join("out.env")).unwrap();
     assert!(has(&environment, "CARGO_NET_OFFLINE=true"));
-    assert!(
-        !environment.contains("CARGO_REGISTRIES_")
-            && !environment.contains("GIT_CONFIG_")
-            && !environment.contains("CARGO_NET_GIT_FETCH_WITH_CLI"),
-        "{environment}"
+    let leaked = names(
+        &environment,
+        &[
+            "CARGO_REGISTRIES_",
+            "GIT_CONFIG_",
+            "CARGO_NET_GIT_FETCH_WITH_CLI",
+        ],
     );
+    assert!(leaked.is_empty(), "the job command sees {leaked:?}");
 }
