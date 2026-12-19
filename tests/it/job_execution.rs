@@ -334,7 +334,6 @@ fn job_run_uses_declared_fetch_keys_without_leaking_them_to_the_command() {
 /// whose cargo configuration names a credential program, stops the job before anything runs.
 #[test]
 fn job_run_fetches_with_the_declared_registry_token_and_runs_the_job_offline_without_it() {
-    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let repo = root.join("repo");
@@ -365,12 +364,10 @@ fn job_run_fetches_with_the_declared_registry_token_and_runs_the_job_offline_wit
     let bin = root.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let cargo = bin.join("cargo");
-    fs::write(
+    crate::write_program(
         &cargo,
         "#!/bin/sh\n{ echo \"args: $*\"; env; } > \"$OUT.fetch\"\necho fetch >> \"$OUT.order\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let out = root.join("out");
     let path = format!(
         "{}:{}",
@@ -476,7 +473,7 @@ fn job_run_fetches_with_the_declared_registry_token_and_runs_the_job_offline_wit
     assert!(!root.join("out.order").exists());
     fs::remove_file(repo.join(".cargo/config.toml")).unwrap();
     // A failing fetch fails the job, which then does not run.
-    fs::write(&cargo, "#!/bin/sh\nexit 3\n").unwrap();
+    crate::write_program(&cargo, "#!/bin/sh\nexit 3\n");
     let output = run(Some("read-token-value"));
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("dependency fetch"));
@@ -487,7 +484,6 @@ fn job_run_fetches_with_the_declared_registry_token_and_runs_the_job_offline_wit
 /// dependency over ssh with the read-only key: both in the dependency fetch alone, then the job runs offline.
 #[test]
 fn job_run_fetches_with_the_job_token_and_rewrites_git_addresses_in_the_fetch_only() {
-    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let repo = root.join("repo");
@@ -516,12 +512,10 @@ fn job_run_fetches_with_the_job_token_and_rewrites_git_addresses_in_the_fetch_on
     let bin = root.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let cargo = bin.join("cargo");
-    fs::write(
+    crate::write_program(
         &cargo,
         "#!/bin/sh\n{ echo \"args: $*\"; env; } > \"$OUT.fetch\"\necho fetch >> \"$OUT.order\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let out = root.join("out");
     let path = format!(
         "{}:{}",

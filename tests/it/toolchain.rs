@@ -25,11 +25,7 @@ impl Fixture {
         }
         let state = root.join("state");
         let script = |name: &str, body: &str| {
-            let path = root.join("bin").join(name);
-            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            let mut perms = fs::metadata(&path).unwrap().permissions();
-            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-            fs::set_permissions(&path, perms).unwrap();
+            crate::write_program(&root.join("bin").join(name), format!("#!/bin/sh\n{body}\n"));
         };
         let s = state.display();
         script(
@@ -471,10 +467,7 @@ fn install_exact_skips_a_matching_binary_and_installs_otherwise() {
     let root = f.root.join("exact-root");
     fs::create_dir_all(root.join("bin")).unwrap();
     let binary = root.join("bin/tool");
-    fs::write(&binary, "#!/bin/sh\necho 'tool 1.2.3'\n").unwrap();
-    let mut perms = fs::metadata(&binary).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    fs::set_permissions(&binary, perms).unwrap();
+    crate::write_program(&binary, "#!/bin/sh\necho 'tool 1.2.3'\n");
     let run = |version: &str| {
         f.ccid()
             .env("CARGO_INSTALL_ROOT", &root)
@@ -528,14 +521,10 @@ mod wasm {
         )
         .unwrap();
         let runner = package.join("wasm-bindgen-test-runner");
-        fs::write(
+        crate::write_program(
             &runner,
             format!("#!/bin/sh\necho 'wasm-bindgen-test-runner {VERSION}'\n"),
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&runner).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        fs::set_permissions(&runner, perms).unwrap();
+        );
         let archive = serve.join(format!(
             "wasm-bindgen-{VERSION}-x86_64-unknown-linux-musl.tar.gz"
         ));

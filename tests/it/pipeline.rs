@@ -498,10 +498,7 @@ fn sha256(bytes: &[u8]) -> String {
 
 #[cfg(unix)]
 fn executable(path: &Path, content: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, content).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_program(path, content);
 }
 
 #[cfg(unix)]

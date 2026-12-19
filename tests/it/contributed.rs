@@ -9,7 +9,6 @@ use crate::Command;
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Output,
 };
@@ -634,9 +633,7 @@ fn fake_toolchain(world: &World) -> PathBuf {
         ),
         ("ccache", "#!/bin/sh\nexec \"$@\"\n"),
     ] {
-        let file = bin.join(name);
-        fs::write(&file, body).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_program(&bin.join(name), body);
     }
     bin
 }

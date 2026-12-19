@@ -58,16 +58,15 @@ fn fixture(manifest: &str) -> Fixture {
     let arguments = root.path().join("arguments");
     let lock = root.path().join("resolved-lock.json");
     fs::write(&lock, LOCK_FIXTURE).unwrap();
-    fs::write(
-        bin.join("npm"),
+    crate::write_program(
+        &bin.join("npm"),
         format!(
             "#!/usr/bin/env bash\nset -eu\nprintf \"%s\\n\" \"$@\" >> \"{}\"\nif [ \"$FAKE_NPM_STATUS\" != 0 ]; then exit \"$FAKE_NPM_STATUS\"; fi\ncp \"{}\" ./package-lock.json\n",
             arguments.display(),
             lock.display()
         ),
     )
-    .unwrap();
-    fs::set_permissions(bin.join("npm"), fs::Permissions::from_mode(0o755)).unwrap();
+    ;
     git(&repo, &["init", "-q"]);
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-qm", "fixture"]);

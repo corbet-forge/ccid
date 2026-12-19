@@ -105,12 +105,10 @@ impl World {
         let shim = world.temp.path().join("shim");
         fs::create_dir(&shim).unwrap();
         let script = shim.join("cargo");
-        fs::write(
+        crate::write_program(
             &script,
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FLOAT_TEST_CARGO_LOG\"\nexec \"$FLOAT_TEST_REAL_CARGO\" \"$@\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         for directory in ["home", "cargo-home", "tmp", "target"] {
             fs::create_dir(world.temp.path().join(directory)).unwrap();
             fs::set_permissions(

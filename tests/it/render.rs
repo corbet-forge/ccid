@@ -706,9 +706,7 @@ mod shim_runs {
     }
 
     fn write_tool(path: &Path, bytes: &[u8]) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, bytes).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_program(path, bytes);
     }
 
     /// The `run:` script of the step for job `verify`, with the runner's expressions filled in.
@@ -1005,8 +1003,9 @@ mod shim_runs {
         assert!(output.status.success(), "{}", text(&output));
         assert!(runner.in_cache().is_file());
         let calls = ran(&runner.in_cache()).unwrap().lines().count();
+        // The cache keeps it read-only; a rewrite makes it writable first, as an attacker would.
         fs::set_permissions(runner.in_cache(), fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(runner.in_cache(), fake_ccid("rewritten")).unwrap();
+        crate::write_program(&runner.in_cache(), fake_ccid("rewritten"));
         let output = runner.run(Some(&wanted), Some(&url));
         assert_eq!(output.status.code(), Some(2), "{}", text(&output));
         assert_eq!(
@@ -1022,7 +1021,6 @@ mod shim_runs {
 #[cfg(unix)]
 #[test]
 fn drifted_adapters_pass_when_the_previous_release_accepts_them_and_not_otherwise() {
-    use std::os::unix::fs::PermissionsExt;
     const OLD: &str = "0a46dc33f98a6820b789586ed7b5f2eff8db9aa2";
     let root = forgejo_repository(&forgejo_manifest("runs_on='heavy'\npaths=['src/**']\n"));
     render(root.path(), false).unwrap();
@@ -1040,8 +1038,7 @@ fn drifted_adapters_pass_when_the_previous_release_accepts_them_and_not_otherwis
         let directory = tools.path().join("ccid").join(OLD).join(triple);
         fs::create_dir_all(&directory).unwrap();
         let binary = directory.join("ccid");
-        fs::write(&binary, script).unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_program(&binary, script);
         let sha = if wrong_digest {
             "0".repeat(64)
         } else {
@@ -1095,7 +1092,6 @@ fn drifted_adapters_pass_when_the_previous_release_accepts_them_and_not_otherwis
 #[cfg(unix)]
 #[test]
 fn a_repository_two_releases_back_passes_and_three_back_is_refused() {
-    use std::os::unix::fs::PermissionsExt;
     let root = forgejo_repository(&forgejo_manifest("runs_on='heavy'\npaths=['src/**']\n"));
     render(root.path(), false).unwrap();
     let workflow = root.path().join(".forgejo/workflows/ci.yml");
@@ -1115,8 +1111,7 @@ fn a_repository_two_releases_back_passes_and_three_back_is_refused() {
             fs::create_dir_all(&directory).unwrap();
             let binary = directory.join("ccid");
             let exit = if index == accepting { 0 } else { 2 };
-            fs::write(&binary, format!("#!/bin/sh\nexit {exit}\n")).unwrap();
-            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::write_program(&binary, format!("#!/bin/sh\nexit {exit}\n"));
             let sha = ccid::sha256_file(&binary).unwrap();
             list.push(serde_json::json!({"default": {"revision": revision, "sha256": sha}}));
         }

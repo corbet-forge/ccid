@@ -1,15 +1,14 @@
 #![cfg(unix)]
 use crate::Command;
 use serde_json::{json, Value};
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::fs;
 
 fn backend(root: &std::path::Path, output: &Value) {
     let path = root.join("vale");
-    fs::write(&path, format!(
+    crate::write_program(&path, format!(
         "#!/bin/sh\nif [ \"$1\" = '--version' ]; then printf '%s\\n' 'vale version 3.23.0'; else printf '%s\\n' '{}'; fi\n",
         output
-    )).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    ));
 }
 
 fn result() -> Value {

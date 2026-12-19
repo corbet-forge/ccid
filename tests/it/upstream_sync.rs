@@ -7,7 +7,6 @@
 use crate::Command;
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Output,
 };
@@ -114,8 +113,10 @@ impl Forge {
         fs::create_dir_all(fix.join("green")).unwrap();
         fs::create_dir_all(fix.join("bin")).unwrap();
         let curl = fix.join("bin/curl");
-        fs::copy("tests/it/fixtures/upstream-sync-fake-curl", &curl).unwrap();
-        fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_program(
+            &curl,
+            fs::read("tests/it/fixtures/upstream-sync-fake-curl").unwrap(),
+        );
         let up_bare = fix.join("forge/team/up.git");
         let down_bare = fix.join("forge/team/down.git");
         git(

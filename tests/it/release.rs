@@ -767,14 +767,10 @@ mod pack_release {
     fn fake_tools(dir: &Path) -> String {
         let script = |name: &str, body: &str| {
             let path = dir.join(name);
-            fs::write(
+            crate::write_program(
                 &path,
                 format!("#!/bin/sh\n[ \"${{FAKE_FAIL:-}}\" = {name} ] && exit 1\n{body}"),
-            )
-            .unwrap();
-            let mut permissions = fs::metadata(&path).unwrap().permissions();
-            std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-            fs::set_permissions(&path, permissions).unwrap();
+            );
         };
         script(
             "cargo",
