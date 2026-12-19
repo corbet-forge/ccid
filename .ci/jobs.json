@@ -2,7 +2,7 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "3bd0c9a089abd341f65f7cabd44cf608e8400b03",
-  "manifest_sha256": "0c25543e6cb803569e6ad2c07e55ae1c2bfc2379f55f5da82b09037aed79d564",
+  "manifest_sha256": "7ade5e0518b298775a97411eb8bc1a1540244aaf406874b006473fecb24df3ac",
   "jobs": {
     "cache-acceptance": {
       "job": "cache-acceptance",
@@ -33,19 +33,6 @@
       "runs_on": "linux",
       "archive_inputs": true
     },
-    "compile": {
-      "job": "compile",
-      "scheduler": "forgejo",
-      "checks": [
-        "compile"
-      ],
-      "workflow": "ci",
-      "command": [
-        "ccid:run-declared-checks"
-      ],
-      "runs_on": "linux",
-      "archive_inputs": true
-    },
     "native-compile-cache": {
       "job": "native-compile-cache",
       "scheduler": "forgejo",
@@ -67,6 +54,7 @@
       "scheduler": "forgejo",
       "checks": [
         "test",
+        "compile",
         "registry-publisher"
       ],
       "workflow": "ci",

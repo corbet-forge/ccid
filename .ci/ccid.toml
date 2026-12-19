@@ -12,6 +12,9 @@ kind = "cargo"
 release = true
 
 # A narrow Rust compile gate: the binary every release publishes (with the commit embedded by the release's own build).
+# It runs in the `verify` job after `test` and shares that job's target directory, so it reuses the release build `test`
+# made (no dev-dependencies, default features, the same CI_COMMIT_SHA) instead of compiling the 183 crates again on a
+# second runner.
 [checks.compile]
 kind = "cargo"
 actions = ["build"]
@@ -43,14 +46,7 @@ events = ["manual"]
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-checks = ["test", "registry-publisher"]
-workflow = "ci"
-command = ["ccid:run-declared-checks"]
-
-[jobs.compile]
-scheduler = "forgejo"
-runs_on = "linux"
-checks = ["compile"]
+checks = ["test", "compile", "registry-publisher"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
 
