@@ -2,4 +2,5 @@
 //! not reached its letter yet and re-exports the rest, so `ccid::<module>` paths keep working.
 #![forbid(unsafe_code)]
 
+pub use ccidh::push;
 pub use ccidmain::*;

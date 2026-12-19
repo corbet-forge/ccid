@@ -869,7 +869,7 @@ fn validate_remote_job(job: &Job) -> Result<()> {
 
 /// Manifest-owned newest-head refresh scope, shared by planning and the
 /// push-executed resolver so both agree on what "first-party" means.
-pub(crate) fn validate_refresh(refresh: &Refresh) -> Result<()> {
+pub fn validate_refresh(refresh: &Refresh) -> Result<()> {
     if refresh.branch.is_empty()
         || refresh.branch.contains("CCID")
         || !refresh
@@ -907,7 +907,7 @@ pub(crate) use ccidl::{is_reporter_status_key, reserved_env_key};
 /// push execution. Each argv must be a nonempty executable with NUL-free
 /// arguments (same rule as all ccid commands). Empty (the default) means no
 /// preparation; old manifests without this key behave byte-identically.
-pub(crate) fn validate_prepare_commands(commands: &[Vec<String>]) -> Result<()> {
+pub fn validate_prepare_commands(commands: &[Vec<String>]) -> Result<()> {
     for argv in commands {
         crate::validate_command(argv)?;
     }
@@ -917,7 +917,7 @@ pub(crate) fn validate_prepare_commands(commands: &[Vec<String>]) -> Result<()> 
 /// Generic per-job environment, shared by planning, push staging and manual
 /// execution. Keys must be plain `NAME` assignments with NUL-free values;
 /// reserved identity/status keys fail closed.
-pub(crate) fn validate_job_environment(environment: &BTreeMap<String, String>) -> Result<()> {
+pub fn validate_job_environment(environment: &BTreeMap<String, String>) -> Result<()> {
     for (key, value) in environment {
         if key.is_empty()
             || key.contains(['=', '\0'])
@@ -936,7 +936,7 @@ pub(crate) fn validate_job_environment(environment: &BTreeMap<String, String>) -
 /// environment. Reserved keys are never overwritten even if validation
 /// missed them (defense in depth); validated maps are disjoint by
 /// construction so this is a pure addition.
-pub(crate) fn apply_job_environment(
+pub fn apply_job_environment(
     working: &mut crate::Environment,
     declared: &BTreeMap<String, String>,
 ) {

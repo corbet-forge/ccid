@@ -120,6 +120,7 @@ dependencies = [
  "ccidb",
  "ccidc",
  "ccidf",
+ "ccidh",
  "ccidl",
  "ccidm",
  "ccidmain",
@@ -186,6 +187,22 @@ name = "ccidf"
 version = "0.1.0"
 dependencies = [
  "ccidl",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "ccidh"
+version = "0.1.0"
+dependencies = [
+ "ccidb",
+ "ccidl",
+ "ccidmain",
+ "ccidx",
+ "ccidz",
  "serde",
  "serde_json",
  "sha2 0.10.9",

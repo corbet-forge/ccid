@@ -16,6 +16,7 @@ windows-experimental = ["ccidl/windows-experimental", "ccidmain/windows-experime
 [dependencies]
 ccidl = { path = "crates/ccidl" }
 ccidmain = { path = "crates/ccidmain" }
+ccidh = { path = "crates/ccidh" }
 ccidv = { path = "crates/ccidv" }
 ccidz = { path = "crates/ccidz" }
 ccidm = { path = "crates/ccidm" }
