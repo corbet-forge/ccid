@@ -191,10 +191,16 @@ fn artifact_map(
         if program.is_empty() || platform.is_empty() || template.is_empty() {
             return Err(usage());
         }
-        artifacts
-            .entry(program)
+        // cidr names ONE file per platform: a second one would silently replace the first.
+        if let Some(first) = artifacts
+            .entry(program.clone())
             .or_default()
-            .insert(platform, template.to_owned());
+            .insert(platform.clone(), template.to_owned())
+        {
+            return Err(failure(format!(
+                "--artifact {program}/{platform} is given twice ({first:?} and {template:?}): cidr names one file per platform"
+            )));
+        }
     }
     Ok(artifacts)
 }
@@ -405,6 +411,24 @@ mod tests {
             .to_string();
         assert!(error.contains("macos-arm64"), "{error}");
         assert!(error.contains("not a declared platform"), "{error}");
+    }
+
+    #[test]
+    fn a_second_artifact_for_the_same_platform_is_refused_not_dropped() {
+        let specs = [
+            "linux-x86_64=a-v{version}".to_owned(),
+            "linux-x86_64=b-v{version}".to_owned(),
+        ];
+        let error = artifact_map(&specs, Some("prog")).unwrap_err().to_string();
+        assert!(
+            error.contains("prog/linux-x86_64 is given twice"),
+            "{error}"
+        );
+        let specs = [
+            "cli/linux-x86_64=a".to_owned(),
+            "tui/linux-x86_64=b".to_owned(),
+        ];
+        assert_eq!(artifact_map(&specs, None).unwrap().len(), 2);
     }
 
     #[test]
