@@ -437,6 +437,36 @@ pub fn run(options: &Options) -> Result<u8> {
 mod tests {
     use super::*;
 
+    /// A temporary store. Its entries are read-only, which a plain `TempDir` cannot remove on drop: they were left
+    /// behind in the temporary directory (a check's scratch) on every run.
+    struct Store(tempfile::TempDir);
+
+    impl Store {
+        fn new() -> Self {
+            Self(tempfile::tempdir().unwrap())
+        }
+
+        fn path(&self) -> &Path {
+            self.0.path()
+        }
+    }
+
+    impl Drop for Store {
+        fn drop(&mut self) {
+            writable(self.0.path());
+        }
+    }
+
+    #[test]
+    fn a_store_leaves_nothing_behind() {
+        let store = Store::new();
+        let src = tree_with(&[("x/one", "1")]);
+        put(store.path(), "k", src.path()).unwrap();
+        let path = store.path().to_owned();
+        drop(store);
+        assert!(!path.exists());
+    }
+
     fn tree_with(files: &[(&str, &str)]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         for (name, text) in files {
@@ -449,7 +479,7 @@ mod tests {
 
     #[test]
     fn a_file_is_kept_under_its_sha256_and_read_back_by_digest_alone() {
-        let store = tempfile::tempdir().unwrap();
+        let store = Store::new();
         let src = tree_with(&[("a.json", "{\"x\":1}")]);
         let digest = put(store.path(), "record-fixture", &src.path().join("a.json")).unwrap();
         assert_eq!(digest.len(), 64);
@@ -469,7 +499,7 @@ mod tests {
         assert_eq!(digest_of(a.path()).unwrap(), digest_of(b.path()).unwrap());
         let c = tree_with(&[("x/one", "1"), ("two", "3")]);
         assert_ne!(digest_of(a.path()).unwrap(), digest_of(c.path()).unwrap());
-        let store = tempfile::tempdir().unwrap();
+        let store = Store::new();
         let digest = put(store.path(), "proof", a.path()).unwrap();
         let out = tempfile::tempdir().unwrap();
         let dest = out.path().join("copy");
@@ -482,7 +512,7 @@ mod tests {
     #[test]
     fn entries_are_read_only_and_a_damaged_entry_is_an_error_not_an_answer() {
         use std::os::unix::fs::PermissionsExt;
-        let store = tempfile::tempdir().unwrap();
+        let store = Store::new();
         let src = tree_with(&[("f", "payload")]);
         let digest = put(store.path(), "k", &src.path().join("f")).unwrap();
         let content = get(store.path(), "k", &digest).unwrap();
@@ -502,7 +532,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_tree_with_a_symlink_is_refused() {
-        let store = tempfile::tempdir().unwrap();
+        let store = Store::new();
         let src = tree_with(&[("f", "1")]);
         std::os::unix::fs::symlink("f", src.path().join("link")).unwrap();
         assert!(put(store.path(), "k", src.path())
@@ -513,7 +543,7 @@ mod tests {
 
     #[test]
     fn an_old_digest_is_an_alias_of_the_entry_and_never_of_two() {
-        let store = tempfile::tempdir().unwrap();
+        let store = Store::new();
         let src = tree_with(&[("f", "1")]);
         let digest = put(store.path(), "k", src.path()).unwrap();
         let old = "ab".repeat(32);
@@ -528,7 +558,7 @@ mod tests {
 
     #[test]
     fn kinds_and_digests_are_plain() {
-        let store = tempfile::tempdir().unwrap();
+        let store = Store::new();
         let src = tree_with(&[("f", "1")]);
         for bad in ["", "../x", "A", "a/b"] {
             assert!(
