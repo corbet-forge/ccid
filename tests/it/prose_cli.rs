@@ -1,6 +1,7 @@
 #![cfg(unix)]
+use crate::Command;
 use serde_json::{json, Value};
-use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+use std::{fs, os::unix::fs::PermissionsExt};
 
 fn backend(root: &std::path::Path, output: &Value) {
     let path = root.join("vale");

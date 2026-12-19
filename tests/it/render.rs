@@ -1,3 +1,4 @@
+use crate::Command;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -26,7 +27,7 @@ fn repository() -> tempfile::TempDir {
 }
 
 fn render(root: &Path, check: bool) -> ccid::Result<ccid::render::Report> {
-    ccid::render::render(root, Path::new(".ci/ccid.toml"), check)
+    crate::render_with_fixture(root, Path::new(".ci/ccid.toml"), check)
 }
 
 #[test]
@@ -569,7 +570,6 @@ fn forgejo_siblings_are_declared_validated_and_staged_at_their_revisions() {
 #[cfg(unix)]
 #[test]
 fn the_rendered_sibling_step_stages_exact_checkouts_and_refuses_a_wrong_pin() {
-    use std::process::Command;
     let git = |dir: &Path, args: &[&str]| {
         let output = Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
@@ -687,7 +687,7 @@ fn render_schema_2_renders_the_stable_shim_without_a_pin_and_refuses_pins() {
 mod shim_runs {
     use super::*;
     use sha2::{Digest, Sha256};
-    use std::{os::unix::fs::PermissionsExt, process::Command};
+    use std::os::unix::fs::PermissionsExt;
 
     const REVISION: &str = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
     const TRIPLE: &str = "test-triple";
@@ -1063,7 +1063,7 @@ fn drifted_adapters_pass_when_the_previous_release_accepts_them_and_not_otherwis
         tools
     };
     let run = |tools: &tempfile::TempDir| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_ccid"))
+        crate::Command::new(env!("CARGO_BIN_EXE_ccid"))
             .args(["render", "--check", "--repo"])
             .arg(root.path())
             .env("CCID_CHANNEL_FILE", tools.path().join("channel.json"))
@@ -1128,7 +1128,7 @@ fn a_repository_two_releases_back_passes_and_three_back_is_refused() {
             serde_json::json!({"default": {"revision": "9".repeat(40), "sha256": "a".repeat(64)}, "previous": list}).to_string(),
         )
         .unwrap();
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ccid"))
+        let output = crate::Command::new(env!("CARGO_BIN_EXE_ccid"))
             .args(["render", "--check", "--repo"])
             .arg(root.path())
             .env("CCID_CHANNEL_FILE", tools.path().join("channel.json"))

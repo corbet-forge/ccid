@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-use std::{fs, process::Command};
+use crate::Command;
+use std::fs;
 
 fn binary() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_BIN_EXE_ccid"))

@@ -4,13 +4,14 @@
 //! network), with a real Cargo behind an argv-recording shim.
 #![cfg(unix)]
 
+use crate::Command;
 use serde_json::Value;
 use std::{
     ffi::OsString,
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 use tempfile::TempDir;
 

@@ -1,7 +1,8 @@
 //! What `[release]` renders at `render_schema = 3`: the release workflow with its `needs` order and its
 //! conditions, the retired JSR publisher, the planned jobs in the inventory, and the refusals around them.
 
-use std::{fs, path::Path, process::Command};
+use crate::Command;
+use std::{fs, path::Path};
 
 const HEAD: &str = "schema = 1\nproject = \"demo\"\n\n[render]\nrender_schema = 3\n\n\
     [checks.build]\nkind = \"commands\"\ncommands = [[\"true\"]]\n\n\
@@ -61,7 +62,7 @@ fn write(root: &Path, relative: &str, content: &str) {
 }
 
 fn render(root: &Path, check: bool) -> ccid::Result<ccid::render::Report> {
-    ccid::render::render(root, Path::new(".ci/ccid.toml"), check)
+    crate::render_with_fixture(root, Path::new(".ci/ccid.toml"), check)
 }
 
 fn read(root: &Path, relative: &str) -> String {

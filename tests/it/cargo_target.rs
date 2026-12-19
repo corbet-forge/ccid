@@ -1,6 +1,7 @@
 //! Real Cargo verifies routing without injecting storage paths into compiler env.
 #![forbid(unsafe_code)]
-use std::{fs, process::Command};
+use crate::Command;
+use std::fs;
 
 #[test]
 fn typed_cargo_routes_owned_targets_without_overwriting_declared_environment() {

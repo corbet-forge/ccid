@@ -1,10 +1,10 @@
 //! `render_schema = 3`: ccid owns the whole CI surface. Every test repository is a real git work tree, because
 //! render deletes or replaces a hand-written file only when git can restore it.
 
+use crate::Command;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 const BINARY: &str = env!("CARGO_BIN_EXE_ccid");
@@ -57,7 +57,7 @@ fn commit(root: &Path) {
 }
 
 fn render(root: &Path, check: bool) -> ccid::Result<ccid::render::Report> {
-    ccid::render::render(root, Path::new(".ci/ccid.toml"), check)
+    crate::render_with_fixture(root, Path::new(".ci/ccid.toml"), check)
 }
 
 fn error(root: &Path, check: bool) -> String {

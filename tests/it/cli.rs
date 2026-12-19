@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
+use crate::Command;
 use std::{
     fs,
-    process::{Command, Stdio},
+    process::Stdio,
     thread,
     time::{Duration, Instant},
 };

@@ -3,14 +3,14 @@
 //! No network dependencies, no existing caches, and no product suite duplication.
 #[cfg(target_os = "linux")]
 mod linux {
+    use crate::Command;
     use std::{
         fs,
         path::{Path, PathBuf},
-        process::Command,
     };
     use tempfile::TempDir;
 
-    fn output(command: &mut Command) -> String {
+    fn output(command: &mut std::process::Command) -> String {
         let result = command.output().unwrap();
         assert!(
             result.status.success(),

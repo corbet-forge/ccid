@@ -2,7 +2,8 @@
 //! `teardown` after, also when the check fails (docs/fixtures.md).
 #![forbid(unsafe_code)]
 
-use std::{fs, path::Path, process::Command};
+use crate::Command;
+use std::{fs, path::Path};
 use tempfile::TempDir;
 
 fn run(root: &Path, manifest: &str) -> std::process::Output {

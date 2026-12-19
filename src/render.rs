@@ -568,7 +568,7 @@ pub fn render(repo: &Path, manifest: &Path, check: bool) -> Result<Report> {
 }
 
 /// [`render`] against an explicit environment (the process environment, in production).
-pub(crate) fn render_in(
+pub fn render_in(
     repo: &Path,
     manifest: &Path,
     check: bool,

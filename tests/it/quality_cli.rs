@@ -1,5 +1,6 @@
+use crate::Command;
 use serde_json::json;
-use std::{fs, process::Command};
+use std::fs;
 
 fn snapshot() -> serde_json::Value {
     json!({

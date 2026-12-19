@@ -57,3 +57,47 @@ mod surface;
 mod toolchain;
 #[cfg(unix)]
 mod upstream_sync;
+
+/// The placement copy every test of this binary uses: the committed fixture, whatever the machine's own
+/// `CCID_PLACEMENT_FILE` names (or does not name, or names a file this sandbox cannot see).
+const PLACEMENT_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/contributed/fixtures/placement.json"
+);
+
+/// `std::process::Command` that starts with `CCID_PLACEMENT_FILE` set to [`PLACEMENT_FIXTURE`] (on the child
+/// only, never in this process, so parallel tests cannot race). A test that needs another placement, or none,
+/// still says so with `.env(..)` or `.env_remove(..)` after `new`.
+pub(crate) struct Command(std::process::Command);
+
+impl Command {
+    pub(crate) fn new(program: impl AsRef<std::ffi::OsStr>) -> Self {
+        let mut command = std::process::Command::new(program);
+        command.env("CCID_PLACEMENT_FILE", PLACEMENT_FIXTURE);
+        Self(command)
+    }
+}
+
+impl std::ops::Deref for Command {
+    type Target = std::process::Command;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Command {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+/// `ccid::render::render` in this process, against only the placement fixture (the environment is passed, not set).
+pub(crate) fn render_with_fixture(
+    repo: &std::path::Path,
+    manifest: &std::path::Path,
+    check: bool,
+) -> ccid::Result<ccid::render::Report> {
+    let mut environment = ccid::Environment::default();
+    environment.insert("CCID_PLACEMENT_FILE".into(), PLACEMENT_FIXTURE.into());
+    ccid::render::render_in(repo, manifest, check, &environment)
+}

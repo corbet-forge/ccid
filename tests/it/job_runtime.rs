@@ -1,12 +1,13 @@
 //! `ccid job-run` with `[runtime]`: the persistent job environment that replaces a repository's
 //! `.ci/run-cached.sh`, against stub `nix`, `rustup` and `cargo` programs (no network, no
 //! installs, no real toolchain).
+use crate::Command;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions, TryLockError},
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Child, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };

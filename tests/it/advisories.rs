@@ -1,4 +1,5 @@
-use std::{fs, process::Command};
+use crate::Command;
+use std::fs;
 
 const MANIFEST: &str = r#"schema = 1
 project = "advisories-proof"

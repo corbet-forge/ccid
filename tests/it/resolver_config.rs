@@ -1,10 +1,10 @@
 //! Resolver response transport + real-git behavior tests (fixtures only).
+use crate::Command;
 use ccid::resolver::{
     apply_response, build_inventory, parse_plan_output, Alias, RunnerConfig, Store,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::process::Command;
 
 fn config() -> RunnerConfig {
     RunnerConfig {

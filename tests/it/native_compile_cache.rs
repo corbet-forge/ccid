@@ -1,10 +1,11 @@
 //! Explicit worker acceptance for native compiler caches. No tool installation.
 #![forbid(unsafe_code)]
+use crate::Command;
 use serde_json::{json, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 
 fn trial(root: &Path, shared: &Path, path: &std::ffi::OsStr, success: bool) -> Output {

@@ -1,7 +1,8 @@
 //! `ccid measure-inputs` end to end with a real strace. Ignored by default: it needs strace on
 //! PATH, which build workers do not carry. Run it with
 //! `cargo test --test it -- --ignored measure_inputs` and strace on PATH.
-use std::{fs, path::Path, process::Command};
+use crate::Command;
+use std::{fs, path::Path};
 
 fn git(repo: &Path, args: &[&str]) {
     let status = Command::new("git")

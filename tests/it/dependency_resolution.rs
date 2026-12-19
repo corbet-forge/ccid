@@ -2,7 +2,8 @@
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::{fs, path::Path, process::Command};
+    use crate::Command;
+    use std::{fs, path::Path};
     use tempfile::TempDir;
 
     fn git(root: &Path, arguments: &[&str]) -> String {

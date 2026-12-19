@@ -4,11 +4,12 @@
 //! forge's https URLs onto them) and the few Forgejo API calls are answered by a fake `curl` from files
 //! (`tests/it/fixtures/upstream-sync-fake-curl`). The tests need `bash`, `git` and `jq`.
 
+use crate::Command;
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 
 const MANIFEST: &str = "schema=1\nproject='demo'\n[render]\nrender_schema=2\n\
@@ -18,7 +19,7 @@ const DECLARATION: &str = "{\n  \"schema_version\": 1,\n  \"upstream\": {\"remot
 const SYNC: &str = ".forgejo/workflows/upstream-sync.yml";
 
 fn render(root: &Path, check: bool) -> ccid::Result<ccid::render::Report> {
-    ccid::render::render(root, Path::new(".ci/ccid.toml"), check)
+    crate::render_with_fixture(root, Path::new(".ci/ccid.toml"), check)
 }
 
 fn sh(dir: &Path, program: &str, args: &[&str]) -> String {

@@ -1,10 +1,10 @@
 //! R47: the security and dependency status is rendered into the README, the policy file and the release
 //! notes from two committed data files, at `render_schema = 3` only, and never for a fork.
 
+use crate::Command;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 fn manifest(extra: &str) -> String {
@@ -63,7 +63,7 @@ fn repository(manifest: &str, files: &[(&str, &str)]) -> tempfile::TempDir {
 }
 
 fn render(root: &Path, check: bool) -> ccid::Result<ccid::render::Report> {
-    ccid::render::render(root, Path::new(".ci/ccid.toml"), check)
+    crate::render_with_fixture(root, Path::new(".ci/ccid.toml"), check)
 }
 
 fn commit(root: &Path) {

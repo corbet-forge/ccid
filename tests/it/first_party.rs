@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
+use crate::Command;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 
 fn binary() -> PathBuf {

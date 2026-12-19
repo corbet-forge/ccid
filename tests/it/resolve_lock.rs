@@ -5,12 +5,12 @@
 
 #![cfg(unix)]
 
+use crate::Command;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 const LOCK_FIXTURE: &str =

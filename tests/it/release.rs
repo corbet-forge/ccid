@@ -3,11 +3,12 @@
 //! and the refusals of the preflight.
 
 use crate::fake_forge::{Forge, JOB_TOKEN, OWNER_REPO, READ_TOKEN};
+use crate::Command;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 
 const LIBRARY: &str = "schema = 1\nproject = \"demo\"\n\n[render]\nrender_schema = 3\n\n\
@@ -103,7 +104,7 @@ impl Fixture {
     /// The fixture with its CI files rendered and committed (what `ccid job-run` checks before it runs).
     fn rendered(manifest: &str, version: &str) -> Fixture {
         let mut fixture = Fixture::new(manifest, version);
-        ccid::render::render(fixture.repo.path(), Path::new(".ci/ccid.toml"), false).unwrap();
+        crate::render_with_fixture(fixture.repo.path(), Path::new(".ci/ccid.toml"), false).unwrap();
         git(fixture.repo.path(), &["add", "-A"]);
         git(fixture.repo.path(), &["commit", "-q", "-m", "rendered"]);
         fixture.sha = git(fixture.repo.path(), &["rev-parse", "HEAD"]);

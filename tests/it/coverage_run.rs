@@ -2,12 +2,13 @@
 //! stub cargo logs its argv and environment and writes fixture reports, so no
 //! toolchain, build or network is involved.
 
+use crate::Command;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Output, Stdio},
 };
 
 /// Write an executable stub through a child process: a stub this process wrote

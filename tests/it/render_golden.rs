@@ -224,7 +224,7 @@ fn digests(files: &[(&str, String)]) -> BTreeMap<String, String> {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
     }
-    let report = ccid::render::render(root.path(), Path::new(".ci/ccid.toml"), false)
+    let report = crate::render_with_fixture(root.path(), Path::new(".ci/ccid.toml"), false)
         .unwrap_or_else(|error| panic!("{error}"));
     assert!(report.removed.is_empty());
     let mut out = BTreeMap::new();
@@ -236,7 +236,7 @@ fn digests(files: &[(&str, String)]) -> BTreeMap<String, String> {
         );
     }
     // A second render changes nothing and the check is clean.
-    ccid::render::render(root.path(), Path::new(".ci/ccid.toml"), true).unwrap();
+    crate::render_with_fixture(root.path(), Path::new(".ci/ccid.toml"), true).unwrap();
     out
 }
 

@@ -1,10 +1,11 @@
 //! Live worker acceptance. Requires preinstalled moon and GNU time; never installs tools.
 #![forbid(unsafe_code)]
+use crate::Command;
 use serde_json::{json, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
     time::Instant,
 };
 

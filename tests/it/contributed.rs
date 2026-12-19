@@ -5,12 +5,13 @@
 //! on it write nothing into it and assume nothing of our infrastructure, and the compile caches serve our own work.
 #![cfg(unix)]
 
+use crate::Command;
 use std::{
     collections::BTreeMap,
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 use tempfile::TempDir;
 

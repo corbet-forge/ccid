@@ -2,10 +2,11 @@
 //! release channel copy (`CCID_FLEET_FILE`), and fails closed without one.
 #![cfg(unix)]
 
+use crate::Command;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 use tempfile::TempDir;
 

@@ -1,10 +1,11 @@
 //! `ccid toolchain` against stub `rustup`, `proto`, `getent` and `cargo`
 //! scripts: no real installs, no network.
 
+use crate::Command;
 use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     thread,
     time::{Duration, Instant},
 };

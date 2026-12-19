@@ -1,6 +1,7 @@
 #![cfg(unix)]
+use crate::Command;
 use serde_json::json;
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 
 fn git(repo: &Path, args: &[&str]) -> String {
     let result = Command::new("git")
@@ -238,7 +239,7 @@ fn job_run_uses_declared_fetch_keys_without_leaking_them_to_the_command() {
         "set -eu\nprintf '%s\\n' \"$GIT_SSH_COMMAND\" > \"$OUT.ssh\"\nenv > \"$OUT.env\"\n",
     )
     .unwrap();
-    ccid::render::render(&repo, Path::new(".ci/ccid.toml"), false).unwrap();
+    crate::render_with_fixture(&repo, Path::new(".ci/ccid.toml"), false).unwrap();
 
     // Base64 of the dummy test-only string "test-key-1" (never a real key).
     let secret = "dGVzdC1rZXktMQ==";
@@ -348,7 +349,7 @@ fn job_run_fetches_with_the_declared_registry_token_and_runs_the_job_offline_wit
         "set -eu\nenv > \"$OUT.env\"\necho job >> \"$OUT.order\"\n",
     )
     .unwrap();
-    ccid::render::render(&repo, Path::new(".ci/ccid.toml"), false).unwrap();
+    crate::render_with_fixture(&repo, Path::new(".ci/ccid.toml"), false).unwrap();
     // The workflow hands the secret of that name to job-run, in the shim's environment, and nowhere else.
     let workflow = fs::read_to_string(repo.join(".forgejo/workflows/ci.yml")).unwrap();
     assert_eq!(
@@ -496,7 +497,7 @@ fn job_run_fetches_with_the_job_token_and_rewrites_git_addresses_in_the_fetch_on
         "set -eu\nenv > \"$OUT.env\"\necho job >> \"$OUT.order\"\n",
     )
     .unwrap();
-    ccid::render::render(&repo, Path::new(".ci/ccid.toml"), false).unwrap();
+    crate::render_with_fixture(&repo, Path::new(".ci/ccid.toml"), false).unwrap();
     // The job token needs no secret: the workflow maps only the fetch key.
     let workflow = fs::read_to_string(repo.join(".forgejo/workflows/ci.yml")).unwrap();
     assert!(

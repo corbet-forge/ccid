@@ -2,10 +2,10 @@
 //! the delivery job with the delivery tool, the refusals, and the shell the steps run (the tool fetch, the status summary and
 //! `ccid step-run`) executed for real against fakes.
 
+use crate::Command;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 const GOLDEN: &str = "tests/it/fixtures/pipeline";
@@ -81,7 +81,7 @@ fn delivering() -> tempfile::TempDir {
 }
 
 fn render(root: &Path, check: bool) -> ccid::Result<ccid::render::Report> {
-    ccid::render::render(root, Path::new(".ci/ccid.toml"), check)
+    crate::render_with_fixture(root, Path::new(".ci/ccid.toml"), check)
 }
 
 fn read(root: &Path, relative: &str) -> String {
