@@ -15,7 +15,7 @@ const SCRIPT: &str = include_str!("tools.sh");
 /// `tools.cidr` names another revision, this table is read again against that tool's `--help` and moved with it (a test holds the two
 /// together), so a flag is never rendered that the pinned tool does not have.
 #[cfg(test)]
-pub(super) const CIDR_REVISION: &str = "dfc5207";
+pub(super) const CIDR_REVISION: &str = "e683837";
 
 /// Every command of the release tool a rendered workflow calls, with every flag it passes, as the tool at [`CIDR_REVISION`] has them.
 /// The one declaration of what ccid may render: the generators ask [`cidr_has`] before they render a job that needs a newer flag

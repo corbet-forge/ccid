@@ -103,5 +103,13 @@
         ]
       }
     }
+  },
+  "tools": {
+    "cidr": {
+      "default": {
+        "revision": "e683837f7bf25be347e8ebd4376a58f6e800e2a7",
+        "sha256": "e2cf44abeaa9a5c6852c7262c4a67c13ced3ad93b6c0d6decafdbc5ca17af99c"
+      }
+    }
   }
 }
