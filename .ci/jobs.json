@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "generator": "ccid render v1",
-  "tool_revision": "ed60561a780db0670e97a901a44abd19cdda69f7",
-  "manifest_sha256": "aad332382d325e15762011e0a37777f82f2512ed80fff5b9d04763bb37f37637",
+  "tool_revision": "",
+  "manifest_sha256": "2b696c64adf83c941b7a43f88215074b8980622c53cb9ee3c54f7a02cd46f5b5",
   "jobs": {
     "cache-acceptance": {
       "job": "cache-acceptance",
@@ -55,7 +55,8 @@
       "checks": [
         "test",
         "compile",
-        "registry-publisher"
+        "registry-publisher",
+        "portable-paths"
       ],
       "workflow": "ci",
       "command": [

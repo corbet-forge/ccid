@@ -2,8 +2,7 @@ schema = 1
 project = "ccid"
 
 [render]
-tool_revision = "ed60561a780db0670e97a901a44abd19cdda69f7"
-tool_sha256 = "34228758a22eb397304517dcde658694b525311793f05177907f991648f6dfc6"
+render_schema = 2
 
 # Formatting, Clippy with warnings denied and the full test suite, on the
 # release profile the compile job and the shipped binary share.
