@@ -7,10 +7,24 @@ license-file = "LICENSE.md"
 description = "Shared check commands and repository jobs"
 repository = "https://git.corbet.ch/corbet-forge/ccid"
 
+[workspace]
+members = ["crates/*"]
+
 [features]
-windows-experimental = []
+windows-experimental = ["ccidl/windows-experimental"]
 
 [dependencies]
+ccidl = { path = "crates/ccidl" }
+ccidv = { path = "crates/ccidv" }
+ccidz = { path = "crates/ccidz" }
+ccidm = { path = "crates/ccidm" }
+ccido = { path = "crates/ccido" }
+ccidf = { path = "crates/ccidf" }
+ccidx = { path = "crates/ccidx" }
+ccidb = { path = "crates/ccidb" }
+ccidt = { path = "crates/ccidt" }
+ccidc = { path = "crates/ccidc" }
+ccidtor = { path = "crates/ccidtor" }
 cqlt = { git = "https://git.corbet.ch/corbet-libre/cqlt", rev = "bc6a5a8f64f1ed3dcc95bb082a3acb23f8f95735" }
 cmnp = { git = "https://git.corbet.ch/corbet-forge/cmnp.git", rev = "d626e3d2085d19bbb88c5a9e9944e57edea60e08" }
 clap = { version = "4.5", features = ["derive", "env"] }

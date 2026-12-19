@@ -52,36 +52,7 @@ pub fn run_cached(
     )
 }
 
-/// The manifest check as cmnp's executor owns it (the two declarations must serialize alike).
-pub(crate) fn executor_check(check: &crate::Check) -> cmnp::executor::Check {
-    cmnp::executor::Check {
-        kind: check.kind.clone(),
-        actions: check.actions.clone(),
-        toolchain: check.toolchain.clone(),
-        workspace: check.workspace,
-        all_features: check.all_features,
-        all_targets: check.all_targets,
-        release: check.release,
-        features: check.features.clone(),
-        packages: check.packages.clone(),
-        exclude: check.exclude.clone(),
-        test_runner: check.test_runner.clone(),
-        mode: check.mode.clone(),
-        expected_checks: check.expected_checks.clone(),
-        checks: check.checks.clone(),
-        manager: check.manager.clone(),
-        scripts: check.scripts.clone(),
-        install: check.install,
-        commands: check.commands.clone(),
-        cache_outputs: check.cache_outputs.clone(),
-        cache_tools: check.cache_tools.clone(),
-        cache_env: check.cache_env.clone(),
-        cache_commit: check.cache_commit,
-        cache_inputs: check.cache_inputs.clone(),
-        cache: check.cache,
-        cache_pure: check.cache_pure,
-    }
-}
+pub(crate) use ccidl::executor_check;
 
 /// `ccid cached --plan`: one line per selected check with the verdict and the reason it would
 /// run uncached. Executes nothing.

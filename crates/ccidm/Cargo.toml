@@ -1,0 +1,24 @@
+[package]
+name = "ccidm"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE.md"
+description = "ccid m: compile-cache metrics"
+publish = false
+
+[dependencies]
+ccidl = { path = "../ccidl" }
+serde_json = "1"
+
+[dev-dependencies]
+cmnp = { git = "https://git.corbet.ch/corbet-forge/cmnp.git", rev = "d626e3d2085d19bbb88c5a9e9944e57edea60e08" }
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

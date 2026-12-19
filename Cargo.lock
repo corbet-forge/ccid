@@ -117,6 +117,17 @@ name = "ccid"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "ccidb",
+ "ccidc",
+ "ccidf",
+ "ccidl",
+ "ccidm",
+ "ccido",
+ "ccidt",
+ "ccidtor",
+ "ccidv",
+ "ccidx",
+ "ccidz",
  "clap",
  "cmnp",
  "cqlt",
@@ -134,6 +145,153 @@ dependencies = [
  "tokio",
  "toml",
  "url",
+]
+
+[[package]]
+name = "ccidb"
+version = "0.1.0"
+dependencies = [
+ "ccidl",
+ "ccidv",
+ "clap",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "ccidc"
+version = "0.1.0"
+dependencies = [
+ "ccidl",
+ "clap",
+ "fantoccini",
+ "hyper-util",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "ccidf"
+version = "0.1.0"
+dependencies = [
+ "ccidl",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "ccidl"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "cmnp",
+ "process-wrap",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
+ "url",
+]
+
+[[package]]
+name = "ccidm"
+version = "0.1.0"
+dependencies = [
+ "ccidl",
+ "cmnp",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "ccido"
+version = "0.1.0"
+dependencies = [
+ "ccidl",
+ "clap",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
+name = "ccidt"
+version = "0.1.0"
+dependencies = [
+ "ccidb",
+ "ccidl",
+ "ccidv",
+ "ccidx",
+ "ccidz",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "ccidtor"
+version = "0.1.0"
+dependencies = [
+ "ccidl",
+ "ccidv",
+ "clap",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "ccidv"
+version = "0.1.0"
+dependencies = [
+ "ccidl",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+]
+
+[[package]]
+name = "ccidx"
+version = "0.1.0"
+dependencies = [
+ "ccidl",
+ "clap",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "ccidz"
+version = "0.1.0"
+dependencies = [
+ "ccidl",
+ "rustix",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

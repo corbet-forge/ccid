@@ -359,7 +359,7 @@ pub fn load(environment: &Environment) -> Result<(Fleet, PathBuf)> {
 }
 
 /// The bytes of a regular file; a symbolic link is refused like the runner's channel file.
-pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>> {
+pub fn read_regular(path: &Path) -> Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(failure(
@@ -388,7 +388,7 @@ pub fn require_keyed(environment: &Environment, fleet: &Fleet) -> Result<()> {
 /// `fleet = true` declares the digest as keyed environment: the verdict store and cmnp's moon
 /// tasks both key `cache_env`. The digest variable is reserved for such checks, so a moon task
 /// declaration with it in `cache_env` always belongs to a check that requires fleet data.
-pub(crate) fn normalise(checks: &mut BTreeMap<String, crate::Check>) -> Result<()> {
+pub fn normalise(checks: &mut BTreeMap<String, crate::Check>) -> Result<()> {
     for (name, check) in checks.iter_mut() {
         let declared = check
             .cache_env
@@ -411,7 +411,7 @@ pub(crate) fn normalise(checks: &mut BTreeMap<String, crate::Check>) -> Result<(
 /// An inherited digest is the key an enclosing computation already used, so it must name the
 /// same data (never silently replaced). A moon task (`cache_child`) must have inherited one:
 /// its cache key was computed by the parent, and a task keyed without the digest never runs.
-pub(crate) fn bind_selection(
+pub fn bind_selection(
     checks: &BTreeMap<String, crate::Check>,
     selected: &[String],
     environment: &mut Environment,
@@ -444,7 +444,7 @@ pub(crate) fn bind_selection(
 
 /// The release channel copy the rendered Forgejo shim keeps:
 /// `${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/ccid-channel/last-good.json`.
-pub(crate) fn shim_channel_copy(environment: &Environment) -> PathBuf {
+pub fn shim_channel_copy(environment: &Environment) -> PathBuf {
     channel_state(environment).join("last-good.json")
 }
 
@@ -460,7 +460,7 @@ fn channel_state(environment: &Environment) -> PathBuf {
 
 /// What a job runner (`job-run`, `execute-job`) hands its job about fleet data.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum JobFleet {
+pub enum JobFleet {
     /// The runner or the job already names `CCID_FLEET_FILE`: nothing is added.
     Provided,
     /// No channel copy exists: `fleet = true` checks fail closed.
@@ -483,10 +483,7 @@ const TORN_READ_PAUSE: std::time::Duration = std::time::Duration::from_millis(50
 /// The fleet data a job runner hands its job: from the runner's `CCID_CHANNEL_FILE`, else the
 /// shim's last fetched channel. `CCID_CHANNEL_FILE` itself is never set here. `declared` is the
 /// job's own environment, which wins.
-pub(crate) fn job_fleet(
-    environment: &Environment,
-    declared: &BTreeMap<String, String>,
-) -> JobFleet {
+pub fn job_fleet(environment: &Environment, declared: &BTreeMap<String, String>) -> JobFleet {
     if value(environment, FLEET_FILE_ENV).is_some()
         || declared.get(FLEET_FILE_ENV).is_some_and(|v| !v.is_empty())
     {
@@ -565,7 +562,7 @@ fn write_snapshot(directory: &Path, fleet: &Fleet, digest: &str) -> Result<PathB
 /// `job_fleet` with its report on stderr: the `CCID_FLEET_FILE` value to add to the job, if any.
 /// Only `fleet = true` checks need fleet data and they fail closed without it, so a missing or
 /// invalid channel copy never stops the job here.
-pub(crate) fn provide_for_job(
+pub fn provide_for_job(
     runner: &str,
     environment: &Environment,
     declared: &BTreeMap<String, String>,

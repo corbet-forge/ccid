@@ -1,0 +1,24 @@
+[package]
+name = "ccido"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE.md"
+description = "ccid o: the retained store"
+publish = false
+
+[dependencies]
+ccidl = { path = "../ccidl" }
+clap = { version = "4.5", features = ["derive", "env"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

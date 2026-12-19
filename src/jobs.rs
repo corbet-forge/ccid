@@ -901,38 +901,7 @@ pub(crate) fn validate_refresh(refresh: &Refresh) -> Result<()> {
     Ok(())
 }
 
-/// Reporter status prefixes that must never reach repository code, gate
-/// commands, or manifest overlays. `CFRG_STATUS_*` is the migrated Argo
-/// reporter contract; `CCID_STATUS_*` stays stripped as defensive
-/// sanitization of the legacy prefix.
-pub(crate) fn is_reporter_status_key(key: &str) -> bool {
-    key.starts_with("CFRG_STATUS_") || key.starts_with("CCID_STATUS_")
-}
-
-/// Reserved identity/status keys a manifest-owned per-job environment must
-/// never override. The scheduler/adapter owns these (provenance, tool
-/// identity, reporting tokens, target-lock guard), plus the job-owned
-/// scratch directory: `execute` assigns `RUNNER_TEMP` to the owned scratch
-/// after planning, and the manifest overlay must never undo that ownership.
-pub(crate) fn reserved_env_key(key: &str) -> bool {
-    matches!(
-        key,
-        "CCID_BIN"
-            | "CCID_REVISION"
-            | "CHECKS"
-            | "CI_COMMIT_SHA"
-            | "CI_COMMIT_BRANCH"
-            | "CI_REPOSITORY_URL"
-            | "RUNNER_TEMP"
-    ) || is_reporter_status_key(key)
-        || key.starts_with("CCID_TARGET_")
-        || key.starts_with("CCID_JOB_")
-        || key.starts_with("CCID_PUSH_")
-        || key.starts_with("CCID_DEP_")
-        || key.starts_with("CCID_TOOL_")
-        || key.starts_with("CCID_SECRET_")
-        || key.starts_with("CCID_FETCH_KEY_")
-}
+pub(crate) use ccidl::{is_reporter_status_key, reserved_env_key};
 
 /// Generic manifest-owned lock-preparation commands, shared by planning and
 /// push execution. Each argv must be a nonempty executable with NUL-free

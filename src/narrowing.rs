@@ -48,26 +48,10 @@ use std::{
 /// whole-tree digest and the moon cache apply to an archive export.
 const GENERATED: &[&str] = &[".git", ".moon", ".ccid", "target", "node_modules"];
 
-/// Provenance of a measured `cache_inputs`: what `ccid measure-inputs` prints for the check.
-///
-/// It is manifest data and never part of any key by itself: whether it is still valid decides
-/// whether the key narrows (see the module documentation), and the digests it carries are
-/// compared against the repository as it is now.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Measured {
-    /// The full source revision of the ccid that measured (a released build, never a local one).
-    pub tool: String,
-    /// SHA-256 of the check's definition as measured (see [`commands_digest`]).
-    pub commands: String,
-    /// SHA-256 of the `cache_inputs` list the measurement produced (see [`inputs_digest`]), so a
-    /// list edited by hand after the measurement is not taken for the measured one.
-    pub inputs: String,
-    /// SHA-256 of the tree's top-level entry names as measured (see [`layout_digest`]).
-    pub layout: String,
-    /// The day of the measurement, `YYYY-MM-DD` (UTC). Provenance for a reader; it never expires.
-    pub date: String,
-}
+#[cfg(test)]
+use ccidl::is_date;
+use ccidl::is_hex;
+pub use ccidl::Measured;
 
 /// How the run that stores a narrowed verdict proves its read-set suffices (see the module
 /// documentation). It is part of every narrowed key, so a verdict recorded by any other method,
@@ -104,54 +88,6 @@ pub struct ReadSetKey {
     /// How a run proves, before it stores a verdict under this key, that the read-set suffices
     /// (always [`PROOF`]; a key naming another method is refused).
     pub proof: String,
-}
-
-fn is_hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-/// `YYYY-MM-DD` with a plausible month and day.
-fn is_date(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return false;
-    }
-    let number = |range: std::ops::Range<usize>| -> Option<u32> {
-        let text = &value[range];
-        text.bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| text.parse().ok())
-            .flatten()
-    };
-    matches!(
-        (number(0..4), number(5..7), number(8..10)),
-        (Some(year), Some(month), Some(day))
-            if year >= 2000 && (1..=12).contains(&month) && (1..=31).contains(&day)
-    )
-}
-
-impl Measured {
-    /// Whether the provenance is well formed. A released revision is required: a local build
-    /// reports `unversioned`, which no one can reproduce.
-    pub(crate) fn validate(&self) -> Result<()> {
-        if !is_hex(&self.tool, 40) {
-            return Err(failure(
-                "cache_inputs_measured.tool must be the full source revision of a released ccid",
-            ));
-        }
-        if !is_hex(&self.commands, 64) || !is_hex(&self.inputs, 64) || !is_hex(&self.layout, 64) {
-            return Err(failure(
-                "cache_inputs_measured.commands, .inputs and .layout must be sha256 digests",
-            ));
-        }
-        if !is_date(&self.date) {
-            return Err(failure("cache_inputs_measured.date must be YYYY-MM-DD"));
-        }
-        Ok(())
-    }
 }
 
 /// Structural rules of the two manifest fields, enforced when a check is selected. A stale

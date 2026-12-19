@@ -5,78 +5,21 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     fs, io,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
-pub const SOURCE_REVISION: &str = env!("CCID_SOURCE_REVISION");
-
-/// What a check reads of git history (`history` in `.ci/ccid.toml`). A check that reads history runs in the job's own
-/// checkout, never in a staged copy (a staged copy has no `.git`), so it is never served from the result cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HistoryMode {
-    #[default]
-    None,
-    /// The commits between the push's previous tip and the commit: `CCID_PUSH_BEFORE..HEAD` resolves.
-    Push,
-    /// The whole history of the commit.
-    Full,
-}
-
-impl HistoryMode {
-    pub fn is_none(&self) -> bool {
-        *self == HistoryMode::None
-    }
-    pub fn is_some(&self) -> bool {
-        !self.is_none()
-    }
-}
-
-impl<'de> Deserialize<'de> for HistoryMode {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Raw {
-            Flag(bool),
-            Name(String),
-        }
-        match Raw::deserialize(deserializer)? {
-            Raw::Flag(false) => Ok(HistoryMode::None),
-            Raw::Flag(true) => Ok(HistoryMode::Full),
-            Raw::Name(name) => match name.as_str() {
-                "push" => Ok(HistoryMode::Push),
-                "full" => Ok(HistoryMode::Full),
-                other => Err(serde::de::Error::custom(format!(
-                    "history is true, false, \"push\" or \"full\", not {other:?}"
-                ))),
-            },
-        }
-    }
-}
-
-impl serde::Serialize for HistoryMode {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        match self {
-            HistoryMode::None => serializer.serialize_bool(false),
-            HistoryMode::Push => serializer.serialize_str("push"),
-            HistoryMode::Full => serializer.serialize_bool(true),
-        }
-    }
-}
-
 /// The shared build profile (profiles/dev.toml) as a cargo config fragment. See the file for why it is config and never CARGO_PROFILE_* environment.
 pub const DEV_PROFILE: &str = include_str!("../profiles/dev.toml");
-pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-pub type Environment = BTreeMap<OsString, OsString>;
+
+pub use ccidl::fleet;
+use ccidl::runner;
+#[cfg(all(windows, feature = "windows-experimental"))]
+use ccidl::windows;
+pub(crate) use ccidl::{event, failure, read_named, set, strings, validate_command, value};
+pub use ccidl::{Check, Environment, HistoryMode, Result, INTERRUPTED, SOURCE_REVISION};
 
 mod admission;
 pub mod advisories;
@@ -94,7 +37,6 @@ pub mod coverage;
 mod dependency;
 pub mod first_party;
 mod fixtures;
-pub mod fleet;
 pub mod float;
 mod heavy_lock;
 #[cfg(unix)]
@@ -114,7 +56,6 @@ pub mod render_previous;
 pub mod resolve_lock;
 pub mod resolver;
 pub mod retained;
-mod runner;
 pub mod runtime;
 pub mod rustc_diag;
 pub mod security;
@@ -130,70 +71,12 @@ pub mod wasm_runner;
 use budget::positive;
 pub use budget::{budget, Budget};
 pub use cached::run_cached;
+pub use ccidl::Runner;
 pub use checks::cargo_commands;
 use checks::{cargo_prefix, javascript_commands, nix_check, validate_check};
 pub use dependency::resolve_cargo;
-pub use runner::Runner;
 use source::safe_relative;
 pub use source::{sha256_file, verify_source};
-
-fn failure(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
-    io::Error::other(message.into()).into()
-}
-fn event(value: serde_json::Value) {
-    println!("{value}");
-    append_receipt(&value);
-}
-
-/// Optional machine-readable copy of every event, enabled by `CCID_RECEIPT=<file>`.
-/// `ccid cached` declares this file as a cached task output, so a result restored
-/// from the cache still carries the receipt of the run that produced it.
-fn append_receipt(value: &serde_json::Value) {
-    use std::io::Write;
-    use std::sync::{Mutex, OnceLock};
-    static RECEIPT: OnceLock<Option<Mutex<fs::File>>> = OnceLock::new();
-    let file = RECEIPT.get_or_init(|| {
-        let path = std::env::var_os("CCID_RECEIPT").filter(|p| !p.is_empty())?;
-        let path = Path::new(&path);
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let _ = fs::create_dir_all(parent);
-        }
-        match fs::OpenOptions::new().create(true).append(true).open(path) {
-            Ok(file) => Some(Mutex::new(file)),
-            Err(error) => {
-                eprintln!("ccid: cannot open CCID_RECEIPT {}: {error}", path.display());
-                None
-            }
-        }
-    });
-    if let Some(file) = file {
-        if let Ok(mut file) = file.lock() {
-            let _ = writeln!(file, "{value}");
-        }
-    }
-}
-fn value(environment: &Environment, name: &str) -> Option<String> {
-    environment
-        .get(&OsString::from(name))
-        .filter(|v| !v.is_empty())
-        .map(|v| v.to_string_lossy().into_owned())
-}
-fn set(environment: &mut Environment, name: &str, v: impl Into<OsString>) {
-    environment.insert(name.into(), v.into());
-}
-
-fn strings(args: &[&str]) -> Vec<String> {
-    args.iter().map(|s| (*s).to_owned()).collect()
-}
-
-fn validate_command(argv: &[String]) -> Result<()> {
-    if argv.first().is_none_or(String::is_empty) || argv.iter().any(|arg| arg.contains('\0')) {
-        return Err(failure(
-            "Commands require a nonempty executable and arguments without NUL bytes",
-        ));
-    }
-    Ok(())
-}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -313,70 +196,6 @@ impl Manifest {
 #[serde(deny_unknown_fields)]
 struct Verdict {
     jobs: Vec<String>,
-}
-#[derive(Debug, Deserialize, serde::Serialize, Default, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct Check {
-    kind: String,
-    actions: Option<Vec<String>>,
-    toolchain: Option<String>,
-    workspace: bool,
-    all_features: bool,
-    all_targets: bool,
-    release: bool,
-    features: Vec<String>,
-    packages: Vec<String>,
-    exclude: Vec<String>,
-    test_runner: Option<String>,
-    mode: Option<String>,
-    expected_checks: Option<Vec<String>>,
-    checks: Vec<String>,
-    manager: Option<String>,
-    scripts: Option<Vec<String>>,
-    install: Option<bool>,
-    commands: Vec<Vec<String>>,
-    cache_outputs: Vec<String>,
-    cache_tools: Vec<Vec<String>>,
-    cache_env: Vec<String>,
-    cache_commit: bool,
-    /// The check reads git history (a push range, signatures): `ccid job-run` fetches the full history of the commit
-    /// and exports the push's previous tip as `CCID_PUSH_BEFORE` (never part of a key). Such a check is commit-keyed
-    /// (`cache_commit = true`) or uncached (`cache = false`), because the range is not a property of the tree.
-    /// `true` and `"full"` fetch the whole history of the commit; `"push"` only the commits of the push (`CCID_PUSH_BEFORE..HEAD`).
-    #[serde(skip_serializing_if = "HistoryMode::is_none")]
-    history: HistoryMode,
-    cache_inputs: Option<Vec<String>>,
-    /// Names of the declared `[fixtures.*]` this check runs with; they live for the whole check.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    fixtures: Vec<String>,
-    /// Provenance `ccid measure-inputs` prints with a measured `cache_inputs`. Only a check that
-    /// carries a valid one has its verdict keyed on that read-set (see `narrowing`). It is not
-    /// serialized: whether it holds decides the key's scope, it is not a key input itself.
-    #[serde(skip_serializing)]
-    cache_inputs_measured: Option<narrowing::Measured>,
-    cache: Option<bool>,
-    /// Deterministic checks are pure by default; `false` opts a check that
-    /// observes the network or the clock out of result caching. It decides
-    /// whether a result is cached, never what the result is, so it is not
-    /// serialized into any key.
-    #[serde(skip_serializing)]
-    cache_pure: Option<bool>,
-    /// The check reads the release channel's fleet data: its keys include the fleet digest and it refuses to run without fleet data.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    fleet: bool,
-    /// `kind = "pack"` only: the directory of the crate's `Cargo.toml`, of the npm package's `package.json` and of the
-    /// Python package's `pyproject.toml` that the release packs (see `pack`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    crates: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    npm: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pypi: Option<String>,
-}
-/// Read and validate the manifest header; returns the parsed manifest and its exact bytes.
-/// Read a file, naming it in the error: a bare "No such file or directory" says nothing about a manifest that is missing.
-pub(crate) fn read_named(path: &Path) -> Result<Vec<u8>> {
-    fs::read(path).map_err(|error| failure(format!("cannot read {}: {error}", path.display())))
 }
 
 fn load_manifest(root: &Path, manifest: &Path) -> Result<(Manifest, Vec<u8>)> {
@@ -1075,6 +894,3 @@ fn copy_output(source: &Path, destination: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(all(windows, feature = "windows-experimental"))]
-mod windows;

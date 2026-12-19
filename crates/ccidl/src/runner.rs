@@ -20,8 +20,8 @@ use std::{
 pub struct Runner {
     pub root: PathBuf,
     pub environment: Environment,
-    pub(crate) deadline: Instant,
-    pub(crate) nix_inventory: Option<(String, Vec<String>)>,
+    pub deadline: Instant,
+    pub nix_inventory: Option<(String, Vec<String>)>,
     events_to_stderr: bool,
     suppress_stderr: bool,
     suppress_stdout: bool,
@@ -42,11 +42,7 @@ impl Runner {
         Self::until(root, environment, deadline)
     }
 
-    pub(crate) fn until(
-        root: PathBuf,
-        environment: Environment,
-        deadline: Instant,
-    ) -> Result<Self> {
+    pub fn until(root: PathBuf, environment: Environment, deadline: Instant) -> Result<Self> {
         Ok(Self {
             root,
             environment,
@@ -59,7 +55,7 @@ impl Runner {
     }
     /// Keep machine-readable stdout separate from process timing diagnostics.
     /// A runner with the same root, environment and deadline: a fixture's own commands.
-    pub(crate) fn clone_for_fixture(&self) -> Self {
+    pub fn clone_for_fixture(&self) -> Self {
         Self {
             root: self.root.clone(),
             environment: self.environment.clone(),
@@ -90,7 +86,7 @@ impl Runner {
         self
     }
 
-    pub(crate) fn command_event(&self, value: serde_json::Value) {
+    pub fn command_event(&self, value: serde_json::Value) {
         if self.events_to_stderr {
             eprintln!("{value}");
         } else {

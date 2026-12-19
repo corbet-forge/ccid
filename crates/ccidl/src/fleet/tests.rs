@@ -500,8 +500,8 @@ fn the_moon_task_key_and_environment_carry_the_fleet_digest() {
          [checks.plain]\nkind='commands'\ncommands=[['true']]\n",
     );
     normalise(&mut parsed).unwrap();
-    let reads = crate::cached::executor_check(&parsed["reads"]);
-    let plain = crate::cached::executor_check(&parsed["plain"]);
+    let reads = crate::executor_check(&parsed["reads"]);
+    let plain = crate::executor_check(&parsed["plain"]);
     let keyed = |digest: &str| {
         environment(&[
             (FLEET_DIGEST_ENV, digest),
@@ -542,7 +542,7 @@ fn the_moon_task_key_and_environment_carry_the_fleet_digest() {
 fn the_moon_task_environment_forwards_the_fleet_file() {
     let mut parsed = checks("[checks.reads]\nkind='commands'\nfleet=true\ncommands=[['true']]\n");
     normalise(&mut parsed).unwrap();
-    let reads = crate::cached::executor_check(&parsed["reads"]);
+    let reads = crate::executor_check(&parsed["reads"]);
     let env = environment(&[
         (FLEET_DIGEST_ENV, "a"),
         (FLEET_FILE_ENV, "/channel.json"),
@@ -564,7 +564,7 @@ fn the_moon_task_environment_forwards_the_fleet_file() {
 /// The repository's own release channel carries valid fleet data.
 #[test]
 fn the_release_channel_of_this_repository_carries_valid_fleet_data() {
-    let fleet = from_channel(include_bytes!("../../channel.json")).unwrap();
+    let fleet = from_channel(include_bytes!("../../../../channel.json")).unwrap();
     assert_eq!(fleet.schema, SCHEMA);
     assert!(!fleet.first_party.is_empty());
 }
