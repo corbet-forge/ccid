@@ -139,6 +139,7 @@ A repeat of the promotion finds the public release and verifies its `SHA256SUMS`
 | `CCID_RELEASE_PLATFORMS`, `CCID_RELEASE_LEGS` | the platform set and the legs of this version, space separated |
 | `CCID_RELEASE_MANIFESTS` | the declared manifests, space separated |
 | `CCID_BIN` | this ccid, for `release fetch` and `release put` |
+| `CARGO_INCREMENTAL=0`; `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` set to the empty string | the same compile settings on every machine, whatever the job's environment says, so that a release's bytes do not depend on where it is built (a slot's incremental compilation and compiler-cache wrapper change them). Empty is not unset. Only release checks get them; ordinary checks keep their own. |
 
 The forge is `GITHUB_SERVER_URL` and `GITHUB_REPOSITORY` (the runner sets both) with the job token
 (`CCID_FORGE_TOKEN`). The read credential is the file named by `CCID_FORGE_READ_TOKEN_FILE`, else

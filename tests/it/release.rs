@@ -188,6 +188,88 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// The shell that records the compile settings a check sees, one `NAME=[value]` line each, into `$OUT`: `${NAME-unset}`
+/// tells a variable that is set but empty from one that is not set.
+const RECORD: &str = r#"printf '%s=[%s]\n' \
+  CARGO_INCREMENTAL "${CARGO_INCREMENTAL-unset}" \
+  RUSTC_WRAPPER "${RUSTC_WRAPPER-unset}" \
+  RUSTC_WORKSPACE_WRAPPER "${RUSTC_WORKSPACE_WRAPPER-unset}" \
+  CARGO_BUILD_RUSTC_WRAPPER "${CARGO_BUILD_RUSTC_WRAPPER-unset}" \
+  CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER "${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER-unset}" > "$OUT""#;
+
+/// A library release whose build check records what it sees (and leaves the record as a release file), next to an
+/// ordinary check that records the same into the file `$PROBE_OUT`.
+fn probe() -> String {
+    format!(
+        "schema = 1\nproject = \"demo\"\n\n[render]\nrender_schema = 3\n\n\
+         [checks.pack]\nkind = \"commands\"\ncache = false\n\
+         commands = [[\"sh\", \"-c\", \'\'\'OUT=\"$CCID_RELEASE_DIR/compile-settings.txt\"; {RECORD}\'\'\'], [\"sh\", \"-c\", \"printf notes > \\\"$CCID_RELEASE_DIR/NOTES.txt\\\"\"]]\n\n\
+         [checks.probe]\nkind = \"commands\"\ncache = false\n\
+         commands = [[\"sh\", \"-c\", \'\'\'OUT=\"$PROBE_OUT\"; {RECORD}\'\'\']]\n\n\
+         [checks.test]\nkind = \"commands\"\ncommands = [[\"true\"]]\n\n\
+         [jobs.verify]\nscheduler = \"forgejo\"\nchecks = [\"test\"]\nworkflow = \"ci\"\ncommand = [\"ccid:run-declared-checks\"]\n\n\
+         [release]\nkind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"pack\"]\n"
+    )
+}
+
+/// What a runner slot exports (the infrastructure's cache profile) and a workstation with a compiler cache may export.
+const SLOT: [(&str, &str); 5] = [
+    ("CARGO_INCREMENTAL", "1"),
+    ("RUSTC_WRAPPER", "a-compiler-cache"),
+    ("RUSTC_WORKSPACE_WRAPPER", "a-workspace-wrapper"),
+    ("CARGO_BUILD_RUSTC_WRAPPER", "a-build-wrapper"),
+    (
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "a-build-workspace-wrapper",
+    ),
+];
+
+#[test]
+fn a_release_build_gets_the_same_compile_settings_whatever_the_job_exports() {
+    let fixture = Fixture::new(&probe(), "1.2.0");
+    let built = fixture.ccid(&["release", "build"], &SLOT);
+    assert!(built.status.success(), "{}", text(&built));
+    let seen = fixture
+        .forge
+        .asset(&fixture.draft_tag(), "compile-settings.txt")
+        .expect("the build check left its record");
+    // Incremental off and the four wrappers set EMPTY (not unset: the two give different bytes).
+    assert_eq!(
+        String::from_utf8(seen).unwrap(),
+        "CARGO_INCREMENTAL=[0]\nRUSTC_WRAPPER=[]\nRUSTC_WORKSPACE_WRAPPER=[]\n\
+         CARGO_BUILD_RUSTC_WRAPPER=[]\nCARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=[]\n"
+    );
+    // The same with nothing exported at all (a workstation without a compiler cache).
+    let bare = Fixture::new(&probe(), "1.2.0");
+    let built = bare.ccid(&["release", "build"], &[]);
+    assert!(built.status.success(), "{}", text(&built));
+    let seen = bare
+        .forge
+        .asset(&bare.draft_tag(), "compile-settings.txt")
+        .unwrap();
+    let slot = fixture
+        .forge
+        .asset(&fixture.draft_tag(), "compile-settings.txt")
+        .unwrap();
+    assert_eq!(seen, slot);
+}
+
+#[test]
+fn an_ordinary_check_keeps_the_compile_settings_of_its_job() {
+    let fixture = Fixture::new(&probe(), "1.2.0");
+    let record = fixture.state.path().join("probe.txt");
+    let record_text = record.display().to_string();
+    let mut extra: Vec<(&str, &str)> = SLOT.to_vec();
+    extra.push(("PROBE_OUT", &record_text));
+    let checked = fixture.ccid(&["check", "--repo", ".", "--check", "probe"], &extra);
+    assert!(checked.status.success(), "{}", text(&checked));
+    assert_eq!(
+        fs::read_to_string(&record).unwrap(),
+        "CARGO_INCREMENTAL=[1]\nRUSTC_WRAPPER=[a-compiler-cache]\nRUSTC_WORKSPACE_WRAPPER=[a-workspace-wrapper]\n\
+         CARGO_BUILD_RUSTC_WRAPPER=[a-build-wrapper]\nCARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=[a-build-workspace-wrapper]\n"
+    );
+}
+
 #[test]
 fn a_library_release_is_built_drafted_and_promoted_with_its_sums() {
     let fixture = Fixture::new(LIBRARY, "1.2.0");

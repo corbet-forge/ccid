@@ -23,6 +23,22 @@ const CREDENTIALS: [&str; 5] = [
     "GH_TOKEN",
     "CCID_FORGE_READ_TOKEN_FILE",
 ];
+/// The compile settings every check of a release gets, whatever the job's own environment says, so that the bytes of a
+/// release do not depend on the machine that builds them: the same commit gives the same file on a runner slot and on
+/// a workstation, and a reviewer's rebuild compares equal. A slot's environment carries `CARGO_INCREMENTAL=1` (incremental
+/// compilation cuts the code into other codegen units) and a compiler-cache `RUSTC_WRAPPER` (which rewrites the source
+/// paths that end up in the binary); a workstation has neither. The wrappers are set EMPTY, not removed: cargo reads an
+/// empty `RUSTC_WORKSPACE_WRAPPER` as a wrapper setting, so empty and unset give different (both deterministic) bytes, and
+/// a build "without a wrapper" must always take the empty form. All four spellings are named: the two environment
+/// variables and the two `[build]` config keys cargo reads from the environment (`CARGO_BUILD_RUSTC_WRAPPER`,
+/// `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER`). Ordinary checks never come here: they keep their incremental and cache settings.
+const REPRODUCIBLE_BUILD: [(&str, &str); 5] = [
+    ("CARGO_INCREMENTAL", "0"),
+    ("RUSTC_WRAPPER", ""),
+    ("RUSTC_WORKSPACE_WRAPPER", ""),
+    ("CARGO_BUILD_RUSTC_WRAPPER", ""),
+    ("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", ""),
+];
 /// The commit status that says a commit passed its per-commit checks.
 const VERDICT: &str = "ccid/verdict";
 /// The branch a release is cut from.
@@ -177,7 +193,7 @@ impl Job {
         let exe = std::env::current_exe()
             .map(|path| path.display().to_string())
             .unwrap_or_default();
-        vec![
+        let mut environment = vec![
             ("CCID_RELEASE_DIR".into(), dir.display().to_string()),
             ("CCID_RELEASE_VERSION".into(), self.plan.version.to_string()),
             ("CCID_RELEASE_CLASS".into(), self.plan.class.to_string()),
@@ -193,7 +209,13 @@ impl Job {
                 self.config.manifests.join(" "),
             ),
             ("CCID_BIN".into(), exe),
-        ]
+        ];
+        environment.extend(
+            REPRODUCIBLE_BUILD
+                .iter()
+                .map(|(name, value)| ((*name).into(), (*value).into())),
+        );
+        environment
     }
 
     /// Run declared checks (`ccid check`) with the release environment. `true` when they passed.
