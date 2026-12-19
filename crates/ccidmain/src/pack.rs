@@ -16,7 +16,7 @@
 //!
 //! A pack is the first build check of a release run, so a library that cannot pack fails before anything is public
 //! (R23). It is never a check of a job (a commit's verify does not pack: A8), and it is never cached: the release
-//! run makes its files from the commit. It leaves exactly these files in `$CCID_RELEASE_DIR`, which become the assets
+//! run makes its files from the commit. It leaves exactly these files in `$CIDR_RELEASE_DIR`, which become the assets
 //! of the release, the files of every copy and the files the registries receive:
 //!
 //! | key | file |
@@ -268,20 +268,26 @@ fn argv(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| (*w).to_owned()).collect()
 }
 
-/// Run a pack check. Called with the release build's environment: the release is described by `CCID_RELEASE_*`.
+/// The environment's value for `<prefix>_RELEASE_<suffix>`: `CIDR_RELEASE_DIR` wins over
+/// `CCID_RELEASE_DIR` (cidr sets the first, the old flow the second).
+fn release_value(environment: &crate::Environment, suffix: &str) -> Option<String> {
+    value(environment, &format!("CIDR_RELEASE_{suffix}"))
+        .filter(|v| !v.is_empty())
+        .or_else(|| value(environment, &format!("CCID_RELEASE_{suffix}")).filter(|v| !v.is_empty()))
+}
+
+/// Run a pack check. Called with the release build's environment: the release is described by `CIDR_RELEASE_*`.
 pub(crate) fn run(check: &Check, runner: &Runner) -> Result<()> {
-    let need = |name: &str| {
-        value(&runner.environment, name)
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                failure(format!(
-                "a pack check runs inside a release run (ccid release build): ${name} is not set"
+    let need = |suffix: &str| {
+        release_value(&runner.environment, suffix).ok_or_else(|| {
+            failure(format!(
+                "a pack check runs inside a release run: $CIDR_RELEASE_{suffix} is not set"
             ))
-            })
+        })
     };
-    let out = PathBuf::from(need("CCID_RELEASE_DIR")?);
-    let release_version = need("CCID_RELEASE_VERSION")?;
-    let commit = need("CCID_RELEASE_COMMIT")?;
+    let out = PathBuf::from(need("DIR")?);
+    let release_version = need("VERSION")?;
+    let commit = need("COMMIT")?;
     validate(check)?;
     // Everything that needs no tool first: the versions, the constraint file, the names.
     let packages = packages(&runner.root, check)?;
@@ -301,7 +307,7 @@ pub(crate) fn run(check: &Check, runner: &Runner) -> Result<()> {
     for (name, source) in &wanted {
         if out.join(name).exists() {
             return Err(failure(format!(
-                "pack: {name} (from {source}) already exists in $CCID_RELEASE_DIR"
+                "pack: {name} (from {source}) already exists in $CIDR_RELEASE_DIR"
             )));
         }
     }
@@ -476,7 +482,7 @@ pub(crate) fn run(check: &Check, runner: &Runner) -> Result<()> {
     for (from, name) in results {
         fs::copy(&from, out.join(&name)).map_err(|error| {
             failure(format!(
-                "pack cannot place {name} in $CCID_RELEASE_DIR: {error}"
+                "pack cannot place {name} in $CIDR_RELEASE_DIR: {error}"
             ))
         })?;
         eprintln!("ccid pack: {name}");
@@ -652,5 +658,21 @@ mod tests {
         );
         let short = tree(&[("d-1.0.0.tar.gz", "")]);
         assert!(exact_files(short.path(), &wanted, "uv build").is_err());
+    }
+
+    #[test]
+    fn both_release_directory_names_are_read_cidr_first() {
+        let mut environment = crate::Environment::new();
+        let mut set_var = |name: &str, value: &str| set(&mut environment, name, value);
+        set_var("CCID_RELEASE_DIR", "/old");
+        set_var("CIDR_RELEASE_DIR", "/new");
+        set_var("CCID_RELEASE_VERSION", "1.0.0");
+        assert_eq!(release_value(&environment, "DIR").as_deref(), Some("/new"));
+        assert_eq!(
+            release_value(&environment, "VERSION").as_deref(),
+            Some("1.0.0")
+        );
+        environment.remove(&std::ffi::OsString::from("CIDR_RELEASE_DIR"));
+        assert_eq!(release_value(&environment, "DIR").as_deref(), Some("/old"));
     }
 }

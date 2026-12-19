@@ -7,7 +7,7 @@ A repository that declares its releases in `.ci/release.toml` (the release tool)
 | Declaration | Table in `.ci/ccid.toml` | Workflow |
 |---|---|---|
 | `.ci/delivery.toml` (targets) and `.ci/release.toml` (the worker programs they deliver) | `[deliver]` | `.forgejo/workflows/deliver.yml` |
-| `.ci/release.toml` (binary, crate, npm and pypi programs) | `[publish]` | `.forgejo/workflows/release.yml` (or `release-<program>.yml`) |
+| `.ci/release.toml` (binary, crate, npm, pypi and library programs) | `[publish]` | `.forgejo/workflows/release.yml` (or `release-<program>.yml`) |
 
 Neither table, nor either declaration file, changes anything for a repository that does not use them. A repository that has
 `.ci/delivery.toml` but no `[deliver]` (or the other way round), or a program to release in `.ci/release.toml` but no `[publish]`,
@@ -105,8 +105,9 @@ dispatch:       rollback-<target>                   (starts the unit with the ro
 unit = "release-publish"   # optional: the template of the host unit that publishes the channels
 ```
 
-The programs are the file's: `kind = "binary"`, `"crate"`, `"npm"` or `"pypi"` programs get a workflow each (`release.yml`, or
-`release-<program>.yml` when the file declares several). Programs of every other kind (Worker bundles belong to `[deliver]`) are
+The programs are the file's: `kind = "binary"`, `"crate"`, `"npm"`, `"pypi"` or `"library"` programs get a workflow each (`release.yml`, or
+`release-<program>.yml` when the file declares several). A `library` program is released like a binary without legs: preflight,
+build, upload, promote (with the always-rendered Seal step), handoff. Programs of every other kind (Worker bundles belong to `[deliver]`) are
 neither rendered nor removed. `[publish]` and the older `[release]` table both render `release.yml`; a repository has one.
 
 A release is cut by a deliberate dispatch on `main`, as ever; a push does not release.
@@ -139,7 +140,8 @@ One release table names every channel a program goes to: the forge release is ev
 kind (`crate` to crates.io, `npm` to npm, `pypi` to PyPI) is implied, and further destinations are a `channels = [...]` list of the
 program in `.ci/release.toml` (`jsr`, `typst`, `aur`, `deb`; a design key, the release tool refuses keys it does not know) and the
 program's tables `[program.homebrew]` / `[program.scoop]`. ccid reads and validates them (a crate does not go to PyPI; JSR and Typst
-Universe are for libraries, a Debian package and the taps for binaries; an unknown name is refused with the known ones) and lists
+Universe are for libraries, a Debian package and the taps for binaries; a library goes to `crates`, `npm`, `pypi`, `jsr`, `aur` or
+`typst` and never to the taps or `deb`; an unknown name is refused with the known ones) and lists
 them in the workflow's header (`Declared channels: ...`), but renders no job for any of them: the unit publishes each one with a
 journal per destination.
 

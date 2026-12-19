@@ -165,7 +165,7 @@ registries = ["crates", "npm", "pypi"]
 build = ["pack"]
 ```
 
-| key | file left in `$CCID_RELEASE_DIR` | how |
+| key | file left in `$CIDR_RELEASE_DIR` | how |
 |---|---|---|
 | `crates` | `<name>-<version>.crate` | `cargo fetch --locked`, then `cargo package --locked --offline` from the clean checkout (never `--allow-dirty`) |
 | `npm` | `<name>-<version>.tgz` (`@scope/name` as `scope-name-<version>.tgz`) | the commit's files (`git archive`), `bun install --frozen-lockfile` or `npm ci`, then `npm pack` (so `prepack` builds) |
@@ -195,9 +195,26 @@ A pack that fails stops the release run before the draft exists, so nothing beco
 datacenter side downloads the public release `v<version>` and uploads exactly these files, after checking them against
 its `SHA256SUMS`.
 
+The pack check reads the release directory from `$CIDR_RELEASE_DIR` first and `$CCID_RELEASE_DIR` second (the same
+for `VERSION` and `COMMIT`): cidr sets the first, the old flow the second. Messages name `$CIDR_RELEASE_DIR`.
+
+Converted to `.ci/release.toml`, a library is one program of `kind = "library"` under one tag `v<version>`
+(`<product>-v<version>` only for a declared product): `name`, `version`, `build` (the pack check as a
+`ccid check --repo . --check <name>` argv), `channels` (the `registries`), and `packages` read from the pack
+check's keys, in publish order (crates first, then npm, then pypi). Each package is
+`{ registry, name, file }` with `{version}` in the file: `crates` from that directory's `Cargo.toml`
+`[package].name` as `<name>-{version}.crate` (a workspace directory's several packed crates come in
+dependency order from `cargo metadata --no-deps --format-version 1 --offline`, ties by name, a cycle
+refused by name), `npm` from `package.json` `name`, `@scope/name` as
+`<scope>-<name>-{version}.tgz` (the `@` dropped, the `/` a `-`), otherwise `<name>-{version}.tgz`, and
+`pypi` from `pyproject.toml` `[project].name` as `<norm>-{version}.tar.gz` and
+`<norm>-{version}-py3-none-any.whl` with `<norm>` the PEP 503 form (lower case, `-` and `.` as `_`, as
+pack.rs writes it). `jsr` and `aur` go into `channels` with no packed file, as the pack rules above say.
+A registry with no pack key and no such rule is refused with its reason.
+
 ## Moving to `.ci/release.toml`
 
-`ccid release convert --repo . --name <program> --artifact <platform>=<template> …` (add `--write` to write `<repo>/.ci/release.toml` instead of printing it) converts `[release]` / `[release.<product>]` into `.ci/release.toml` for cidr's release flow, keeping each named check as a `ccid check --repo . --check <name>` argv. An `--artifact` spec is `[<program>/]<platform>=<template>` (without `<program>/` it applies to the single form's `--name`) and names a file the build writes, with `{version}` for the version; an `--upstream` spec of the same form names a pinned upstream bundle the build ships, named by its upstream version and so without a placeholder (`{ upstream = "<name>" }` in the file). Every declared platform needs at least one; a platform given once with an own file is written as one name, otherwise as a list, own files first. A name given twice is refused. A single `[release.<product>]` is written with `product = true`, so it keeps its tag `<product>-v<version>`; several products are products anyway, and the single `[release]` form releases as `v<version>`. Kind `library` releases and non-empty `registries` are refused for now (F16). `convert` does not edit `.ci/ccid.toml`: remove `[release]` by hand, add `[publish]` and re-render. The checks stay: cidr runs them. Under cidr a build, leg or seal command holds no forge token, so a check that itself fetches from or puts into the draft (`ccid release fetch`, `ccid release put`) must leave that to cidr's own steps (`leg fetch`, `leg put`) before the repository moves. A check that cidr's release runs (it sees `CIDR_RELEASE_DIR`, or the transition alias `CCID_RELEASE_DIR`) is handed this ccid as `CCID_BIN`, as the old flow did; a converted script reads cidr's own `CIDR_RELEASE_*` names, so the aliases can be retired.
+`ccid release convert --repo . --name <program> --artifact <platform>=<template> …` (add `--write` to write `<repo>/.ci/release.toml` instead of printing it) converts `[release]` / `[release.<product>]` into `.ci/release.toml` for cidr's release flow, keeping each named check as a `ccid check --repo . --check <name>` argv. An `--artifact` spec is `[<program>/]<platform>=<template>` (without `<program>/` it applies to the single form's `--name`) and names a file the build writes, with `{version}` for the version; an `--upstream` spec of the same form names a pinned upstream bundle the build ships, named by its upstream version and so without a placeholder (`{ upstream = "<name>" }` in the file). Every declared platform needs at least one; a platform given once with an own file is written as one name, otherwise as a list, own files first. A name given twice is refused. A single `[release.<product>]` is written with `product = true`, so it keeps its tag `<product>-v<version>`; several products are products anyway, and the single `[release]` form releases as `v<version>`. A `kind = "library"` release converts to one `kind = "library"` program (above) instead of an artifact per platform, and its `registries` become `channels`; non-empty `registries` on a binary are still refused. `convert` does not edit `.ci/ccid.toml`: remove `[release]` by hand, add `[publish]` and re-render. The checks stay: cidr runs them. Under cidr a build, leg or seal command holds no forge token, so a check that itself fetches from or puts into the draft (`ccid release fetch`, `ccid release put`) must leave that to cidr's own steps (`leg fetch`, `leg put`) before the repository moves. A check that cidr's release runs (it sees `CIDR_RELEASE_DIR`, or the transition alias `CCID_RELEASE_DIR`) is handed this ccid as `CCID_BIN`, as the old flow did; a converted script reads cidr's own `CIDR_RELEASE_*` names, so the aliases can be retired.
 
 ## Locks
 

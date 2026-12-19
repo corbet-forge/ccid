@@ -318,7 +318,7 @@ pub(super) fn render_with_tools_body(
         .collect();
     if selected.is_empty() {
         return Err(failure(format!(
-            "[publish] needs a binary, crate, npm or pypi program in {}",
+            "[publish] needs a binary, crate, npm, pypi or library program in {}",
             super::decl::RELEASE_FILE
         )));
     }

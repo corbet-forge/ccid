@@ -1226,6 +1226,63 @@ fn the_promote_job_seals_also_when_the_program_declares_no_seal_command() {
     );
 }
 
+const LIBRARY_TOML: &str = r#"schema = 1
+
+[[program]]
+name = "cgreet"
+kind = "library"
+version = "Cargo.toml"
+build = ["ccid", "check", "--repo", ".", "--check", "pack"]
+channels = ["crates", "npm", "pypi"]
+packages = [
+  { registry = "crates", name = "cgreet", file = "cgreet-{version}.crate" },
+  { registry = "npm", name = "@corbet-labs/cgreet", file = "corbet-labs-cgreet-{version}.tgz" },
+  { registry = "pypi", name = "cgreet", file = "cgreet-{version}.tar.gz" },
+  { registry = "pypi", name = "cgreet", file = "cgreet-{version}-py3-none-any.whl" },
+]
+"#;
+
+/// A library program renders one `release.yml` like a binary without legs: preflight, build,
+/// upload, promote (with the always-rendered Seal step), handoff. Its build starts `ccid`, so
+/// the build job fetches ccid too.
+#[test]
+fn a_library_program_renders_its_release_workflow_as_the_golden() {
+    let root = releasing(LIBRARY_TOML);
+    let report = render(root.path(), false).unwrap();
+    assert!(report
+        .files
+        .contains(&".forgejo/workflows/release.yml".into()));
+    let workflow = read(root.path(), ".forgejo/workflows/release.yml");
+    golden("library-release.yml", &workflow);
+    render(root.path(), true).unwrap();
+    let ids: Vec<&str> = workflow
+        .lines()
+        .skip_while(|line| *line != "jobs:")
+        .filter(|line| line.starts_with("  ") && !line.starts_with("   ") && line.ends_with(':'))
+        .map(|line| line.trim().trim_end_matches(':'))
+        .collect();
+    assert_eq!(ids, ["preflight", "build", "upload", "promote", "handoff"]);
+    assert!(workflow.contains("# Declared channels: crates, npm, pypi.\n"));
+    assert!(job(&workflow, "build").contains("Put ccid on PATH"));
+    let promote = job(&workflow, "promote");
+    assert!(promote.contains("release seal"), "{promote}");
+}
+
+#[test]
+fn a_library_going_to_homebrew_is_refused() {
+    let toml = LIBRARY_TOML.replace(
+        "channels = [\"crates\", \"npm\", \"pypi\"]",
+        "channels = [\"crates\", \"homebrew\"]",
+    );
+    let error = render(releasing(&toml).path(), false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("homebrew") && error.contains("channel of tools"),
+        "{error}"
+    );
+}
+
 #[test]
 fn the_publish_table_is_refused_where_it_cannot_work() {
     let manifest = |extra: &str| format!("{MANIFEST}{extra}");
@@ -1246,7 +1303,10 @@ fn the_publish_table_is_refused_where_it_cannot_work() {
     )
     .unwrap_err()
     .to_string();
-    assert!(error.contains("binary, crate, npm or pypi"), "{error}");
+    assert!(
+        error.contains("binary, crate, npm, pypi or library"),
+        "{error}"
+    );
     // A worker-only declaration needs no [publish]: it belongs to [deliver].
     render(repository(MANIFEST, &files(worker_only)).path(), false).unwrap();
     // Both flows at once.

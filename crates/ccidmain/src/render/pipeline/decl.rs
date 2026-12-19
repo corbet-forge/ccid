@@ -25,6 +25,8 @@ pub(crate) enum Kind {
     Npm,
     /// A library packed for PyPI (sdist and wheels).
     Pypi,
+    /// A library released once for every registry it names (crates, npm, pypi, jsr, aur, typst).
+    Library,
     /// A Worker bundle published to the generic package registry and delivered by the delivery tool.
     Worker,
     /// Every other kind: not rendered and not removed.
@@ -132,7 +134,7 @@ impl Program {
     pub(crate) fn is_released(&self) -> bool {
         matches!(
             self.kind,
-            Kind::Binary | Kind::Crate | Kind::Npm | Kind::Pypi
+            Kind::Binary | Kind::Crate | Kind::Npm | Kind::Pypi | Kind::Library
         )
     }
 }
@@ -240,6 +242,7 @@ pub(crate) fn release(repo: &Path) -> Result<Option<Vec<Program>>> {
             "crate" => Kind::Crate,
             "npm" => Kind::Npm,
             "pypi" => Kind::Pypi,
+            "library" => Kind::Library,
             "worker" => Kind::Worker,
             _ => Kind::Other,
         };
@@ -321,7 +324,9 @@ pub(crate) fn release(repo: &Path) -> Result<Option<Vec<Program>>> {
                 )));
             }
             if let Some(own) = channel.own_kind() {
-                if own != kind {
+                // A library carries every registry's packages in one program; the single-kind
+                // kinds carry only their own.
+                if own != kind && kind != Kind::Library {
                     return Err(failure(format!(
                         "{RELEASE_FILE}: program {} is not a {} package and cannot go to {}",
                         program.name,

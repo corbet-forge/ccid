@@ -288,7 +288,7 @@ pub(crate) fn outputs_with_tools_body(
         (None, _) if !released => {}
         (None, _) => {
             return Err(failure(format!(
-                "{} declares a binary, crate or npm program but the manifest has no [publish] table: the release workflow is rendered from both",
+                "{} declares a binary, crate, npm, pypi or library program but the manifest has no [publish] table: the release workflow is rendered from both",
                 decl::RELEASE_FILE
             )))
         }
