@@ -28,6 +28,9 @@ use std::{
 pub struct HeavyLock {
     #[cfg(unix)]
     _file: Option<fs::File>,
+    /// The lock file this guard holds, when it holds one.
+    #[cfg(unix)]
+    path: Option<PathBuf>,
 }
 
 /// Where the lock file is, from the three sources in order (see the module doc).
@@ -139,18 +142,49 @@ impl HeavyLock {
     /// opened is an error, an undeclared one is not.
     #[cfg(unix)]
     pub fn acquire(what: &str) -> crate::Result<HeavyLock> {
-        let get = |name: &str| std::env::var(name).ok();
-        let none = HeavyLock { _file: None };
-        // ccid's own unit tests drive nix_check with stubs: the lock code runs for real, but on a file of this test process (never the host's lock: 2026-11-16 the 3c6da8b verify job queued
-        // 45 min on the srv runner's real lock behind a congested queue). Integration tests (tests/it) compile the crate normally and see the declared environment as any caller does.
+        // This crate's own unit tests take the private lock (see `acquire_for_unit_tests`).
         #[cfg(test)]
+        return Self::acquire_for_unit_tests(what);
+        #[cfg(not(test))]
+        {
+            let get = |name: &str| std::env::var(name).ok();
+            let Some(path) = lock_path(&get, Path::new("/etc/corbet/heavy-lock-path")) else {
+                return Ok(HeavyLock {
+                    _file: None,
+                    path: None,
+                });
+            };
+            Self::acquire_on(path, what)
+        }
+    }
+
+    /// The lock for unit tests that drive a heavy step with stubs: the lock code runs for real, but on
+    /// a file of this test process, never the machine's lock (2026-11-16 a verify job queued 45 min on
+    /// the srv runner's real lock behind a congested queue; on 2026-12-19 a test run hung for an hour
+    /// behind other sessions' Nix jobs). `cfg(test)` holds only inside the crate under test, so a caller
+    /// in another crate (ccidmain's `nix_check`) chooses this under its own `cfg(test)`. Integration
+    /// tests (tests/it) run the binary and see the declared environment as any caller does.
+    #[cfg(unix)]
+    pub fn acquire_for_unit_tests(what: &str) -> crate::Result<HeavyLock> {
         let path = std::env::temp_dir().join(format!(
             "ccid-unit-test-{}.heavy-eval.lock",
             std::process::id()
         ));
-        #[cfg(not(test))]
-        let Some(path) = lock_path(&get, Path::new("/etc/corbet/heavy-lock-path")) else {
-            return Ok(none);
+        Self::acquire_on(path, what)
+    }
+
+    /// The lock file this guard holds, if any.
+    #[cfg(unix)]
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    #[cfg(unix)]
+    fn acquire_on(path: PathBuf, what: &str) -> crate::Result<HeavyLock> {
+        let get = |name: &str| std::env::var(name).ok();
+        let none = HeavyLock {
+            _file: None,
+            path: None,
         };
         if get("HEAVY_LOCK_HELD").is_some_and(|v| !v.is_empty()) {
             return Ok(none);
@@ -210,11 +244,19 @@ impl HeavyLock {
         );
         let _ = fs::write(format!("{}.holder", path.display()), note);
         let _ = file.flush();
-        Ok(HeavyLock { _file: Some(file) })
+        Ok(HeavyLock {
+            _file: Some(file),
+            path: Some(path),
+        })
     }
 
     #[cfg(not(unix))]
     pub fn acquire(_what: &str) -> crate::Result<HeavyLock> {
+        Ok(HeavyLock {})
+    }
+
+    #[cfg(not(unix))]
+    pub fn acquire_for_unit_tests(_what: &str) -> crate::Result<HeavyLock> {
         Ok(HeavyLock {})
     }
 }

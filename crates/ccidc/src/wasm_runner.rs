@@ -236,15 +236,19 @@ pub fn wasm_runner(args: Vec<String>) -> Result<u8> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
-    fn fake_runner(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    /// A fake runner started as `/bin/sh <script> <args>`, so the program executed is never a file this
+    /// process has just written: executing one races with a fork on another test thread that still
+    /// holds the writable descriptor until its exec ("Text file busy" under load).
+    fn fake_runner(body: &str) -> (tempfile::TempDir, String) {
         let directory = tempfile::tempdir().expect("tempdir");
         let script = directory.path().join("runner");
-        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).expect("write");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::write(&script, format!("{body}\n")).expect("write");
+        let script = script.to_str().expect("utf-8 temp path").to_owned();
         (directory, script)
     }
+
+    const SH: &str = "/bin/sh";
 
     fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
         tokio::runtime::Builder::new_current_thread()
@@ -286,14 +290,15 @@ mod tests {
             "echo \"available at http://127.0.0.1:4321 $NO_HEADLESS $WASM_BINDGEN_TEST_ADDRESS $1\"; sleep 30",
         );
         let (_runner, page) =
-            block_on(start_server(script.as_os_str(), &["x.wasm".to_owned()])).expect("started");
+            block_on(start_server(OsStr::new(SH), &[script, "x.wasm".to_owned()]))
+                .expect("started");
         assert_eq!(page, "http://127.0.0.1:4321");
     }
 
     #[test]
     fn a_runner_that_exits_before_the_address_is_a_failure() {
         let (_directory, script) = fake_runner("echo nothing");
-        let error = block_on(start_server(script.as_os_str(), &[])).expect_err("failure");
+        let error = block_on(start_server(OsStr::new(SH), &[script])).expect_err("failure");
         assert!(error.to_string().contains("exited before browser startup"));
     }
 

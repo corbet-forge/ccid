@@ -468,11 +468,14 @@ fn cancellation_releases_owned_resources(signal: &str) {
                 .ok()
                 .is_some_and(|path| !path.is_empty() && std::path::Path::new(&path).exists())
     };
-    let ready = Instant::now() + Duration::from_secs(5);
-    while !fixture_ready() && Instant::now() < ready {
+    // Wait for the event, not a clock: the fixture is ready, or ccid ended without starting it. The
+    // child's own CI_TIMEOUT bounds the wait; a fixed few seconds failed under load (2026-12-19).
+    while !fixture_ready() {
+        if let Some(status) = owned.child.try_wait().unwrap() {
+            panic!("ccid ended ({status}) before the fixture command and scratch were ready");
+        }
         thread::sleep(Duration::from_millis(20));
     }
-    assert!(fixture_ready(), "fixture command and scratch are ready");
     let command_pid = fs::read_to_string(&pid_file).unwrap();
     assert!(Command::new("kill")
         .args([signal, &owned.child.id().to_string()])
