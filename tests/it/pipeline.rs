@@ -1173,6 +1173,37 @@ fn only_the_steps_of_the_release_tool_that_publish_upload_or_fetch_hold_a_token(
     assert!(!workflow.contains("set -x") && !workflow.contains("actions/checkout"));
 }
 
+/// cidr's promote refuses a draft without its seal marker (`sealed.ok`), which only `release seal` writes; the seal runs with
+/// or without a declared command. A program that declares none still gets the Seal step, and its promote job fetches only
+/// the release tool (no ccid: no repository command runs there).
+#[test]
+fn the_promote_job_seals_also_when_the_program_declares_no_seal_command() {
+    let unsealed = BINARY_TOML.replace("seal = [\"sh\", \".ci/seal.sh\"]\n", "");
+    assert_ne!(unsealed, BINARY_TOML);
+    let root = releasing(&unsealed);
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/release.yml");
+    let steps = steps(job(&workflow, "promote"));
+    let names: Vec<&str> = steps.iter().map(|(name, _, _)| name.as_str()).collect();
+    let at = |name: &str| {
+        names
+            .iter()
+            .position(|n| *n == name)
+            .unwrap_or_else(|| panic!("{name}: {names:?}"))
+    };
+    assert!(
+        at("Stage the draft") < at("Seal") && at("Seal") < at("Promote"),
+        "{names:?}"
+    );
+    let seal = &steps[at("Seal")];
+    assert_eq!(seal.1, "code");
+    assert!(seal.2.contains("release seal"), "{}", seal.2);
+    assert!(
+        !job(&workflow, "promote").contains("Put ccid on PATH"),
+        "{workflow}"
+    );
+}
+
 #[test]
 fn the_publish_table_is_refused_where_it_cannot_work() {
     let manifest = |extra: &str| format!("{MANIFEST}{extra}");

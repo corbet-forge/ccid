@@ -196,7 +196,7 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
         jobs.push(job);
     }
 
-    // The promotion: stage the draft, seal it (the repository's command, no credential), make it public.
+    // The promotion: stage the draft, seal it (the repository's command when it declares one; never a credential), make it public.
     let mut promote = base_job("promote", RUNNER, true);
     // `release promote` records the digest of the public `SHA256SUMS` as the commit status `release-sums/<tag>` (once; the publish
     // unit and cidd require it), so this job, and only this one, may write statuses. It keeps the main-only condition below.
@@ -222,13 +222,14 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
         "Stage the draft",
         &format!("\"$CIDR_BIN\" release stage {work}"),
     ));
-    if program.seal {
-        promote.steps.push(Step::run(
-            "Seal",
-            Role::Code,
-            strip_credentials(&format!("exec \"$CIDR_BIN\" release seal {work}")),
-        ));
-    }
+    // Always: `release promote` refuses a draft without the marker only `release seal` writes, and the seal also checks that
+    // nothing but the declared manifests changed. Without a declared seal command it runs no repository code, and the job
+    // fetches only the release tool (above); it still runs without a credential, as the tool requires.
+    promote.steps.push(Step::run(
+        "Seal",
+        Role::Code,
+        strip_credentials(&format!("exec \"$CIDR_BIN\" release seal {work}")),
+    ));
     promote.steps.push(token_step(
         "Promote",
         &format!("\"$CIDR_BIN\" release promote {work}"),
