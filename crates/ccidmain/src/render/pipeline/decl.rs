@@ -119,6 +119,9 @@ pub(crate) struct Program {
     pub legs: Vec<&'static str>,
     /// The program declares a seal command that derives its manifests from the complete draft.
     pub seal: bool,
+    /// A build, leg or seal command starts `ccid` (a release converted from `[release]`, F14): the jobs that run them fetch
+    /// ccid by digest and put it on `PATH`, since cidr passes no `CCID_BIN` to a command.
+    pub calls_ccid: bool,
     /// The destinations besides the forge release, in the order of [`Channel::ALL`]: the registry of the program's own kind and every
     /// `channels = [...]` entry.
     pub channels: Vec<Channel>,
@@ -154,6 +157,9 @@ struct RawProgram {
     legs: BTreeMap<String, toml::Value>,
     #[serde(default)]
     seal: Option<toml::Value>,
+    /// The build command (argv); read only to see whether it starts `ccid`.
+    #[serde(default)]
+    build: Option<toml::Value>,
     /// The destinations besides the forge release (`channels = ["jsr"]`).
     #[serde(default)]
     channels: Vec<String>,
@@ -327,15 +333,31 @@ pub(crate) fn release(repo: &Path) -> Result<Option<Vec<Program>>> {
         }
         channels.sort();
         channels.dedup();
+        let calls_ccid = program
+            .build
+            .iter()
+            .chain(program.seal.iter())
+            .chain(program.legs.values())
+            .any(starts_ccid);
         programs.push(Program {
             name: program.name,
             kind,
             legs,
             seal: program.seal.is_some(),
+            calls_ccid,
             channels,
         });
     }
     Ok(Some(programs))
+}
+
+/// Whether a command (argv) starts `ccid`: its first word is `ccid` or a path ending in `/ccid`.
+fn starts_ccid(command: &toml::Value) -> bool {
+    command
+        .as_array()
+        .and_then(|argv| argv.first())
+        .and_then(toml::Value::as_str)
+        .is_some_and(|program| program == "ccid" || program.ends_with("/ccid"))
 }
 
 /// The targets of `.ci/delivery.toml`; `None` when the file does not exist.
