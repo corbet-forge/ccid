@@ -353,7 +353,7 @@ fn bind_appends_the_digest_once_after_every_declared_variable() {
     assert!(checks["other"].cache_env.is_empty(), "only the selection");
     // The executor's declaration (the moon key) carries it exactly like the verdict's.
     assert_eq!(
-        crate::cached::executor_check(&checks["verify"]).cache_env,
+        ccidl::executor_check(&checks["verify"]).cache_env,
         checks["verify"].cache_env
     );
 }
