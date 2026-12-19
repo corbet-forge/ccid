@@ -36,8 +36,8 @@ jobs:
       - name: Fetch the exact commit and run the declared checks
         env:
           CCID_FORGE_TOKEN: ${{ github.token }}
-          CCID_REVISION: 3bd0c9a089abd341f65f7cabd44cf608e8400b03
-          CCID_TOOL_SHA256: c1467201662056492c89968ad2c38bcd6eef30e1359466a54bac978cacbca9b3
+          CCID_REVISION: ed60561a780db0670e97a901a44abd19cdda69f7
+          CCID_TOOL_SHA256: 34228758a22eb397304517dcde658694b525311793f05177907f991648f6dfc6
         run: |
           set -eu
           # A runner may name CCID_SOURCE_ROOT: the source then lives in a stable directory per repository, job and slot instead of the per-task directory, so absolute source
