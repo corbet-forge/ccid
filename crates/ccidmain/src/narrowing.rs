@@ -38,7 +38,7 @@ use crate::{failure, Check, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
@@ -88,6 +88,11 @@ pub struct ReadSetKey {
     /// How a run proves, before it stores a verdict under this key, that the read-set suffices
     /// (always [`PROOF`]; a key naming another method is refused).
     pub proof: String,
+    /// The measurement listed the repository root: `layout` is then the digest of the top-level
+    /// names with their kinds ([`listing_digest`]). Absent otherwise, so every key made before
+    /// root listings narrowed is byte for byte what it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root_listed: bool,
 }
 
 /// Structural rules of the two manifest fields, enforced when a check is selected. A stale
@@ -155,6 +160,49 @@ pub(crate) fn layout_digest<'a>(paths: impl IntoIterator<Item = &'a str>) -> Str
         hash.update([0]);
     }
     format!("{:x}", hash.finalize())
+}
+
+/// The digest of the tree's top-level names with their kinds: what a listing of the repository
+/// root shows (`getdents` returns each name and its type, never content). A name is `tree` when
+/// any entry lies below it, else the mode of its entry (`100644`, `100755`, `120000`, `160000`);
+/// the exec bit is more than a listing shows and is kept anyway (it can only add a rerun). Its
+/// own prefix keeps it from ever equalling a [`layout_digest`].
+pub(crate) fn listing_digest<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let mut kinds: BTreeMap<&str, &str> = BTreeMap::new();
+    for (path, mode) in entries {
+        let (name, below) = match path.split_once('/') {
+            Some((name, _)) => (name, true),
+            None => (path, false),
+        };
+        if GENERATED.contains(&name) || name == "moon.yml" {
+            continue;
+        }
+        let kind = if below { "tree" } else { mode };
+        // A name with an entry below it is a directory, whatever order the entries come in.
+        let slot = kinds.entry(name).or_insert(kind);
+        if kind == "tree" {
+            *slot = "tree";
+        }
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"root-listing-1\0");
+    for (name, kind) in kinds {
+        hash.update(name.as_bytes());
+        hash.update([0]);
+        hash.update(kind.as_bytes());
+        hash.update([0]);
+    }
+    format!("{:x}", hash.finalize())
+}
+
+/// The layout a measurement binds: the top-level names, or for a check that listed the root the
+/// names with their kinds. `modes` runs parallel to `paths`.
+pub(crate) fn layout_for(root_listed: bool, paths: &[&str], modes: &[&str]) -> String {
+    if root_listed {
+        listing_digest(paths.iter().copied().zip(modes.iter().copied()))
+    } else {
+        layout_digest(paths.iter().copied())
+    }
 }
 
 /// The revision a measurement made by this build names in its provenance.
@@ -394,9 +442,9 @@ fn tree(reason: impl Into<String>) -> Scope {
 }
 
 /// Decide how `check`'s verdict covers a tree whose entries are `paths` (sorted, as the whole-tree
-/// digest orders them). Fails closed: anything that is not exactly the measured situation is the
-/// whole tree.
-pub(crate) fn decide(check: &Check, paths: &[&str]) -> Scope {
+/// digest orders them) with their git `modes` (parallel to `paths`). Fails closed: anything that
+/// is not exactly the measured situation is the whole tree.
+pub(crate) fn decide(check: &Check, paths: &[&str], modes: &[&str]) -> Scope {
     let Some(globs) = check
         .cache_inputs
         .as_ref()
@@ -427,11 +475,16 @@ pub(crate) fn decide(check: &Check, paths: &[&str]) -> Scope {
     if measured.inputs != inputs {
         return tree("cache_inputs differ from the list that was measured");
     }
-    let layout = layout_digest(paths.iter().copied());
+    if modes.len() != paths.len() {
+        return tree("the tree's entry kinds are incomplete");
+    }
+    let layout = layout_for(measured.root_listed, paths, modes);
     if measured.layout != layout {
-        return tree(
-            "the top-level entries differ from those the inputs were measured on (an input outside the measured set)",
-        );
+        return tree(if measured.root_listed {
+            "the top-level entries or their kinds differ from those the root listing was measured on"
+        } else {
+            "the top-level entries differ from those the inputs were measured on (an input outside the measured set)"
+        });
     }
     let mut patterns: Vec<String> = globs
         .iter()
@@ -484,6 +537,7 @@ pub(crate) fn decide(check: &Check, paths: &[&str]) -> Scope {
             layout,
             commands,
             proof: PROOF.to_owned(),
+            root_listed: measured.root_listed,
         },
         selected,
     }

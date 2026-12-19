@@ -378,7 +378,8 @@ impl Prepared {
             .iter()
             .map(|entry| entry.path.as_str())
             .collect();
-        match crate::narrowing::decide(check, &paths) {
+        let modes: Vec<&str> = self.tree_entries.iter().map(|entry| entry.mode).collect();
+        match crate::narrowing::decide(check, &paths, &modes) {
             crate::narrowing::Scope::ReadSet { key, selected } => {
                 let mut next = self.clone();
                 next.components.tree = digest_of(
@@ -430,10 +431,17 @@ impl Prepared {
         self.lineage.as_deref()
     }
 
-    /// The digest of the tree's top-level entry names (what a measurement classified).
+    /// The digest of the tree's top-level entry names, with their kinds for a check that listed
+    /// the root (what a measurement classified).
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn layout(&self) -> String {
-        crate::narrowing::layout_digest(self.tree_entries.iter().map(|entry| entry.path.as_str()))
+    pub(crate) fn layout(&self, root_listed: bool) -> String {
+        let paths: Vec<&str> = self
+            .tree_entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        let modes: Vec<&str> = self.tree_entries.iter().map(|entry| entry.mode).collect();
+        crate::narrowing::layout_for(root_listed, &paths, &modes)
     }
 
     /// How many files this narrowed key covers, and how many the tree holds.
@@ -785,14 +793,14 @@ fn tree_digest(root: &Path, commit: &str) -> Result<String> {
     entries_digest(root, &tree_entries(root, commit)?)
 }
 
-/// The digest of the top-level entry names of a commit's tree: the layout a measurement
-/// classified (see `narrowing`).
+/// The digest of the top-level entry names of a commit's tree, with their kinds for a check that
+/// listed the root: the layout a measurement classified (see `narrowing`).
 #[cfg(any(unix, test))]
-pub(crate) fn layout_of(root: &Path, commit: &str) -> Result<String> {
+pub(crate) fn layout_of(root: &Path, commit: &str, root_listed: bool) -> Result<String> {
     let entries = tree_entries(root, commit)?;
-    Ok(crate::narrowing::layout_digest(
-        entries.iter().map(|entry| entry.path.as_str()),
-    ))
+    let paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+    let modes: Vec<&str> = entries.iter().map(|entry| entry.mode).collect();
+    Ok(crate::narrowing::layout_for(root_listed, &paths, &modes))
 }
 
 /// The provenance `ccid measure-inputs` prints for `check` measured in the checkout at `root`:
@@ -803,14 +811,16 @@ pub(crate) fn measured_provenance(
     root: &Path,
     check: &crate::Check,
     inputs: &[String],
+    root_listed: bool,
 ) -> Result<crate::narrowing::Measured> {
     let head = git(root, &["rev-parse", "HEAD"])?;
     Ok(crate::narrowing::Measured {
         tool: SOURCE_REVISION.to_owned(),
         commands: crate::narrowing::commands_digest(check)?,
         inputs: crate::narrowing::inputs_digest(inputs)?,
-        layout: layout_of(root, &head)?,
+        layout: layout_of(root, &head, root_listed)?,
         date: crate::narrowing::today(),
+        root_listed,
     })
 }
 
@@ -1632,6 +1642,7 @@ pub(crate) fn prepare_resolved(
     let entries = tree_entries(root, commit_id)?;
     let full_tree = entries_digest(root, &entries)?;
     let paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+    let modes: Vec<&str> = entries.iter().map(|entry| entry.mode).collect();
     let cache = store_root(environment);
     let store = cache.as_ref().map(|root| root.join(STORE_DIR));
     let repository = repository_identity(root, environment);
@@ -1670,7 +1681,8 @@ pub(crate) fn prepare_resolved(
     } else {
         "manifest"
     };
-    let (tree, read_set, narrowed, lineage) = match crate::narrowing::decide(deciding, &paths) {
+    let scope = crate::narrowing::decide(deciding, &paths, &modes);
+    let (tree, read_set, narrowed, lineage) = match scope {
         crate::narrowing::Scope::ReadSet { key, selected } => {
             event(json!({
                 "event": "verdict-narrowing",
@@ -1692,10 +1704,9 @@ pub(crate) fn prepare_resolved(
         }
         crate::narrowing::Scope::Tree { reason } => {
             let reason = match (&stored, reason) {
-                (Some(stored), None) if stored.empty => Some(
-                    "the measured read-set is the whole tree (the check lists the repository root)"
-                        .to_owned(),
-                ),
+                (Some(stored), None) if stored.empty => {
+                    Some("the measured read-set is the whole tree (it is empty)".to_owned())
+                }
                 (_, reason) => reason,
             };
             if let Some(reason) = reason {

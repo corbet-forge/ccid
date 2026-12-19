@@ -1437,7 +1437,7 @@ fn measured(root: &Path, _env: &Environment) -> crate::Check {
     let mut check = check();
     check.cache_inputs = Some(vec!["src/**".into(), "Cargo.toml".into(), ".ci/**".into()]);
     let globs = check.cache_inputs.clone().unwrap();
-    let mut provenance = measured_provenance(root, &check, &globs).unwrap();
+    let mut provenance = measured_provenance(root, &check, &globs, false).unwrap();
     provenance.tool = "a".repeat(40);
     check.cache_inputs_measured = Some(provenance);
     check
@@ -1450,14 +1450,14 @@ fn measure_inputs_provenance_is_what_the_key_expects() {
     let env = environment();
     let mut declared = check();
     declared.cache_inputs = Some(vec!["src/**".into()]);
-    let provenance = measured_provenance(root, &declared, &["src/**".to_owned()]).unwrap();
+    let provenance = measured_provenance(root, &declared, &["src/**".to_owned()], false).unwrap();
     assert_eq!(provenance.tool, SOURCE_REVISION);
     assert_eq!(
         provenance.commands,
         crate::narrowing::commands_digest(&declared).unwrap()
     );
     let head = commit(root, None, &env).unwrap();
-    assert_eq!(provenance.layout, layout_of(root, &head).unwrap());
+    assert_eq!(provenance.layout, layout_of(root, &head, false).unwrap());
     // The printed line, put on the check, narrows the key (once the tool is a released ccid).
     let mut released = provenance.clone();
     released.tool = "a".repeat(40);
@@ -1508,6 +1508,62 @@ fn record_for(prepared: &Prepared) -> Record {
             of,
         }),
     }
+}
+
+/// A check that lists the root and stats README.md without opening it (as `ccid measure-inputs`
+/// leaves it: README.md is an input, docs/ was only seen by name). A change to docs/ is skipped. A
+/// change to README.md reruns, whether its content changes (a stat sees its size; the content is
+/// keyed) or its kind (a listing and a stat both see it).
+#[test]
+fn a_root_listing_check_skips_listed_only_changes_and_reruns_for_a_stated_file() {
+    let fixture = narrow_fixture("narrow-root-listing");
+    let root = fixture.path();
+    let store = tempfile::tempdir().unwrap();
+    let env = store_environment(store.path());
+    let directory = store.path().join(STORE_DIR);
+    let mut listing = check();
+    listing.cache_inputs = Some(vec![
+        "src/**".into(),
+        "Cargo.toml".into(),
+        ".ci/**".into(),
+        "README.md".into(),
+    ]);
+    let globs = listing.cache_inputs.clone().unwrap();
+    let mut provenance = measured_provenance(root, &listing, &globs, true).unwrap();
+    provenance.tool = "a".repeat(40);
+    assert!(provenance.root_listed);
+    listing.cache_inputs_measured = Some(provenance);
+
+    let first = prepared_for(root, &env, &listing);
+    assert_eq!(first.scope(), "read-set");
+    assert!(first.components.read_set.as_ref().unwrap().root_listed);
+    write_record(&directory, &record_for(&first)).unwrap();
+
+    // Content below a top-level entry the check only saw by name: the same key, a hit.
+    fs::write(root.join("docs/guide.md"), "# guide, revised\n").unwrap();
+    fs::write(root.join("docs/new.md"), "# new\n").unwrap();
+    commit_all(root, "docs only");
+    let docs = prepared_for(root, &env, &listing);
+    assert_eq!(docs.key, first.key, "listed-only content is not an input");
+    assert_eq!(lookup(&docs, &env).status, Status::Hit);
+
+    // The stated file's content: a new key, the check runs.
+    fs::write(root.join("README.md"), "# readme, revised\n").unwrap();
+    commit_all(root, "readme content");
+    let content = prepared_for(root, &env, &listing);
+    assert_eq!(content.scope(), "read-set");
+    assert_ne!(content.key, first.key, "a stated file's content is keyed");
+    assert_eq!(lookup(&content, &env).status, Status::Miss);
+
+    // The stated file's kind: README.md becomes a directory. The listing digest moves, so the
+    // whole tree is the key, and the check runs.
+    fs::remove_file(root.join("README.md")).unwrap();
+    fs::create_dir_all(root.join("README.md")).unwrap();
+    fs::write(root.join("README.md/index.md"), "# readme\n").unwrap();
+    commit_all(root, "readme kind");
+    let kind = prepared_for(root, &env, &listing);
+    assert_eq!(kind.scope(), "tree");
+    assert_eq!(lookup(&kind, &env).status, Status::Miss);
 }
 
 #[test]
@@ -1753,6 +1809,7 @@ fn the_key_schema_and_a_golden_key_are_pinned() {
         inputs: "5".repeat(64),
         layout: "6".repeat(64),
         commands: "7".repeat(64),
+        root_listed: false,
         proof: crate::narrowing::PROOF.to_owned(),
     });
     assert_ne!(narrowed.key_hex().unwrap(), whole.key_hex().unwrap());
@@ -1820,7 +1877,7 @@ fn a_docs_only_commit_skips_a_measured_check_in_a_cached_run_from_its_manifest()
     ]];
     declared.cache_inputs = Some(vec!["src/**".into(), "Cargo.toml".into(), ".ci/**".into()]);
     let globs = declared.cache_inputs.clone().unwrap();
-    let mut provenance = measured_provenance(root, &declared, &globs).unwrap();
+    let mut provenance = measured_provenance(root, &declared, &globs, false).unwrap();
     provenance.tool = "a".repeat(40);
     fs::write(
         root.join(".ci/ccid.toml"),
@@ -2278,7 +2335,7 @@ impl ProofRun {
         declared.commands = vec![vec!["sh".into(), ".ci/check.sh".into()]];
         declared.cache_inputs = Some(vec!["src/**".into(), "Cargo.toml".into(), ".ci/**".into()]);
         let globs = declared.cache_inputs.clone().unwrap();
-        let mut provenance = measured_provenance(root, &declared, &globs).unwrap();
+        let mut provenance = measured_provenance(root, &declared, &globs, false).unwrap();
         provenance.tool = "a".repeat(40);
         fs::write(
             root.join(".ci/ccid.toml"),
@@ -2508,7 +2565,7 @@ fn an_optional_file_the_measurement_probed_for_changes_the_key_when_it_appears()
         "docs/optional.toml/**".into(),
     ]);
     let globs = declared.cache_inputs.clone().unwrap();
-    let mut provenance = measured_provenance(root, &declared, &globs).unwrap();
+    let mut provenance = measured_provenance(root, &declared, &globs, false).unwrap();
     provenance.tool = "a".repeat(40);
     declared.cache_inputs_measured = Some(provenance);
     let absent = prepared_for(root, &env, &declared);
@@ -2868,26 +2925,57 @@ fn a_tracer_that_cannot_run_here_leaves_the_check_to_run_as_usual() {
 
 #[cfg(unix)]
 #[test]
-fn a_check_that_lists_the_repository_root_ends_the_staleness_with_the_whole_tree() {
-    let run = ProofRun::new("stale-whole-tree");
+fn a_check_that_lists_the_repository_root_is_measured_proven_and_bound_to_names_and_kinds() {
+    let run = ProofRun::new("stale-root-listing");
     let runs = go_stale(&run);
     let slot = run.slot();
-    run.tracer("ok", &["src/lib.rs", "LISTROOT"]);
+    run.tracer(
+        "ok",
+        &["src/lib.rs", "Cargo.toml", "docs/guide.md", "LISTROOT"],
+    );
     touch_source(run.root(), 1);
     proof_run(run.root(), &run.env).unwrap();
     assert_eq!(run.traced(), 1);
-    // Nothing narrows: the whole tree is the measured set, and there is nothing left to prove.
-    assert!(slot.marker().is_none());
-    assert!(slot.candidate(&run.env).is_none());
-    let proven = slot.proven(&run.env).expect("the whole-tree set");
-    assert!(proven.cache_inputs.is_empty() && proven.proof.is_none());
-    assert_eq!(run.narrowed().scope(), "tree");
+    // The listing narrows: the candidate keeps what was read and says the root was listed.
+    let candidate = slot.candidate(&run.env).expect("the measured set");
+    assert!(candidate.measured.root_listed);
+    assert!(candidate.cache_inputs.contains(&"src/**".to_owned()));
+    assert!(candidate.cache_inputs.contains(&"docs/**".to_owned()));
+    assert!(!candidate
+        .cache_inputs
+        .iter()
+        .any(|glob| glob.starts_with("README")));
 
-    // From here on a miss is one plain run: no proof, no trace.
+    // The next miss proves it like any other set, and the key binds the names with their kinds.
     touch_source(run.root(), 2);
     proof_run(run.root(), &run.env).unwrap();
     assert_eq!(run.runs(), runs + 2);
-    assert_eq!(run.traced(), 1);
+    assert!(slot.marker().is_none());
+    let proven = slot.proven(&run.env).expect("the proven set");
+    assert!(proven.measured.root_listed && proven.proof.is_some());
+    let narrowed = run.narrowed();
+    assert_eq!(narrowed.scope(), "read-set");
+    assert!(narrowed.components.read_set.as_ref().unwrap().root_listed);
+
+    // A content change outside the read-set keeps the key; a top-level file that becomes a
+    // directory of the same name (same names, another kind) keys the whole tree.
+    let before = narrowed.key.clone();
+    fs::write(run.root().join("README.md"), "# readme, revised\n").unwrap();
+    commit_all(run.root(), "readme");
+    assert_eq!(
+        run.narrowed().key,
+        before,
+        "a listed-only file's content is not an input"
+    );
+    fs::remove_file(run.root().join("README.md")).unwrap();
+    fs::create_dir_all(run.root().join("README.md")).unwrap();
+    fs::write(run.root().join("README.md/index.md"), "# readme\n").unwrap();
+    commit_all(run.root(), "readme becomes a directory");
+    assert_eq!(
+        run.narrowed().scope(),
+        "tree",
+        "a kind the listing showed changed"
+    );
 }
 
 #[cfg(unix)]
@@ -2901,7 +2989,7 @@ fn a_candidate_that_does_not_narrow_this_tree_is_dropped_and_measured_again() {
     let bogus = slot
         .record(
             vec!["src/**".into(), "Cargo.toml".into(), ".ci/**".into()],
-            "0".repeat(64),
+            ("0".repeat(64), false),
             &marker.base,
             &marker.since,
             3,
@@ -2967,7 +3055,7 @@ fn a_stored_set_applies_only_while_the_manifest_is_the_measurement_it_replaced()
         ".ci/**".into(),
     ]);
     let globs = remeasured.cache_inputs.clone().unwrap();
-    let mut provenance = measured_provenance(run.root(), &remeasured, &globs).unwrap();
+    let mut provenance = measured_provenance(run.root(), &remeasured, &globs, false).unwrap();
     provenance.tool = "b".repeat(40);
     remeasured.cache_inputs_measured = Some(provenance.clone());
     let manifest = prepared_for(run.root(), &run.env, &remeasured);
@@ -3054,7 +3142,7 @@ fn a_new_staleness_drops_the_candidate_measured_for_the_old_one() {
     let candidate = slot
         .record(
             vec!["src/**".into(), "Cargo.toml".into(), ".ci/**".into()],
-            run.narrowed().layout(),
+            (run.narrowed().layout(false), false),
             &marker.base,
             &marker.since,
             3,

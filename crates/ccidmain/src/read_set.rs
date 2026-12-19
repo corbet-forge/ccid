@@ -17,8 +17,11 @@
 //! 3. **Generalise.** Each observation becomes the top-level entry it lies under (`--depth 1`): a
 //!    file at the top is itself, anything below a directory is `<dir>/**`, an absent top-level name
 //!    is both. New files in a directory the check already reads are therefore covered. Listing the
-//!    repository root itself means every top-level entry matters: no narrowing then. `.ci/**`
-//!    (ccid's own inputs, the check shell) is always included.
+//!    repository root shows the top-level names and their kinds, not any content: the measurement
+//!    then says so (`root_listed`), and the key binds every top-level name with its kind, so a name
+//!    or kind that changes keys the whole tree. Every entry the check stats, probes, opens or
+//!    reads after listing is observed on its own and becomes an input. `.ci/**` (ccid's own
+//!    inputs, the check shell) is always included.
 //! 4. **Verify.** The check runs again in a copy that holds only the matching files. If it fails
 //!    there, the trace missed something (a read by a daemon outside the traced tree, for instance)
 //!    and the measurement is refused (exit 1).
@@ -408,11 +411,11 @@ pub(crate) fn check_observations(
 
 /// What a check's inputs generalise to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Inputs {
-    /// The check enumerates the repository root: every top-level entry matters.
-    Everything,
+pub(crate) struct Inputs {
     /// Git glob pathspecs, sorted.
-    Globs(BTreeSet<String>),
+    pub globs: BTreeSet<String>,
+    /// The check listed the repository root: its key must bind the top-level names and kinds.
+    pub root_listed: bool,
 }
 
 /// A literal path component as a git glob (metacharacters escaped).
@@ -440,6 +443,7 @@ pub(crate) fn generalise(
 ) -> Result<Inputs> {
     let depth = depth.max(1);
     let mut globs = BTreeSet::from([".ci/**".to_owned()]);
+    let mut root_listed = false;
     let mut directories = BTreeSet::new();
     let mut files: BTreeMap<String, BTreeSet<Seen>> = BTreeMap::new();
     for (path, seen) in observations {
@@ -451,9 +455,10 @@ pub(crate) fn generalise(
             .map(|component| component.as_os_str().to_string_lossy().into_owned())
             .collect();
         let Some(first) = components.first() else {
-            // Listing the root itself: every top-level entry is an input.
+            // Listing the root itself: names and kinds, bound by the key's layout (`root_listed`).
+            // Opening, stat'ing or changing into the root says nothing about its entries.
             if *seen == Seen::Listed {
-                return Ok(Inputs::Everything);
+                root_listed = true;
             }
             continue;
         };
@@ -488,7 +493,7 @@ pub(crate) fn generalise(
     for directory in directories {
         globs.insert(format!("{directory}/**"));
     }
-    Ok(Inputs::Globs(globs))
+    Ok(Inputs { globs, root_listed })
 }
 
 #[cfg(unix)]
@@ -498,7 +503,7 @@ pub(crate) use run::{trace_check, tracer_works, Trace, Traced, CACHES};
 
 #[cfg(unix)]
 mod run {
-    use super::{check_observations, events, generalise, Inputs, MARKER};
+    use super::{check_observations, events, generalise, MARKER};
     use crate::{failure, Environment, Result};
     use serde_json::json;
     use std::{
@@ -558,11 +563,12 @@ mod run {
         Failed(ExitStatus),
         /// The check passed but none of its processes could be traced.
         Unmeasured(String),
-        /// The check passed: what it touched, as `cache_inputs` globs. `globs` is empty when the
-        /// check lists the repository root (every top-level entry matters: no narrowing).
+        /// The check passed: what it touched, as `cache_inputs` globs, and whether it listed the
+        /// repository root (then the key binds the top-level names with their kinds).
         Measured {
             observations: usize,
             globs: Vec<String>,
+            root_listed: bool,
         },
     }
 
@@ -663,21 +669,21 @@ mod run {
         }
         let mut roots = vec![request.root.to_path_buf()];
         roots.extend(stages.iter().cloned());
-        let globs: Vec<String> = match generalise(&observations, &roots, request.depth)? {
-            Inputs::Everything => Vec::new(),
-            Inputs::Globs(globs) => globs
-                .into_iter()
-                .filter(|glob| {
-                    !request
-                        .outputs
-                        .iter()
-                        .any(|output| glob.as_str() == output || *glob == format!("{output}/**"))
-                })
-                .collect(),
-        };
+        let inputs = generalise(&observations, &roots, request.depth)?;
+        let globs: Vec<String> = inputs
+            .globs
+            .into_iter()
+            .filter(|glob| {
+                !request
+                    .outputs
+                    .iter()
+                    .any(|output| glob.as_str() == output || *glob == format!("{output}/**"))
+            })
+            .collect();
         Ok(Traced::Measured {
             observations: observations.len(),
             globs,
+            root_listed: inputs.root_listed,
         })
     }
 
@@ -797,7 +803,7 @@ mod run {
             outputs: &outputs,
             scratch: scratch.path(),
         })?;
-        let (observations, globs) = match traced {
+        let (observations, globs, root_listed) = match traced {
             Traced::Failed(status) => {
                 println!(
                     "{}",
@@ -809,7 +815,8 @@ mod run {
             Traced::Measured {
                 observations,
                 globs,
-            } => (observations, globs),
+                root_listed,
+            } => (observations, globs, root_listed),
         };
         let mut verified = None;
         let mut copied = None;
@@ -832,7 +839,10 @@ mod run {
             None
         } else {
             Some(crate::cached_verdict::measured_provenance(
-                &root, declared, &globs,
+                &root,
+                declared,
+                &globs,
+                root_listed,
             )?)
         };
         let line = json!({
@@ -845,15 +855,16 @@ mod run {
             "stripped_files": copied,
             "verified": verified,
             "manifest": match &measured {
-                None => "the check lists the repository root: keep the whole tree (no cache_inputs)".to_owned(),
+                None => "nothing to narrow: keep the whole tree (no cache_inputs)".to_owned(),
                 Some(measured) => format!(
-                    "cache_inputs = {}\ncache_inputs_measured = {{ tool = {}, commands = {}, inputs = {}, layout = {}, date = {} }}",
+                    "cache_inputs = {}\ncache_inputs_measured = {{ tool = {}, commands = {}, inputs = {}, layout = {}, date = {}{} }}",
                     serde_json::to_string(&globs)?,
                     serde_json::to_string(&measured.tool)?,
                     serde_json::to_string(&measured.commands)?,
                     serde_json::to_string(&measured.inputs)?,
                     serde_json::to_string(&measured.layout)?,
                     serde_json::to_string(&measured.date)?,
+                    if measured.root_listed { ", root_listed = true" } else { "" },
                 ),
             },
         });

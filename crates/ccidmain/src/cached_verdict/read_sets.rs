@@ -59,7 +59,7 @@ pub(crate) struct SetRecord {
     pub slot: String,
     pub check: String,
     pub repository: String,
-    /// The `cache_inputs` list; empty when the check lists the repository root (nothing narrows).
+    /// The `cache_inputs` list; empty when nothing narrows.
     pub cache_inputs: Vec<String>,
     /// What `ccid measure-inputs` would print: the same provenance a manifest carries.
     pub measured: Measured,
@@ -470,8 +470,8 @@ impl Slot {
         Ok(())
     }
 
-    /// The traced check lists the repository root: no read-set narrows it, and nothing is left to
-    /// prove. The whole tree is the measured set, which ends the staleness.
+    /// The traced run measured no read-set: nothing narrows it, and nothing is left to prove. The
+    /// whole tree is the measured set, which ends the staleness.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn store_whole_tree(&self, record: &SetRecord) -> Result<()> {
         self.locked(|| {
@@ -483,7 +483,7 @@ impl Slot {
             "event": "read-set-measure",
             "check": self.check,
             "status": "whole-tree",
-            "reason": "the check lists the repository root: nothing narrows",
+            "reason": "the measured read-set is empty: nothing narrows",
             "observations": record.observations,
             "commit": record.commit,
             "cleared": true,
@@ -501,7 +501,8 @@ impl Slot {
     pub(crate) fn record(
         &self,
         globs: Vec<String>,
-        layout: String,
+        // The layout digest, and whether the traced run listed the repository root (which digest it is).
+        (layout, root_listed): (String, bool),
         base: &str,
         commit: &str,
         observations: usize,
@@ -520,6 +521,7 @@ impl Slot {
                 inputs,
                 layout,
                 date: narrowing::today(),
+                root_listed,
             },
             base: base.to_owned(),
             commit: commit.to_owned(),

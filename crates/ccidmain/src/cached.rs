@@ -916,11 +916,12 @@ fn measure_whole_tree(
         Ok(Traced::Measured {
             observations,
             globs,
+            root_listed,
         }) => {
             let stored = slot
                 .record(
                     globs.clone(),
-                    entry.layout(),
+                    (entry.layout(root_listed), root_listed),
                     &marker.base,
                     &entry.commit,
                     observations,

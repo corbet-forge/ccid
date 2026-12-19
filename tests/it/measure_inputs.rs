@@ -112,15 +112,60 @@ fn measure_inputs_keeps_what_the_check_touched_and_verifies_it() {
     assert_eq!(measured["date"].as_str().map(str::len), Some(10), "{text}");
 }
 
+/// A check that lists the repository root narrows: the listing shows names and kinds (bound by the
+/// key), and only what the check stats, probes or reads after it is an input. Every runtime lists
+/// a directory with the same syscall (`getdents64`); the ones on PATH are measured here.
 #[test]
 #[ignore]
-fn measure_inputs_keeps_the_whole_tree_for_a_check_that_lists_the_root() {
-    let temp = fixture("ls . >/dev/null");
-    let (code, line, text) = measure(&temp);
-    assert_eq!(code, Some(0), "{text}");
-    assert_eq!(line["narrowed"], false, "{text}");
-    assert!(line["cache_inputs"].is_null(), "{text}");
-    assert!(line["cache_inputs_measured"].is_null(), "{text}");
+fn measure_inputs_narrows_a_check_that_lists_the_root() {
+    let mut listers = vec![(
+        "sh",
+        "ls . >/dev/null && test -e README.md && cat src/a.txt >/dev/null".to_owned(),
+    )];
+    let on_path = |program: &str| {
+        std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+    };
+    if on_path("node") {
+        listers.push((
+            "node",
+            r#"node -e "const fs=require('fs'); fs.readdirSync('.'); fs.statSync('README.md'); fs.readFileSync('src/a.txt')""#.to_owned(),
+        ));
+    }
+    if on_path("deno") {
+        listers.push((
+            "deno",
+            r#"deno eval --quiet "for (const _ of Deno.readDirSync('.')) {} Deno.statSync('README.md'); Deno.readTextFileSync('src/a.txt')""#.to_owned(),
+        ));
+    }
+    for (runtime, check) in listers {
+        let temp = fixture(&check);
+        let (code, line, text) = measure(&temp);
+        assert_eq!(code, Some(0), "{runtime}: {text}");
+        assert_eq!(line["narrowed"], true, "{runtime}: {text}");
+        assert_eq!(line["verified"], true, "{runtime}: {text}");
+        assert_eq!(
+            line["cache_inputs_measured"]["root_listed"], true,
+            "{runtime}: {text}"
+        );
+        let inputs: Vec<&str> = line["cache_inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|glob| glob.as_str())
+            .collect();
+        // Stat'ed (README.md) and read (src/) entries are inputs; docs/ and inputs/ were only seen
+        // by name in the listing.
+        for kept in [".ci/**", "README.md", "src/**"] {
+            assert!(inputs.contains(&kept), "{runtime}: {kept} in {inputs:?}");
+        }
+        for listed_only in ["docs/**", "inputs/**"] {
+            assert!(
+                !inputs.contains(&listed_only),
+                "{runtime}: {listed_only} in {inputs:?}"
+            );
+        }
+    }
 }
 
 #[test]

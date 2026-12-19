@@ -27,8 +27,12 @@ ccid measure-inputs --check verify [--repo .] [--depth 1] [--strace strace] [--n
 4. **Generalisation** (`--depth 1`): each observation becomes the top-level entry it lies under. A
    top-level file is itself, anything below a directory is `<dir>/**` (so a new file in a directory
    the check already reads is covered), and a top-level name looked for and not found is both
-   `<name>` and `<name>/**`. A check that lists the repository root depends on every top-level entry:
-   then there is no narrowing. `.ci/**` is always included.
+   `<name>` and `<name>/**`. A check that lists the repository root (a package manager looking for
+   its workspaces does) sees every top-level name and its kind, but no content: the provenance then
+   carries `root_listed = true`, and its `layout` binds every top-level name together with its kind
+   (directory, file, executable, link, submodule), so a name or kind that changes keys the whole
+   tree. What the check stats, probes, opens or reads after the listing is observed on its own and
+   is an input like any other read. `.ci/**` is always included.
 5. **Verification.** The check runs again in a copy of the checkout that holds only the files the
    globs select (git's own pathspec matcher, the one the key uses). A failure there means the trace
    missed something (for example a read by a daemon that was already running) and the result is

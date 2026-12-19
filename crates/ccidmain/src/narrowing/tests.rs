@@ -28,7 +28,14 @@ fn measured_for(check: &Check, paths: &[&str]) -> Measured {
         inputs: inputs_digest(check.cache_inputs.as_deref().unwrap_or_default()).unwrap(),
         layout: layout_digest(paths.iter().copied()),
         date: "2026-11-13".into(),
+        root_listed: false,
     }
+}
+
+/// The tests below name paths only: every entry a regular file (a path with entries below it is
+/// a directory in the listing digest whatever its mode).
+fn decide(check: &Check, paths: &[&str]) -> Scope {
+    super::decide(check, paths, &vec!["100644"; paths.len()])
 }
 
 fn measured_check() -> Check {
@@ -354,4 +361,81 @@ fn glob_characters_in_a_path_do_not_widen_the_selection() {
         Scope::Tree { reason } => panic!("{reason:?}"),
     };
     assert_eq!(files, [".ci/ccid.toml", "src/a[1].rs", "src/b.rs"]);
+}
+
+/// A measurement that listed the root binds the top-level names with their kinds: the same names
+/// with one kind changed keys the whole tree, and the flag cannot be flipped by hand.
+#[test]
+fn a_root_listing_binds_names_and_kinds_and_its_flag_cannot_be_flipped() {
+    let modes = |paths: &[&str]| vec!["100644"; paths.len()];
+    let mut check = check();
+    let mut listed = measured_for(&check, PATHS);
+    listed.layout = layout_for(true, PATHS, &modes(PATHS));
+    listed.root_listed = true;
+    check.cache_inputs_measured = Some(listed.clone());
+    match super::decide(&check, PATHS, &modes(PATHS)) {
+        Scope::ReadSet { key, .. } => assert!(key.root_listed),
+        Scope::Tree { reason } => panic!("{reason:?}"),
+    }
+    // README.md, outside the read-set, becomes executable, a link, then a directory.
+    for (mode, extra) in [
+        ("100755", None),
+        ("120000", None),
+        ("100644", Some("README.md/x")),
+    ] {
+        let mut paths = PATHS.to_vec();
+        let mut kinds = modes(PATHS);
+        let readme = paths.iter().position(|p| *p == "README.md").unwrap();
+        if let Some(below) = extra {
+            paths[readme] = below;
+        } else {
+            kinds[readme] = mode;
+        }
+        let scope = super::decide(&check, &paths, &kinds);
+        assert!(
+            reason(&scope).contains("their kinds differ"),
+            "{mode} {extra:?}: {:?}",
+            reason(&scope)
+        );
+    }
+    // A new or removed top-level name keys the whole tree too.
+    let mut paths = PATHS.to_vec();
+    paths.push("zzz.txt");
+    assert!(matches!(
+        super::decide(&check, &paths, &modes(&paths)),
+        Scope::Tree { .. }
+    ));
+    // Removing the flag by hand: `layout` no longer equals the names-only digest.
+    let mut unflagged = listed.clone();
+    unflagged.root_listed = false;
+    check.cache_inputs_measured = Some(unflagged);
+    assert!(matches!(
+        super::decide(&check, PATHS, &modes(PATHS)),
+        Scope::Tree { .. }
+    ));
+    // Adding it by hand to a names-only measurement: likewise.
+    let mut flagged = measured_for(&check, PATHS);
+    flagged.root_listed = true;
+    check.cache_inputs_measured = Some(flagged);
+    assert!(matches!(
+        super::decide(&check, PATHS, &modes(PATHS)),
+        Scope::Tree { .. }
+    ));
+}
+
+#[test]
+fn the_listing_digest_knows_directories_in_any_order_and_never_equals_a_layout() {
+    let a = listing_digest([("docs/a.md", "100644"), ("docs", "100644"), ("x", "100644")]);
+    let b = listing_digest([("docs", "100644"), ("docs/a.md", "100644"), ("x", "100644")]);
+    assert_eq!(a, b);
+    assert_ne!(
+        listing_digest([("x", "100644")]),
+        listing_digest([("x", "120000")])
+    );
+    assert_ne!(listing_digest([("x", "100644")]), layout_digest(["x"]));
+    // Tool state is no listing input, as it is no layout input.
+    assert_eq!(
+        listing_digest([("x", "100644"), ("target/debug/a", "100644")]),
+        listing_digest([("x", "100644")])
+    );
 }

@@ -127,8 +127,9 @@ everything its verdict key says except the tree: see [a refusal ends with its de
    the tracer missed a read it cannot see, so measuring it again would only repeat itself, and
    neither a proof nor a trace is attempted for that read-set again; a person measures the check
    with `ccid measure-inputs`, whose new `inputs` digest ends the refusal. A traced check that
-   lists the repository root has no narrower read-set: the whole tree is stored as its measured
-   set, which ends the staleness.
+   lists the repository root narrows like any other; its set says `root_listed`, and its key binds
+   the top-level names with their kinds (see `measure-inputs.md`). A traced run whose set is empty
+   stores the whole tree as its measured set, which ends the staleness.
 5. **Lookup.** A key's read-set is the newest proven set in the store for the check's definition,
    else the manifest's own. A stored set applies only while the manifest still carries the
    measurement it descends from (`base`), only to a check that declares both `cache_inputs` and

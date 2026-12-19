@@ -4,10 +4,7 @@ const REPO: &str = "/work/repo";
 const TARGET: &str = "/cache/targets/repo-1";
 
 fn globs(inputs: &Inputs) -> Vec<&str> {
-    match inputs {
-        Inputs::Everything => panic!("not narrowed"),
-        Inputs::Globs(globs) => globs.iter().map(String::as_str).collect(),
-    }
+    inputs.globs.iter().map(String::as_str).collect()
 }
 
 /// The shapes strace 7 prints with `-ff -y -v`, as seen in a captured trace.
@@ -113,15 +110,30 @@ fn the_cwd_of_a_child_comes_from_its_parent_at_the_clone() {
 }
 
 #[test]
-fn listing_the_root_keeps_the_whole_tree() {
+fn listing_the_root_binds_names_and_kinds_and_keeps_only_what_was_touched() {
     let roots = vec![PathBuf::from(REPO)];
+    // A package manager lists the root, stats a manifest, probes for a config it does not find and
+    // reads a workspace; the other top-level entries it only saw by name.
     let observations = vec![
-        (PathBuf::from(format!("{REPO}/src/lib.rs")), Seen::Present),
         (PathBuf::from(REPO), Seen::Listed),
+        (PathBuf::from(format!("{REPO}/package.json")), Seen::Present),
+        (PathBuf::from(format!("{REPO}/.postcssrc")), Seen::Absent),
+        (
+            PathBuf::from(format!("{REPO}/ui/package.json")),
+            Seen::Present,
+        ),
     ];
+    let inputs = generalise(&observations, &roots, 1).unwrap();
+    assert!(inputs.root_listed);
     assert_eq!(
-        generalise(&observations, &roots, 1).unwrap(),
-        Inputs::Everything
+        globs(&inputs),
+        [
+            ".ci/**",
+            ".postcssrc",
+            ".postcssrc/**",
+            "package.json",
+            "ui/**"
+        ]
     );
     // Changing into the root, or stat'ing it, is not a listing.
     let observations = vec![
@@ -129,9 +141,37 @@ fn listing_the_root_keeps_the_whole_tree() {
         (PathBuf::from(REPO), Seen::Present),
         (PathBuf::from(format!("{REPO}/src/lib.rs")), Seen::Present),
     ];
+    let inputs = generalise(&observations, &roots, 1).unwrap();
+    assert!(!inputs.root_listed);
+    assert_eq!(globs(&inputs), [".ci/**", "src/**"]);
+}
+
+/// Every syscall of the traced set that names a path is an observation of that path: a stat,
+/// statx, access or readlink of a file the check never opens makes the file an input (its content
+/// is then keyed, which covers its size; git carries no mtime, so no check can rely on one).
+#[test]
+fn a_stat_access_or_readlink_without_an_open_is_an_input() {
+    let text = format!(
+        r#"getdents64(3<{REPO}>, [{{d_ino=1, d_off=1, d_reclen=24, d_type=DT_REG, d_name="a.txt"}}], 32768) = 72
+newfstatat(AT_FDCWD<{REPO}>, "a.txt", {{st_mode=S_IFREG|0644, st_size=2, ...}}, AT_SYMLINK_NOFOLLOW) = 0
+statx(AT_FDCWD<{REPO}>, "b.txt", AT_STATX_SYNC_AS_STAT, STATX_ALL, {{stx_mask=STATX_ALL, stx_mode=S_IFREG|0644, ...}}) = 0
+access("{REPO}/c.txt", R_OK) = 0
+readlinkat(AT_FDCWD<{REPO}>, "d.txt", "target", 4095) = 6
+faccessat2(AT_FDCWD<{REPO}>, "e.txt", F_OK, AT_EACCESS) = -1 ENOENT (No such file or directory)
+"#
+    );
+    let seen: Vec<(PathBuf, Seen)> = events(&text)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Path(path, seen) => Some((path, seen)),
+            _ => None,
+        })
+        .collect();
+    let inputs = generalise(&seen, &[PathBuf::from(REPO)], 1).unwrap();
+    assert!(inputs.root_listed);
     assert_eq!(
-        globs(&generalise(&observations, &roots, 1).unwrap()),
-        [".ci/**", "src/**"]
+        globs(&inputs),
+        [".ci/**", "a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "e.txt/**"]
     );
 }
 

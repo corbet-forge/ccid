@@ -213,10 +213,17 @@ pub struct Measured {
     /// SHA-256 of the `cache_inputs` list the measurement produced (see [`inputs_digest`]), so a
     /// list edited by hand after the measurement is not taken for the measured one.
     pub inputs: String,
-    /// SHA-256 of the tree's top-level entry names as measured (see [`layout_digest`]).
+    /// SHA-256 of the tree's top-level entry names as measured (see [`layout_digest`]); for a check
+    /// that listed the repository root, of the names with their kinds (see `root_listed`).
     pub layout: String,
     /// The day of the measurement, `YYYY-MM-DD` (UTC). Provenance for a reader; it never expires.
     pub date: String,
+    /// The check listed the repository root. A listing shows the top-level names and their kinds
+    /// (directory, file, link), never a file's content, so it narrows: `layout` then binds every
+    /// top-level name together with its kind, and any change to either keys the whole tree.
+    /// Flipping this by hand changes which digest `layout` must equal, so it keys the whole tree too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root_listed: bool,
 }
 
 pub fn is_hex(value: &str, length: usize) -> bool {
