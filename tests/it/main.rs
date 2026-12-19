@@ -87,22 +87,41 @@ fn private_heavy_lock() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("ccid-it-{}.heavy-eval.lock", std::process::id()))
 }
 
+/// What a job hands the checks it runs, which no child of a test may inherit: the job's real target directory and its
+/// held lock (a child `ccid check` would build in, and write to, the job's own cache), and the moon task's cache-child
+/// state (2026-12-19: a test's `ccid check` ran in the runner's shared target; later runs there failed).
+const JOB_ROUTING: [&str; 6] = [
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "CCID_TARGET_LOCK_HELD",
+    "CCID_CACHE_CHILD",
+    "CCID_RECEIPT",
+    "CCID_TOOL_IDENTITY",
+];
+
 /// `std::process::Command` that starts with `CCID_PLACEMENT_FILE` set to [`PLACEMENT_FIXTURE`] (on the child
 /// only, never in this process, so parallel tests cannot race). A test that needs another placement, or none,
 /// still says so with `.env(..)` or `.env_remove(..)` after `new`.
-/// It also removes the machine's admission gates and gives the child a private heavy-eval lock.
+/// It also removes the machine's admission gates and the job's routing ([`JOB_ROUTING`]) and gives the child a private
+/// heavy-eval lock; a test that needs its own target still sets `CARGO_TARGET_DIR` after `new`.
 pub(crate) struct Command(std::process::Command);
 
 impl Command {
     pub(crate) fn new(program: impl AsRef<std::ffi::OsStr>) -> Self {
         let mut command = std::process::Command::new(program);
-        command.env("CCID_PLACEMENT_FILE", PLACEMENT_FIXTURE);
-        for name in MACHINE_ADMISSION {
-            command.env_remove(name);
-        }
-        command.env("CCID_HEAVY_LOCK", private_heavy_lock());
+        isolate(&mut command);
         Self(command)
     }
+}
+
+/// What [`Command::new`] gives every child: the placement fixture, no machine admission gates, a private heavy-eval
+/// lock, and none of the job's routing: a child derives its own target directory, as it does outside a job.
+fn isolate(command: &mut std::process::Command) {
+    command.env("CCID_PLACEMENT_FILE", PLACEMENT_FIXTURE);
+    for name in MACHINE_ADMISSION.iter().chain(&JOB_ROUTING) {
+        command.env_remove(name);
+    }
+    command.env("CCID_HEAVY_LOCK", private_heavy_lock());
 }
 
 impl std::ops::Deref for Command {
@@ -168,5 +187,33 @@ fn test_processes_never_inherit_the_machine_admission_or_heavy_lock() {
     assert_eq!(
         envs.get(std::ffi::OsStr::new("CCID_HEAVY_LOCK")),
         Some(&Some(private_heavy_lock().as_os_str()))
+    );
+}
+
+/// No child of a test sees the job's target or cache-child state, whatever the job exported.
+#[cfg(unix)]
+#[test]
+fn a_test_child_never_builds_in_the_jobs_target() {
+    let mut command = std::process::Command::new("sh");
+    command.args([
+        "-c",
+        "printf '%s|%s|%s|%s|%s|%s' \"${CARGO_TARGET_DIR-unset}\" \"${CARGO_BUILD_TARGET_DIR-unset}\" \"${CCID_TARGET_LOCK_HELD-unset}\" \"${CCID_CACHE_CHILD-unset}\" \"${CCID_RECEIPT-unset}\" \"${CCID_TOOL_IDENTITY-unset}\"",
+    ]);
+    // The job's values, as a runner's `test` check hands them to cargo test (set on this child only: no race).
+    for (name, value) in [
+        ("CARGO_TARGET_DIR", "/job/target"),
+        ("CARGO_BUILD_TARGET_DIR", "/job/target"),
+        ("CCID_TARGET_LOCK_HELD", "/job/target"),
+        ("CCID_CACHE_CHILD", "1"),
+        ("CCID_RECEIPT", ".ccid/results/test.jsonl"),
+        ("CCID_TOOL_IDENTITY", "x"),
+    ] {
+        command.env(name, value);
+    }
+    isolate(&mut command);
+    let output = command.output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "unset|unset|unset|unset|unset|unset"
     );
 }
