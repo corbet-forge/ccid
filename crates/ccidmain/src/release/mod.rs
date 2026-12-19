@@ -20,6 +20,7 @@
 //! The version is read from the repository's version file, the platform set follows from it
 //! ([`version`]), and nothing else is a knob. See `docs/release.md`.
 
+pub mod convert;
 pub mod draft;
 pub mod flow;
 pub mod forge;
@@ -727,6 +728,20 @@ pub enum Command {
         #[arg(long)]
         commit: Option<String>,
     },
+    /// Write `.ci/release.toml` for cidr's release flow from `[release]` (F14: the migration; a check
+    /// is kept as `ccid check --check <name>`).
+    Convert {
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        /// `[<program>/]<platform>=<template>`, once per platform (repeatable).
+        #[arg(long)]
+        artifact: Vec<String>,
+        /// Write `<repo>/.ci/release.toml` instead of printing it (refuses an existing file).
+        #[arg(long)]
+        write: bool,
+    },
 }
 
 /// Run one `ccid release` command; the exit code.
@@ -742,7 +757,10 @@ pub fn run(command: &Command) -> Result<std::process::ExitCode> {
         | Command::Discard { repo, .. } => {
             crate::contributed::refuse_working_copy("release", repo)?
         }
-        Command::Version { .. } | Command::Platforms { .. } | Command::Sums { .. } => {}
+        Command::Version { .. }
+        | Command::Platforms { .. }
+        | Command::Sums { .. }
+        | Command::Convert { .. } => {}
     }
     match command {
         Command::Version { repo } => flow::describe_version(repo, false),
@@ -764,6 +782,12 @@ pub fn run(command: &Command) -> Result<std::process::ExitCode> {
         Command::Sums { dir } => flow::sums(dir),
         Command::Promote { repo } => flow::promote(repo),
         Command::Discard { repo, commit } => flow::discard(repo, commit.as_deref()),
+        Command::Convert {
+            repo,
+            name,
+            artifact,
+            write,
+        } => convert::run(repo, name.as_deref(), artifact, *write),
     }
 }
 
