@@ -29,7 +29,7 @@ sha2 = "0.10"
 tar = "0.4"
 toml = "0.8"
 regex = "1"
-base64 = "0.22"
+base64 = "0.23"
 url = "2"
 tempfile = "3"
 
