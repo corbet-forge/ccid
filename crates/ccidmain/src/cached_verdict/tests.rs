@@ -3310,3 +3310,64 @@ fn a_cargo_check_on_the_runners_keys_the_compiler_behind_a_launcher() {
     let error = tools_of(&env).unwrap_err().to_string();
     assert_eq!(error, "Verdict key cannot resolve tool \"missing-cc\"");
 }
+
+/// `trusted` admits an earlier release's records only to the `default` release it was derived for.
+#[test]
+fn a_trusted_earlier_release_is_admitted_only_by_the_default_release() {
+    let entry = |c: char, r: char| ChannelEntry {
+        revision: r.to_string().repeat(40),
+        sha256: c.to_string().repeat(64),
+    };
+    let tool = |c: char, r: char| Tool {
+        sha256: c.to_string().repeat(64),
+        source_revision: r.to_string().repeat(40),
+    };
+    let channel = Channel {
+        default: entry('a', '1'),
+        classes: [("canary".to_owned(), entry('b', '2'))].into(),
+        trusted: vec![entry('c', '3')],
+        trusted_for: Some("1".repeat(40)),
+    };
+    // The current releases admit each other, whoever reads.
+    assert!(channel_admits(&channel, &tool('a', '1'), || None));
+    assert!(channel_admits(&channel, &tool('b', '2'), || None));
+    // The trusted earlier release: for the default binary only.
+    assert!(channel_admits(&channel, &tool('c', '3'), || Some(tool(
+        'a', '1'
+    ))));
+    assert!(!channel_admits(&channel, &tool('c', '3'), || Some(tool(
+        'b', '2'
+    ))));
+    assert!(!channel_admits(&channel, &tool('c', '3'), || None));
+    // The same digest under another revision is another binary; a release not listed is refused.
+    assert!(!channel_admits(&channel, &tool('c', '4'), || Some(tool(
+        'a', '1'
+    ))));
+    assert!(!channel_admits(&channel, &tool('d', '3'), || Some(tool(
+        'a', '1'
+    ))));
+    // A list derived for another default (a bump that kept the old list), or one that names none, admits nothing.
+    for trusted_for in [Some("9".repeat(40)), None] {
+        let stale = Channel {
+            default: entry('a', '1'),
+            classes: BTreeMap::new(),
+            trusted: vec![entry('c', '3')],
+            trusted_for,
+        };
+        assert!(!channel_admits(&stale, &tool('c', '3'), || Some(tool(
+            'a', '1'
+        ))));
+        assert!(channel_admits(&stale, &tool('a', '1'), || None));
+    }
+    // Without the list (an older channel file) nothing earlier is admitted.
+    let bare: Channel = serde_json::from_str(&format!(
+        r#"{{"default":{{"revision":"{}","sha256":"{}"}}}}"#,
+        "1".repeat(40),
+        "a".repeat(64)
+    ))
+    .unwrap();
+    assert!(bare.trusted.is_empty());
+    assert!(!channel_admits(&bare, &tool('c', '3'), || Some(tool(
+        'a', '1'
+    ))));
+}

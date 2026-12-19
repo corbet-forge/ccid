@@ -2086,6 +2086,38 @@ struct Channel {
     default: ChannelEntry,
     #[serde(default)]
     classes: BTreeMap<String, ChannelEntry>,
+    /// Earlier releases whose verdicts the `default` release still accepts. Derived at the channel commit, never typed: a
+    /// release is listed when `VERDICT_EPOCH` is the same and the source that decides a verdict (`verdict_sources.toml`)
+    /// is unchanged between it and `default` (the channel test recomputes the list).
+    #[serde(default)]
+    trusted: Vec<ChannelEntry>,
+    /// The `default` revision `trusted` was derived for. A list is applied only while it still names that revision: a bump
+    /// of `default` that kept an old list admits nothing from it.
+    #[serde(default)]
+    trusted_for: Option<String>,
+}
+
+/// Whether `entry` names the binary `tool`. A binary built outside CI carries "unversioned"; its digest is still the identity.
+fn names(entry: &ChannelEntry, tool: &Tool) -> bool {
+    is_hex(&entry.sha256, 64)
+        && is_hex(&entry.revision, 40)
+        && entry.sha256 == tool.sha256
+        && (!is_hex(&tool.source_revision, 40) || entry.revision == tool.source_revision)
+}
+
+/// Whether the channel admits a record `producer` made: any release the channel names now, or a `trusted` earlier release
+/// when the list was derived for the channel's `default` (`trusted_for`) and the binary reading the record (`own`) is that
+/// release. A canary class reads only the current releases.
+fn channel_admits(channel: &Channel, producer: &Tool, own: impl FnOnce() -> Option<Tool>) -> bool {
+    if std::iter::once(&channel.default)
+        .chain(channel.classes.values())
+        .any(|entry| names(entry, producer))
+    {
+        return true;
+    }
+    channel.trusted_for.as_deref() == Some(channel.default.revision.as_str())
+        && channel.trusted.iter().any(|entry| names(entry, producer))
+        && own().is_some_and(|own| names(&channel.default, &own))
 }
 
 /// The channel file is a runner fact (`CCID_CHANNEL_FILE`), never a repository fact. Without it
@@ -2102,19 +2134,7 @@ fn channel_accepts(tool: &Tool, environment: &Environment) -> std::result::Resul
         let bytes = fs::read(path).map_err(|_| "channel file is unreadable".to_owned())?;
         let channel: Channel = serde_json::from_slice(&bytes)
             .map_err(|_| "channel file is not valid JSON".to_owned())?;
-        let mut entries = vec![&channel.default];
-        entries.extend(channel.classes.values());
-        for entry in entries {
-            if !is_hex(&entry.sha256, 64) || !is_hex(&entry.revision, 40) {
-                continue;
-            }
-            if entry.sha256 != tool.sha256 {
-                continue;
-            }
-            // A binary built outside CI carries "unversioned"; its digest is still the identity.
-            if is_hex(&tool.source_revision, 40) && entry.revision != tool.source_revision {
-                continue;
-            }
+        if channel_admits(&channel, tool, || own_tool().ok()) {
             return Ok(());
         }
         return Err("the producing ccid binary is not on the release channel".to_owned());

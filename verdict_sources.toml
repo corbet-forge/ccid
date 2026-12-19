@@ -1,0 +1,42 @@
+# The source that decides a cached verdict: what a check is keyed by, which inputs it reads (measurement and
+# narrowing), how it runs and what counts as a pass, and cmnp's key code at the pinned revision. Named once, here.
+#
+# channel.json `trusted` is derived from this file and never typed: an earlier release stays trusted by the `default`
+# release when VERDICT_EPOCH is the same and none of these files changed between the two revisions. The channel test
+# recomputes the list (`CCID_BLESS_CHANNEL_TRUST=1` writes it; `CCID_CMNP_REPO` names a cmnp clone when the pin moved).
+
+# A directory counts with every file under it, so a new submodule is a source without anyone adding it.
+ccid = [
+  "Cargo.lock",
+  "crates/ccidmain/src/cached_verdict.rs",
+  "crates/ccidmain/src/cached_verdict/",
+  "crates/ccidmain/src/cached.rs",
+  "crates/ccidmain/src/cached_outputs.rs",
+  "crates/ccidmain/src/narrowing.rs",
+  "crates/ccidmain/src/read_set.rs",
+  "crates/ccidmain/src/checks.rs",
+  "crates/ccidmain/src/lib.rs",
+  "crates/ccidl/src/lib.rs",
+  "crates/ccidl/src/runner.rs",
+  "crates/ccidl/src/windows.rs",
+  "crates/ccidb/src/cache.rs",
+  "crates/ccidb/src/compile_cache.rs",
+  "crates/ccidb/src/check_shell.rs",
+  "crates/ccidb/src/runtime.rs",
+  "crates/ccidb/src/runtime/",
+  "crates/ccidt/src/lib.rs",
+  "crates/ccidt/src/float.rs",
+  "crates/ccidt/src/float/",
+]
+
+cmnp = [
+  "src/",
+]
+
+# A change to a file above (or under a directory above) that leaves every key and every verdict as it was, stated per commit and file; the reviewer
+# reads exactly that. Without an entry a change counts, and every earlier release recomputes once (the safe default).
+#
+# [[unchanged]]
+# commit = "<40 hex, in ccid or in cmnp>"
+# file = "<a file path, listed above or under a directory above>"
+# why = "<why no key and no verdict changes>"

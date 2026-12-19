@@ -297,8 +297,10 @@ A lookup is a **hit** only when all of this holds:
    computed now — never a partial match;
 2. `result` is `success`;
 3. the producing binary is on the release channel: `CCID_CHANNEL_FILE` names its
-   `revision` + `sha256` (any class), or, when no channel file is provisioned, CI accepts only the
-   binary it is running — the workflow verified that binary against the channel before exec;
+   `revision` + `sha256` (any class), or names it in `trusted`, `trusted_for` is the channel's `default`
+   revision and the reading binary is that `default` release (see [Trusted earlier releases](#trusted-earlier-releases)); when no channel file
+   is provisioned, CI accepts only the binary it is running — the workflow verified that binary
+   against the channel before exec;
 4. when the check declares `cache_outputs`, every declared output is present in the content store
    and restores byte-for-byte into its declared path (see [Outputs](#outputs)). A pass whose
    outputs cannot be restored is a **miss**, never a hit with missing artefacts.
@@ -306,6 +308,22 @@ A lookup is a **hit** only when all of this holds:
 A lane accepts a fully matching record from the channel release it fetched. Anything else is a
 **miss** (recompute) or **invalid** (a tampered/foreign record; never a pass). The store alone
 never decides what a channel runs.
+
+## Trusted earlier releases
+
+A channel bump would otherwise make every check of every repository recompute once, though most bumps change nothing a
+verdict depends on. The channel's `trusted` member lists the earlier releases whose records the `default` release still
+accepts. It is **derived, never typed**: an earlier release from the channel's `previous` list is in it when
+`VERDICT_EPOCH` is the same and none of the files `verdict_sources.toml` names (the verdict key, input measurement and
+narrowing, what a check sees and restores, how it runs and exits, the lock that pins the measuring crates, and cmnp's
+source at the pinned revisions; a directory there counts with every file under it) changed between its revision and
+`default`'s. `trusted_for` names the `default` revision the list was derived for: a binary applies the list only while
+the two are equal, so a bump that kept an old list admits nothing from it, and the channel test checks the pair even in a
+shallow checkout. A change that leaves every key and verdict as it was can be stated there per commit and file
+(`[[unchanged]]`, with the reason the reviewer reads); without it the change counts and the earlier release recomputes.
+The channel test recomputes the list from the checkout's history and fails on a difference
+(`CCID_BLESS_CHANNEL_TRUST=1` writes it; `CCID_CMNP_REPO` names a cmnp clone when the pin moved); a shallow checkout
+cannot decide and skips. A canary class reads only the releases the channel names now.
 
 ## Resolution before keying
 
