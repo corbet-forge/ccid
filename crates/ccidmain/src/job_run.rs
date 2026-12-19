@@ -1280,15 +1280,45 @@ fn artifacts_failure_reason(statuses: &serde_json::Value) -> Option<String> {
     })
 }
 
+/// How the folded job's command ended.
+#[derive(Debug, Clone, Copy)]
+enum CommandEnd {
+    /// The command exited normally with this code.
+    Code(i32),
+    /// The command was killed by this signal.
+    Signal(i32),
+}
+
 /// The result of a job that ran its own command and then the folded `portable-paths` check: the command's own failure wins; in `enforce` mode a failing check fails a job that passed; `report`
-/// never fails it.
-fn folded_exit_code(command_code: i32, mode: &str, check_ok: bool) -> i32 {
-    if command_code != 0 {
-        command_code
-    } else if mode == "enforce" && !check_ok {
-        1
-    } else {
-        0
+/// never fails it. A death by signal now gives `128 + signal` (the shell convention) instead of the silent `1`
+/// it gave before, and every non-zero code comes with the reason to print, so no non-zero exit is silent.
+fn folded_exit(
+    job: &str,
+    command: CommandEnd,
+    mode: &str,
+    check_ok: bool,
+) -> (i32, Option<String>) {
+    match command {
+        CommandEnd::Code(code) if code != 0 => (
+            code,
+            Some(format!(
+                "ccid job-run: the command of job {job} exited with code {code}"
+            )),
+        ),
+        CommandEnd::Signal(signal) => (
+            128 + signal,
+            Some(format!(
+                "ccid job-run: the command of job {job} was killed by signal {signal}"
+            )),
+        ),
+        CommandEnd::Code(_) if mode == "enforce" && !check_ok => (
+            1,
+            Some(
+                "ccid job-run: the job's command passed; the portable-paths check failed in enforce mode"
+                    .to_owned(),
+            ),
+        ),
+        _ => (0, None),
     }
 }
 
@@ -1608,8 +1638,15 @@ fn execute_job(
         // The standard `portable-paths` check runs INSIDE this job, after its own command (one checkout, one slot): the command is not exec'd but run to its end, then the check, in this binary.
         // The job's result is the command's; in `enforce` mode a failing check fails a job that passed. Report mode never fails the job.
         let status = command.status();
-        let command_code = match &status {
-            Ok(status) => status.code().unwrap_or(1),
+        let command_end = match &status {
+            Ok(status) => match status.code() {
+                Some(code) => CommandEnd::Code(code),
+                #[cfg(unix)]
+                None => std::os::unix::process::ExitStatusExt::signal(status)
+                    .map_or(CommandEnd::Code(1), CommandEnd::Signal),
+                #[cfg(not(unix))]
+                None => CommandEnd::Code(1),
+            },
             Err(error) => {
                 eprintln!("ccid job-run: cannot start the job command: {error}");
                 drop(runtime);
@@ -1625,7 +1662,10 @@ fn execute_job(
             eprintln!("portable-paths: not run or failed (report mode never fails the job)");
         }
         drop(runtime);
-        let code = folded_exit_code(command_code, mode, check_ok);
+        let (code, reason) = folded_exit(&options.job, command_end, mode, check_ok);
+        if let Some(reason) = reason {
+            eprintln!("{reason}");
+        }
         return Ok(ExitCode::from(
             u8::try_from(code.clamp(0, 255)).unwrap_or(1),
         ));
@@ -2382,20 +2422,60 @@ mod tests {
 
     #[test]
     fn a_folded_portable_paths_check_never_hides_the_command_and_fails_only_in_enforce_mode() {
-        assert_eq!(folded_exit_code(0, "report", true), 0);
-        assert_eq!(
-            folded_exit_code(0, "report", false),
-            0,
-            "report mode never fails the job"
-        );
-        assert_eq!(folded_exit_code(0, "enforce", false), 1);
-        assert_eq!(folded_exit_code(0, "enforce", true), 0);
-        assert_eq!(
-            folded_exit_code(2, "report", true),
-            2,
-            "the job's own failure is the result"
-        );
-        assert_eq!(folded_exit_code(2, "enforce", false), 2);
+        let job = "verify";
+        let cases: &[(CommandEnd, &str, bool, i32, Option<&str>)] = &[
+            (CommandEnd::Code(0), "report", true, 0, None),
+            // report mode never fails the job
+            (CommandEnd::Code(0), "report", false, 0, None),
+            (
+                CommandEnd::Code(0),
+                "enforce",
+                false,
+                1,
+                Some(
+                    "ccid job-run: the job's command passed; the portable-paths check failed in enforce mode",
+                ),
+            ),
+            (CommandEnd::Code(0), "enforce", true, 0, None),
+            // the job's own failure is the result
+            (
+                CommandEnd::Code(2),
+                "report",
+                true,
+                2,
+                Some("ccid job-run: the command of job verify exited with code 2"),
+            ),
+            (
+                CommandEnd::Code(2),
+                "enforce",
+                false,
+                2,
+                Some("ccid job-run: the command of job verify exited with code 2"),
+            ),
+            (
+                CommandEnd::Signal(9),
+                "report",
+                true,
+                137,
+                Some("ccid job-run: the command of job verify was killed by signal 9"),
+            ),
+            (
+                CommandEnd::Signal(9),
+                "enforce",
+                false,
+                137,
+                Some("ccid job-run: the command of job verify was killed by signal 9"),
+            ),
+        ];
+        for (command, mode, check_ok, code, reason) in cases {
+            let (got_code, got_reason) = folded_exit(job, *command, mode, *check_ok);
+            assert_eq!(got_code, *code, "{command:?} in {mode} mode");
+            assert_eq!(got_reason.as_deref(), *reason, "{command:?} in {mode} mode");
+            assert!(
+                got_code == 0 || got_reason.is_some(),
+                "every non-zero code comes with a reason: {command:?} in {mode} mode"
+            );
+        }
     }
 
     #[test]
