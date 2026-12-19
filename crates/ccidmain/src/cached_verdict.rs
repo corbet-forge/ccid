@@ -2444,7 +2444,11 @@ pub fn plan_bypass(
             format!("check kind {:?} is not cacheable", check.kind)
         });
     }
-    cmnp::volatile_reason(cmnp_check, root).map(|reason| format!("observes live state: {reason}"))
+    // cmnp's rule, not its scan alone: `cache_pure = true` overrides a command the purity scan reads
+    // as network or clock use (the `cache_pure = false` arm is refused above).
+    cmnp_check
+        .uncached_reason(root)
+        .map(|reason| format!("observes live state: {reason}"))
 }
 
 pub(crate) mod read_sets;

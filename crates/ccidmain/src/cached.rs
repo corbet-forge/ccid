@@ -269,7 +269,8 @@ pub(crate) fn run_cached_with_environment(
         return Ok(());
     }
     // A check that declares an opt-out, or that the purity scan finds reading run metadata or
-    // live state, has no content key by construction: it always runs uncached.
+    // live state (unless it declares cache_pure = true), has no content key by construction: it
+    // always runs uncached.
     let verdict_names: Vec<String> = selected
         .iter()
         .filter(|name| {

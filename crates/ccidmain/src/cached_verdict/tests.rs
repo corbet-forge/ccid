@@ -838,6 +838,14 @@ fn a_plan_reports_bypass_reasons_without_running_anything() {
     volatile.commands = vec![vec!["bash".into(), ".ci/volatile.sh".into()]];
     let reason = plan_bypass(&volatile, &crate::cached::executor_check(&volatile), root).unwrap();
     assert!(reason.contains("curl"), "{reason}");
+    // A check that declares itself pure is keyed although the scan reads its script as network use:
+    // the declaration is the check owner's override, as in cmnp's own result cache.
+    let mut declared = volatile.clone();
+    declared.cache_pure = Some(true);
+    assert!(
+        plan_bypass(&declared, &crate::cached::executor_check(&declared), root).is_none(),
+        "cache_pure = true overrides the purity scan"
+    );
     // A plain deterministic check has no bypass reason.
     assert!(plan_bypass(&check(), &crate::cached::executor_check(&check()), root).is_none());
 }
