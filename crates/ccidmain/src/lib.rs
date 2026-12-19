@@ -742,7 +742,12 @@ fn run_checks_inner(
                 .remove(std::ffi::OsStr::new(fleet::FLEET_KEYED_ENV));
         }
         // The standard portable-paths check starts this very binary: its path is the one thing the check cannot know.
-        if name == portable_paths::CHECK {
+        // A check that a release runs (cidr's transition names, F14) gets it too, as ccid's own release flow gave it.
+        if name == portable_paths::CHECK
+            || runner
+                .environment
+                .contains_key(std::ffi::OsStr::new("CCID_RELEASE_DIR"))
+        {
             if let Ok(exe) = std::env::current_exe() {
                 set(&mut runner.environment, "CCID_BIN", exe.as_os_str());
             }

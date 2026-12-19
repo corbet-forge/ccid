@@ -1722,3 +1722,32 @@ fn a_converted_release_renders_the_release_workflow() {
     assert!(job(&workflow, "build").contains("release build --repo . --program 'prog'"));
     assert!(job(&workflow, "leg-windows").contains("runs-on: windows"));
 }
+
+#[test]
+fn a_check_run_by_a_release_gets_this_binary_as_ccid_bin() {
+    // Under cidr a release runs `ccid check --check <name>`; ccid-era scripts call "$CCID_BIN" as the old flow set it.
+    let manifest = format!(
+        "{MANIFEST}\n[checks.show-bin]\nkind = \"commands\"\ncache = false\n\
+         commands = [[\"sh\", \"-c\", \"printf '%s' \\\"$CCID_BIN\\\" > \\\"$OUT\\\"\"]]\n"
+    );
+    let root = repository(&manifest, &[]);
+    let run = |release_dir: Option<&Path>| {
+        let out = root.path().join("bin.txt");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+        command
+            .args(["check", "--repo", ".", "--check", "show-bin"])
+            .current_dir(root.path())
+            .env("OUT", &out)
+            .env_remove("CCID_BIN")
+            .env_remove("CCID_RELEASE_DIR");
+        if let Some(dir) = release_dir {
+            command.env("CCID_RELEASE_DIR", dir);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        fs::read_to_string(out).unwrap()
+    };
+    assert_eq!(run(None), "", "an ordinary check is not given CCID_BIN");
+    let given = run(Some(root.path()));
+    assert!(given.ends_with("ccid"), "{given:?}");
+}
