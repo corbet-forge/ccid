@@ -1,0 +1,11 @@
+{
+  "native": {
+    "schema": 1,
+    "source": {"origin": "https://forge.example", "token_env": "FIXTURE_TOKEN"},
+    "repositories": [],
+    "contributed": [
+      {"name": "fixture-contributed", "upstream": "https://upstream.example/someone/fixture-contributed",
+       "forks": ["https://forge.example/me/fixture-contributed"]}
+    ]
+  }
+}

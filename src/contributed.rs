@@ -313,11 +313,19 @@ fn refusal(operation: &str, project: &Project) -> Box<dyn std::error::Error + Se
 /// Refuse `operation` when the working copy at `repo` is a contributed project. Does nothing on a host without a
 /// placement copy.
 pub fn refuse_working_copy(operation: &str, repo: &Path) -> Result<()> {
-    let environment: Environment = std::env::vars_os().collect();
-    let Some(catalog) = Catalog::load(&environment)? else {
+    refuse_working_copy_in(operation, repo, &std::env::vars_os().collect())
+}
+
+/// [`refuse_working_copy`] against an explicit environment (the process environment, in production).
+pub(crate) fn refuse_working_copy_in(
+    operation: &str,
+    repo: &Path,
+    environment: &Environment,
+) -> Result<()> {
+    let Some(catalog) = Catalog::load(environment)? else {
         return Ok(());
     };
-    match catalog.classify_working_copy(repo, &environment)? {
+    match catalog.classify_working_copy(repo, environment)? {
         Some(project) => Err(refusal(operation, project)),
         None => Ok(()),
     }
@@ -349,8 +357,16 @@ pub fn refuse_url(operation: &str, url: &str) -> Result<()> {
 
 /// Refuse `operation` when `owner/name` on OUR forge is a contributed project.
 pub fn refuse_forge_path(operation: &str, path: &str) -> Result<()> {
-    let environment: Environment = std::env::vars_os().collect();
-    let Some(catalog) = Catalog::load(&environment)? else {
+    refuse_forge_path_in(operation, path, &std::env::vars_os().collect())
+}
+
+/// [`refuse_forge_path`] against an explicit environment (the process environment, in production).
+pub(crate) fn refuse_forge_path_in(
+    operation: &str,
+    path: &str,
+    environment: &Environment,
+) -> Result<()> {
+    let Some(catalog) = Catalog::load(environment)? else {
         return Ok(());
     };
     match catalog.classify_forge_path(path) {
@@ -745,3 +761,19 @@ pub fn run(action: &Action) -> Result<u8> {
 
 #[cfg(test)]
 mod tests;
+
+/// The environment a unit test hands to the `_in` entry points: only the placement copy committed under
+/// `src/contributed/fixtures/`, whatever the machine's own `CCID_PLACEMENT_FILE` or home directory holds.
+#[cfg(test)]
+pub(crate) fn fixture_environment() -> Environment {
+    let mut environment = Environment::default();
+    environment.insert(
+        PLACEMENT_FILE_ENV.into(),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/contributed/fixtures/placement.json"
+        )
+        .into(),
+    );
+    environment
+}

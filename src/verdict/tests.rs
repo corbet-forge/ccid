@@ -75,6 +75,12 @@ impl Reporter {
     }
 }
 
+/// [`run`] with only the committed placement fixture in its environment: the machine's own placement copy
+/// (`CCID_PLACEMENT_FILE`, a link into the home directory) is never read.
+fn run_fixture(options: &Options) -> Result<()> {
+    run_in(options, &crate::contributed::fixture_environment())
+}
+
 fn gating(names: &[&str]) -> Vec<String> {
     names.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -127,7 +133,7 @@ fn the_verdict_needs_every_gating_job_and_fails_on_any_failure() {
 fn a_lone_gating_job_posts_its_own_context_and_the_verdict() {
     let status = reporter(0);
     let state = tempfile::tempdir().unwrap();
-    run(&status.options(Some(state.path()), "verify", "verify", State::Success)).unwrap();
+    run_fixture(&status.options(Some(state.path()), "verify", "verify", State::Success)).unwrap();
     assert_eq!(
         status.calls(),
         vec![
@@ -141,8 +147,8 @@ fn a_lone_gating_job_posts_its_own_context_and_the_verdict() {
 fn a_failed_side_job_never_touches_the_verdict() {
     let status = reporter(0);
     let state = tempfile::tempdir().unwrap();
-    run(&status.options(Some(state.path()), "verify", "verify", State::Success)).unwrap();
-    run(&status.options(Some(state.path()), "release", "verify", State::Failure)).unwrap();
+    run_fixture(&status.options(Some(state.path()), "verify", "verify", State::Success)).unwrap();
+    run_fixture(&status.options(Some(state.path()), "release", "verify", State::Failure)).unwrap();
     let calls = status.calls();
     assert!(calls
         .iter()
@@ -157,7 +163,7 @@ fn a_failed_side_job_never_touches_the_verdict() {
     assert_eq!(status.last_verdict().as_deref(), Some("success"));
     // Without any gating declaration the commit has no verdict at all.
     let bare = reporter(0);
-    run(&bare.options(Some(state.path()), "verify", "", State::Success)).unwrap();
+    run_fixture(&bare.options(Some(state.path()), "verify", "", State::Success)).unwrap();
     assert_eq!(bare.calls().len(), 1);
 }
 
@@ -166,7 +172,7 @@ fn jobs_in_separate_pipelines_share_one_verdict() {
     let status = reporter(0);
     let state = tempfile::tempdir().unwrap();
     let step = |job: &str, state_value: State| {
-        run(&status.options(Some(state.path()), job, "verify,lint", state_value)).unwrap();
+        run_fixture(&status.options(Some(state.path()), job, "verify,lint", state_value)).unwrap();
         status.last_verdict().unwrap()
     };
     assert_eq!(step("verify", State::Pending), "pending");
@@ -189,24 +195,25 @@ fn jobs_in_separate_pipelines_share_one_verdict() {
 fn records_are_separate_per_commit_and_repository() {
     let status = reporter(0);
     let state = tempfile::tempdir().unwrap();
-    run(&status.options(Some(state.path()), "verify", "verify,lint", State::Success)).unwrap();
+    run_fixture(&status.options(Some(state.path()), "verify", "verify,lint", State::Success))
+        .unwrap();
     let mut other_commit =
         status.options(Some(state.path()), "lint", "verify,lint", State::Success);
     other_commit.commit = "f".repeat(40);
-    run(&other_commit).unwrap();
+    run_fixture(&other_commit).unwrap();
     assert_eq!(status.last_verdict().as_deref(), Some("pending"));
     let mut other_repo = status.options(Some(state.path()), "lint", "verify,lint", State::Success);
     other_repo.repo = Some("owner/another".into());
-    run(&other_repo).unwrap();
+    run_fixture(&other_repo).unwrap();
     assert_eq!(status.last_verdict().as_deref(), Some("pending"));
 }
 
 #[test]
 fn without_a_shared_record_only_a_lone_gating_job_can_decide() {
     let status = reporter(0);
-    run(&status.options(None, "verify", "verify", State::Failure)).unwrap();
+    run_fixture(&status.options(None, "verify", "verify", State::Failure)).unwrap();
     assert_eq!(status.last_verdict().as_deref(), Some("failure"));
-    run(&status.options(None, "verify", "verify,lint", State::Success)).unwrap();
+    run_fixture(&status.options(None, "verify", "verify,lint", State::Success)).unwrap();
     assert_eq!(status.last_verdict().as_deref(), Some("pending"));
     let mut anonymous = status.options(
         Some(tempfile::tempdir().unwrap().path()),
@@ -215,7 +222,7 @@ fn without_a_shared_record_only_a_lone_gating_job_can_decide() {
         State::Success,
     );
     anonymous.repo = None;
-    run(&anonymous).unwrap();
+    run_fixture(&anonymous).unwrap();
     assert_eq!(status.last_verdict().as_deref(), Some("success"));
 }
 
@@ -224,7 +231,7 @@ fn a_tampered_reporter_posts_nothing() {
     let status = reporter(0);
     let mut options = status.options(None, "verify", "verify", State::Success);
     options.binary_sha256 = "0".repeat(64);
-    assert!(run(&options).is_err());
+    assert!(run_fixture(&options).is_err());
     assert!(status.calls().is_empty());
 }
 
@@ -232,7 +239,10 @@ fn a_tampered_reporter_posts_nothing() {
 fn reporter_failures_surface_and_stop_the_verdict() {
     let status = reporter(3);
     let state = tempfile::tempdir().unwrap();
-    assert!(run(&status.options(Some(state.path()), "verify", "verify", State::Success)).is_err());
+    assert!(
+        run_fixture(&status.options(Some(state.path()), "verify", "verify", State::Success))
+            .is_err()
+    );
     assert_eq!(
         status.calls().len(),
         1,
@@ -247,7 +257,7 @@ fn malformed_input_is_rejected_before_any_post() {
         let mut options = status.options(None, job, gating, State::Success);
         options.commit = commit.into();
         options.url = url.into();
-        run(&options).is_err()
+        run_fixture(&options).is_err()
     };
     assert!(good("abc", "verify", "verify", "https://x.invalid"));
     assert!(good(
@@ -322,7 +332,7 @@ fn a_green_job_ends_with_a_success_verdict_and_a_red_one_with_failure() {
             .unwrap();
         assert_eq!(options.gating, "verify");
         assert_eq!(options.repo.as_deref(), Some("owner/project"));
-        run(&options).unwrap();
+        run_fixture(&options).unwrap();
         let calls = status.calls();
         assert!(calls[0].contains("--name ccid/verify"), "{calls:?}");
         assert!(
@@ -360,6 +370,6 @@ fn the_terminal_report_needs_its_whole_environment() {
     let options = terminal_options(COMMIT, "release", State::Success, &lookup)
         .unwrap()
         .unwrap();
-    run(&options).unwrap();
+    run_fixture(&options).unwrap();
     assert_eq!(status.last_verdict(), None);
 }

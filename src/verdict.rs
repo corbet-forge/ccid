@@ -204,9 +204,14 @@ fn post(options: &Options, name: &str, state: State) -> Result<()> {
 
 /// Report one job and, when it gates landing, the commit's aggregated verdict.
 pub fn run(options: &Options) -> Result<()> {
+    run_in(options, &std::env::vars_os().collect())
+}
+
+/// [`run`] against an explicit environment (the process environment, in production).
+pub(crate) fn run_in(options: &Options, environment: &crate::Environment) -> Result<()> {
     // R11: we report no verdict for a contributed project's commits.
     if let Some(repo) = options.repo.as_deref() {
-        crate::contributed::refuse_forge_path("verdict", repo)?;
+        crate::contributed::refuse_forge_path_in("verdict", repo, environment)?;
     }
     if !exact_commit(&options.commit) {
         return Err(failure("Commit must be an exact 40-hex Git SHA"));

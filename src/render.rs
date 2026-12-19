@@ -564,8 +564,18 @@ fn write_text_file(repo: &Path, relative: &Path, text: &str) -> Result<()> {
 
 /// Render repository jobs, or check byte-for-byte drift without modifying files.
 pub fn render(repo: &Path, manifest: &Path, check: bool) -> Result<Report> {
+    render_in(repo, manifest, check, &std::env::vars_os().collect())
+}
+
+/// [`render`] against an explicit environment (the process environment, in production).
+pub(crate) fn render_in(
+    repo: &Path,
+    manifest: &Path,
+    check: bool,
+    environment: &crate::Environment,
+) -> Result<Report> {
     // R11: nothing of ours enters a contributed project's repository, whatever its manifest says.
-    crate::contributed::refuse_working_copy("render", repo)?;
+    crate::contributed::refuse_working_copy_in("render", repo, environment)?;
     // execute-job reads this exact path from its verified source archive.
     if manifest != Path::new(".ci/ccid.toml") {
         return Err(failure("Job adapters require .ci/ccid.toml"));
@@ -1324,6 +1334,7 @@ fn obsolete(repo: &Path, outputs: &BTreeMap<PathBuf, String>) -> Result<Vec<Path
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contributed::fixture_environment;
 
     // Declared template transitions: a render from a declared previous body
     // passes `--check` and moves at the next render; nothing else does.
@@ -1373,7 +1384,12 @@ mod tests {
     }
 
     fn check(root: &Path) -> Result<Report> {
-        render(root, Path::new(".ci/ccid.toml"), true)
+        render_in(
+            root,
+            Path::new(".ci/ccid.toml"),
+            true,
+            &fixture_environment(),
+        )
     }
 
     /// The files of `root` rendered from `templates`.
@@ -1495,7 +1511,13 @@ mod tests {
                     fs::write(&path, old).unwrap();
                 }
                 // The next render writes the current body; then nothing is transitional.
-                render(root.path(), Path::new(".ci/ccid.toml"), false).unwrap();
+                render_in(
+                    root.path(),
+                    Path::new(".ci/ccid.toml"),
+                    false,
+                    &fixture_environment(),
+                )
+                .unwrap();
                 for relative in &changed {
                     assert_eq!(
                         fs::read_to_string(root.path().join(relative)).unwrap(),
@@ -1554,7 +1576,13 @@ mod tests {
     #[test]
     fn a_current_render_reports_no_transition() {
         for (name, root) in transition_fixtures() {
-            render(root.path(), Path::new(".ci/ccid.toml"), false).unwrap();
+            render_in(
+                root.path(),
+                Path::new(".ci/ccid.toml"),
+                false,
+                &fixture_environment(),
+            )
+            .unwrap();
             let report = check(root.path()).unwrap();
             assert!(report.transitional.is_empty(), "{name}");
             assert!(!serde_json::to_string(&report)
