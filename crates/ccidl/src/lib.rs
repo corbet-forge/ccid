@@ -70,6 +70,8 @@ pub type Environment = BTreeMap<OsString, OsString>;
 
 pub mod fleet;
 pub mod runner;
+#[doc(hidden)]
+pub mod testkit;
 #[cfg(all(windows, feature = "windows-experimental"))]
 pub mod windows;
 

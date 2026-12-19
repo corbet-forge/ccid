@@ -170,7 +170,6 @@ fn verified_binary(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     const OWN: &str = "a37dbc78f57ea1088588d0fcd35e7b333b2c2fe2";
     const OLD: &str = "0a46dc33f98a6820b789586ed7b5f2eff8db9aa2";
@@ -181,8 +180,7 @@ mod tests {
         let tool = dir.path().join("ccid").join(OLD).join(&triple);
         fs::create_dir_all(&tool).unwrap();
         let binary = tool.join("ccid");
-        fs::write(&binary, script).unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        ccidl::testkit::write_program(&binary, script);
         let sha = sha256_file(&binary).unwrap();
         let sha = if tamper { "0".repeat(64) } else { sha };
         let channel = serde_json::json!({

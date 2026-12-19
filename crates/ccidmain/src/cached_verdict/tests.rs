@@ -236,12 +236,7 @@ fn every_key_component_changes_the_key_and_none_is_provenance() {
     // A tool's SEMANTIC release is part of the key; its installed bytes are not.
     let tools = tempfile::tempdir().unwrap();
     let script = tools.path().join("sh");
-    fs::write(&script, "#!/bin/sh\necho 'sh 9.9 (fixture one)'\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    ccidl::testkit::write_program(&script, "#!/bin/sh\necho 'sh 9.9 (fixture one)'\n");
     let mut with_tool = env.clone();
     with_tool.insert(
         "PATH".into(),
@@ -254,14 +249,13 @@ fn every_key_component_changes_the_key_and_none_is_provenance() {
     let semantic_one = prepared(root, &with_tool, "verify").key;
     assert_ne!(semantic_one, key);
     // Same release installed differently (different bytes, same version output) keys the same.
-    fs::write(
+    ccidl::testkit::write_program(
         &script,
         "#!/bin/sh\n# a different install of the same release\necho 'sh 9.9 (fixture one)'\n",
-    )
-    .unwrap();
+    );
     assert_eq!(prepared(root, &with_tool, "verify").key, semantic_one);
     // A different release changes the key even when the file is otherwise identical.
-    fs::write(&script, "#!/bin/sh\necho 'sh 10.0 (fixture two)'\n").unwrap();
+    ccidl::testkit::write_program(&script, "#!/bin/sh\necho 'sh 10.0 (fixture two)'\n");
     assert_ne!(prepared(root, &with_tool, "verify").key, semantic_one);
 }
 
@@ -934,12 +928,7 @@ fn host_profile(directory: &Path, marker: &str, rustc_release: &str) {
     fs::create_dir_all(directory).unwrap();
     let write = |name: &str, body: String| {
         let path = directory.join(name);
-        fs::write(&path, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        ccidl::testkit::write_program(&path, body);
     };
     write(
         "sh",
@@ -1017,33 +1006,17 @@ fn rustup_never_enters_the_key() {
     let tools = tempfile::tempdir().unwrap();
     let nightly = tools.path().join("nightly-rustc");
     let write_nightly = |release: &str| {
-        fs::write(
-            &nightly,
-            format!(
-                "#!/bin/sh\ncat <<'EOF'\nrustc 1.99.0-nightly ({release} 2026-01-01)\nbinary: rustc\ncommit-hash: {}\ncommit-date: 2026-01-01\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.0-nightly\nLLVM version: 21.1.8\nEOF\n",
-                "b".repeat(40)
-            ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&nightly, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let body = format!(
+            "#!/bin/sh\ncat <<'EOF'\nrustc 1.99.0-nightly ({release} 2026-01-01)\nbinary: rustc\ncommit-hash: {}\ncommit-date: 2026-01-01\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.0-nightly\nLLVM version: 21.1.8\nEOF\n",
+            "b".repeat(40)
+        );
+        ccidl::testkit::write_program(&nightly, body);
     };
     write_nightly("one");
     let with_rustup = |directory: &Path, marker: &str| {
         let rustup = directory.join("rustup");
-        fs::write(
-            &rustup,
-            format!("#!/bin/sh\n# {marker}\necho '{}'\n", nightly.display()),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&rustup, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let body = format!("#!/bin/sh\n# {marker}\necho '{}'\n", nightly.display());
+        ccidl::testkit::write_program(&rustup, body);
         let mut env = environment();
         env.insert(
             "PATH".into(),
@@ -1207,40 +1180,16 @@ fn the_release_channel_with_fleet_data_still_names_its_releases() {
 
 /// A poppler-style tool: it answers `-v` and fails `--version` (and with no arguments).
 fn poppler_tool(directory: &Path, release: &str) {
-    fs::write(
-        directory.join("poppler-tool"),
-        format!(
-            "#!/bin/sh\nif [ \"$1\" = '-v' ]; then echo 'poppler-tool version {release} (fixture)'; exit 0; fi\necho 'usage: poppler-tool [-v]' >&2\nexit 1\n"
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            directory.join("poppler-tool"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-    }
+    let body = format!(
+        "#!/bin/sh\nif [ \"$1\" = '-v' ]; then echo 'poppler-tool version {release} (fixture)'; exit 0; fi\necho 'usage: poppler-tool [-v]' >&2\nexit 1\n"
+    );
+    ccidl::testkit::write_program(&directory.join("poppler-tool"), body);
 }
 
 /// A tool that answers both `--version` and `-v`, with different text each.
 fn both_tool(directory: &Path) {
-    fs::write(
-        directory.join("both-tool"),
-        "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo 'both-tool version 1.0 (long)'; exit 0; fi\nif [ \"$1\" = '-v' ]; then echo 'both-tool v1.0 (short)'; exit 0; fi\nexit 1\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            directory.join("both-tool"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-    }
+    let body = "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo 'both-tool version 1.0 (long)'; exit 0; fi\nif [ \"$1\" = '-v' ]; then echo 'both-tool v1.0 (short)'; exit 0; fi\nexit 1\n";
+    ccidl::testkit::write_program(&directory.join("both-tool"), body);
 }
 
 fn tool_path_env(env: &Environment, directory: &Path) -> Environment {
@@ -1323,20 +1272,8 @@ fn the_declared_cache_tools_argv_is_the_version_query_with_a_dash_v_fallback() {
 
 /// A tool whose `-v` exits 0 without printing anything (and which fails `--version`).
 fn silent_tool(directory: &Path) {
-    fs::write(
-        directory.join("silent-tool"),
-        "#!/bin/sh\nif [ \"$1\" = '-v' ]; then exit 0; fi\necho 'usage: silent-tool [-v]' >&2\nexit 1\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            directory.join("silent-tool"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-    }
+    let body = "#!/bin/sh\nif [ \"$1\" = '-v' ]; then exit 0; fi\necho 'usage: silent-tool [-v]' >&2\nexit 1\n";
+    ccidl::testkit::write_program(&directory.join("silent-tool"), body);
 }
 
 #[test]
@@ -1654,12 +1591,7 @@ fn a_changed_check_toolchain_or_lock_is_never_reused() {
     // A different release of a tool the check uses is a different key, narrowed or not.
     let tools = tempfile::tempdir().unwrap();
     let script = tools.path().join("sh");
-    fs::write(&script, "#!/bin/sh\necho 'sh 9.9 (fixture one)'\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    ccidl::testkit::write_program(&script, "#!/bin/sh\necho 'sh 9.9 (fixture one)'\n");
     let mut with_tool = env.clone();
     with_tool.insert(
         "PATH".into(),
@@ -1670,7 +1602,7 @@ fn a_changed_check_toolchain_or_lock_is_never_reused() {
     let one = prepared_for(root, &with_tool, &narrowed);
     assert_eq!(one.scope(), "read-set");
     assert_ne!(one.key, base.key);
-    fs::write(&script, "#!/bin/sh\necho 'sh 10.0 (fixture two)'\n").unwrap();
+    ccidl::testkit::write_program(&script, "#!/bin/sh\necho 'sh 10.0 (fixture two)'\n");
     assert_ne!(prepared_for(root, &with_tool, &narrowed).key, one.key);
 
     // A lock outside the declared globs is still keyed: no narrow declaration can leave it out.
@@ -2049,8 +1981,7 @@ fn the_proving_copy_keeps_the_read_set_and_fills_every_other_file_with_placehold
     let fixture = narrow_fixture("proof-copy");
     let root = fixture.path();
     let env = environment();
-    fs::write(root.join("docs/run.sh"), "#!/bin/sh\n").unwrap();
-    fs::set_permissions(root.join("docs/run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    ccidl::testkit::write_program(&root.join("docs/run.sh"), "#!/bin/sh\n");
     fs::create_dir_all(root.join("docs/.github")).unwrap();
     fs::write(root.join("docs/.gitignore"), "*.tmp\n").unwrap();
     commit_all(root, "more docs");
@@ -2205,17 +2136,13 @@ fn a_proven_run_that_moved_a_file_outside_the_read_set_stores_nothing() {
 /// check's script, from the working directory the executor chose (the checkout or a proving copy).
 #[cfg(unix)]
 fn stub_ccid(directory: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(directory).unwrap();
     let path = directory.join("ccid");
-    fs::write(
+    ccidl::testkit::write_program(
         &path,
         format!(
             "#!/bin/sh\ncase \"$1\" in\n  source-revision) printf '%s' '{SOURCE_REVISION}' ;;\n  check) exec sh .ci/check.sh ;;\n  *) exit 2 ;;\nesac\n"
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 }
 
 /// A `strace` on PATH for the traced run. It is no tracer: it runs the check's script itself and
@@ -2225,10 +2152,9 @@ fn stub_ccid(directory: &Path) {
 /// `strace-log`. The probe (`... -- true`) succeeds in the `ok` mode and leaves no trace line.
 #[cfg(unix)]
 fn stub_strace(directory: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(directory).unwrap();
     let path = directory.join("strace");
-    fs::write(
+    ccidl::testkit::write_program(
         &path,
         r#"#!/bin/sh
 here=$(dirname "$0")
@@ -2266,9 +2192,7 @@ root=$(pwd)
 } > "$prefix.4242"
 exit $code
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 }
 
 #[cfg(unix)]
@@ -3246,12 +3170,10 @@ fn a_committed_symlink_is_keyed_by_its_target() {
 #[cfg(unix)]
 /// A directory holding fake `cargo`/`rustc` programs that answer `-vV` / `--version` with `text`.
 fn fake_toolchain(directory: &Path, text: &str) {
-    use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(directory).unwrap();
     for name in ["cargo", "rustc"] {
         let path = directory.join(name);
-        fs::write(&path, format!("#!/bin/sh\necho '{name} {text}'\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        ccidl::testkit::write_program(&path, format!("#!/bin/sh\necho '{name} {text}'\n"));
     }
 }
 

@@ -481,28 +481,19 @@ fn a_coverage_toolchain_is_keyed_by_the_nightly_binaries() {
             "a".repeat(40)
         )
     };
-    fs::write(&rustc, rustc_script("one")).unwrap();
-    fs::write(
+    ccidl::testkit::write_program(&rustc, rustc_script("one"));
+    ccidl::testkit::write_program(
         &cargo,
         "#!/bin/sh\necho 'cargo 1.99.0-nightly (one 2026-01-01)'\n",
-    )
-    .unwrap();
-    fs::write(&llvm_cov, "#!/bin/sh\necho 'cargo-llvm-cov 0.8.7'\n").unwrap();
+    );
+    ccidl::testkit::write_program(&llvm_cov, "#!/bin/sh\necho 'cargo-llvm-cov 0.8.7'\n");
     let rustup = tool_dir.join("rustup");
-    fs::write(
+    ccidl::testkit::write_program(
         &rustup,
         format!(
             "#!/bin/sh\n# which --toolchain nightly <program>\ncase \"$4\" in\nrustc) echo {rustc:?} ;;\ncargo) echo {cargo:?} ;;\n*) exit 2 ;;\nesac\n"
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for path in [&rustup, &rustc, &cargo, &llvm_cov] {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
+    );
     let cache = tempfile::tempdir().unwrap();
     let mut env = environment(cache.path());
     env.insert(
@@ -539,7 +530,7 @@ fn a_coverage_toolchain_is_keyed_by_the_nightly_binaries() {
     let first = crate::cached_verdict::prepare(root, "verify", &check, &env, &commit_id, &[])
         .unwrap()
         .key;
-    fs::write(&rustc, rustc_script("two")).unwrap();
+    ccidl::testkit::write_program(&rustc, rustc_script("two"));
     let second = crate::cached_verdict::prepare(root, "verify", &check, &env, &commit_id, &[])
         .unwrap()
         .key;

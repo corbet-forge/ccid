@@ -289,15 +289,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_nested_check_skips_the_enclosing_jobs_compiler_aliases() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let alias = root.path().join("ccid-compiler-AbC123");
         let real = root.path().join("real");
         for directory in [&alias, &real] {
             fs::create_dir(directory).unwrap();
             let tool = directory.join("cc");
-            fs::write(&tool, "#!/bin/sh\n").unwrap();
-            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+            ccidl::testkit::write_program(&tool, "#!/bin/sh\n");
         }
         let mut environment = Environment::new();
         environment.insert(

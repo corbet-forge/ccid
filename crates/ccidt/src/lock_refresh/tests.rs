@@ -108,10 +108,7 @@ done
             two = "2".repeat(40)
         );
         let path = bin.join("cargo");
-        fs::write(&path, script).unwrap();
-        let mut permissions = fs::metadata(&path).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        fs::set_permissions(&path, permissions).unwrap();
+        ccidl::testkit::write_program(&path, script);
         fs::write(temp.path().join("channel.json"), CHANNEL).unwrap();
         Fixture { temp }
     }
