@@ -110,7 +110,7 @@ mod tests {
     fn the_declared_flags_describe_the_pinned_release_tool() {
         // The channel file pins the tool once a release of it is published (`tools.cidr`); the table must describe that revision.
         let channel: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/channel.json")).unwrap(),
+            &std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../channel.json")).unwrap(),
         )
         .unwrap();
         if let Some(revision) = channel["tools"]["cidr"]["default"]["revision"].as_str() {
@@ -126,8 +126,8 @@ mod tests {
 
     #[test]
     fn every_cidr_call_of_a_golden_workflow_uses_only_declared_commands_and_flags() {
-        let directory =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it/fixtures/pipeline");
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/it/fixtures/pipeline");
         let mut calls = 0;
         for entry in std::fs::read_dir(directory).unwrap() {
             let path = entry.unwrap().path();

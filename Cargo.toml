@@ -11,10 +11,11 @@ repository = "https://git.corbet.ch/corbet-forge/ccid"
 members = ["crates/*"]
 
 [features]
-windows-experimental = ["ccidl/windows-experimental"]
+windows-experimental = ["ccidl/windows-experimental", "ccidmain/windows-experimental"]
 
 [dependencies]
 ccidl = { path = "crates/ccidl" }
+ccidmain = { path = "crates/ccidmain" }
 ccidv = { path = "crates/ccidv" }
 ccidz = { path = "crates/ccidz" }
 ccidm = { path = "crates/ccidm" }

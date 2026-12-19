@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The rendered check-shell's runtime contract: what it links runs on its own.
 #
-# Inside the shell (src/render/check-shell.nix, entered with nix-shell exactly as
+# Inside the shell (crates/ccidmain/src/render/check-shell.nix, entered with nix-shell exactly as
 # CI enters a rendered .ci/check-shell.nix) this links three probes against
 # libc++:
 #   - a C++ program through the shell's C++ driver;
@@ -28,7 +28,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 probe="$root/.ci/check-shell-probe"
-shell=${PROBE_CHECK_SHELL:-$root/src/render/check-shell.nix}
+shell=${PROBE_CHECK_SHELL:-$root/crates/ccidmain/src/render/check-shell.nix}
 
 if [ "${PROBE_IN_SHELL:-}" != 1 ]; then
   command -v nix-shell >/dev/null || { echo "check-shell-probe: nix-shell is not on PATH" >&2; exit 2; }

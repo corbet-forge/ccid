@@ -477,7 +477,11 @@ fn a_fleet_check_declares_the_digest_in_cache_env_exactly_once() {
 /// ccid's own manifest: no check declares fleet data, so no declaration changes.
 #[test]
 fn this_repositorys_checks_keep_their_declarations() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The repository root: two levels above this crate (crates/ccidmain).
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .unwrap();
     let (manifest, _) = load_manifest(root, Path::new(".ci/ccid.toml")).unwrap();
     for (name, check) in &manifest.checks {
         assert!(!check.fleet, "{name}");

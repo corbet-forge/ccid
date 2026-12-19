@@ -1,0 +1,56 @@
+[package]
+name = "ccidmain"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE.md"
+description = "ccid main: the manifest model, the check engine, jobs, render, release (until they reach their letters)"
+publish = false
+
+[features]
+windows-experimental = ["ccidl/windows-experimental"]
+
+[dependencies]
+ccidl = { path = "../ccidl" }
+ccidv = { path = "../ccidv" }
+ccidz = { path = "../ccidz" }
+ccidm = { path = "../ccidm" }
+ccido = { path = "../ccido" }
+ccidf = { path = "../ccidf" }
+ccidx = { path = "../ccidx" }
+ccidb = { path = "../ccidb" }
+ccidt = { path = "../ccidt" }
+ccidc = { path = "../ccidc" }
+ccidtor = { path = "../ccidtor" }
+cmnp = { git = "https://git.corbet.ch/corbet-forge/cmnp.git", rev = "d36c018df8bb8e8792d09fcf57214445dcea5a6a" }
+clap = { version = "4.5", features = ["derive", "env"] }
+ctrlc = { version = "3.5", features = ["termination"] }
+process-wrap = { version = "10.0", default-features = false, features = ["std", "process-group", "job-object"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+toml = "0.8"
+regex = "1"
+base64 = "0.22"
+url = "2"
+
+tempfile = "3"
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+fantoccini = { version = "0.22.1", default-features = false }
+tokio = { version = "1", features = ["rt", "time", "process", "io-util", "net", "sync"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+process-wrap = { version = "10.0", default-features = false, features = ["tokio1", "job-object", "kill-on-drop"] }
+tokio = { version = "1", features = ["rt", "process", "io-util", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

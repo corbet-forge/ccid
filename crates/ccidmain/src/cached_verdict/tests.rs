@@ -1187,7 +1187,8 @@ fn the_fleet_digest_keys_fleet_checks_and_only_them() {
 /// The release channel with fleet data still parses for record acceptance (`channel_accepts`).
 #[test]
 fn the_release_channel_with_fleet_data_still_names_its_releases() {
-    let channel: Channel = serde_json::from_slice(include_bytes!("../../channel.json")).unwrap();
+    let channel: Channel =
+        serde_json::from_slice(include_bytes!("../../../../channel.json")).unwrap();
     assert!(is_hex(&channel.default.revision, 40));
     assert!(is_hex(&channel.default.sha256, 64));
     assert!(channel

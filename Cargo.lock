@@ -122,6 +122,7 @@ dependencies = [
  "ccidf",
  "ccidl",
  "ccidm",
+ "ccidmain",
  "ccido",
  "ccidt",
  "ccidtor",
@@ -217,6 +218,40 @@ dependencies = [
  "cmnp",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "ccidmain"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "ccidb",
+ "ccidc",
+ "ccidf",
+ "ccidl",
+ "ccidm",
+ "ccido",
+ "ccidt",
+ "ccidtor",
+ "ccidv",
+ "ccidx",
+ "ccidz",
+ "clap",
+ "cmnp",
+ "ctrlc",
+ "fantoccini",
+ "hyper-util",
+ "process-wrap",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "tokio",
+ "toml",
+ "url",
 ]
 
 [[package]]
