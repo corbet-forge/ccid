@@ -618,9 +618,11 @@ fn short_base(parent: &Path) -> Option<PathBuf> {
 /// Make `root` absent and `marker` a valid ownership marker, so the caller creates `root` afresh. A disposable
 /// directory ccid owns in the target cache (the stable source, the stable scratch) never stops a check: an entry
 /// ccid cannot prove it owns (no marker, a foreign or half-written marker, a link or file in the directory's place),
-/// or an owned directory it cannot remove, is moved aside beside it (`<name>.aside-<nanoseconds>`), never deleted,
-/// and the move is logged with both paths.
+/// or an owned directory it cannot remove, is moved aside beside it (`<name>.aside-<nanoseconds>`), never deleted on
+/// the spot: the move is logged with both paths, and the entry is kept for [`ASIDE_KEPT_FOR`], then pruned.
 fn fresh_owned_directory(root: &Path, marker: &Path, owner: &[u8]) -> Result<()> {
+    prune_asides(root);
+    prune_asides(marker);
     let owned = fs::symlink_metadata(marker).is_ok_and(|meta| meta.is_file())
         && fs::read(marker).is_ok_and(|bytes| bytes == owner);
     if !owned {
@@ -654,6 +656,51 @@ fn fresh_owned_directory(root: &Path, marker: &Path, owner: &[u8]) -> Result<()>
         }
     }
     Ok(())
+}
+
+/// How long an entry set aside is kept: it is only evidence of a fault (the moved-aside event names it), so it is
+/// pruned by age, never by size.
+const ASIDE_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(3 * 24 * 60 * 60);
+
+/// Remove the entries [`move_aside`] set aside beside `path` (`<name>.aside-<nanoseconds>`) longer ago than
+/// [`ASIDE_KEPT_FOR`], made writable first; each is logged. An entry this user cannot remove is left and logged.
+fn prune_asides(path: &Path) {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}.aside-", name.to_string_lossy());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(nanos) = file_name
+            .to_string_lossy()
+            .strip_prefix(&prefix)
+            .and_then(|suffix| suffix.parse::<u128>().ok())
+        else {
+            continue;
+        };
+        if now.saturating_sub(nanos) <= ASIDE_KEPT_FOR.as_nanos() {
+            continue;
+        }
+        let aside = entry.path();
+        let removed = match fs::symlink_metadata(&aside) {
+            Ok(meta) if meta.is_dir() => remove_owned_tree(&aside),
+            Ok(_) => fs::remove_file(&aside),
+            Err(error) => Err(error),
+        };
+        match removed {
+            Ok(()) => event(json!({"event":"pruned-aside","path":aside})),
+            Err(error) => {
+                event(json!({"event":"aside-not-pruned","path":aside,"error":error.to_string()}))
+            }
+        }
+    }
 }
 
 /// Remove a tree ccid owns. A tool or test run inside it may leave directories without owner write (a read-only
@@ -790,6 +837,7 @@ impl StableSource {
         };
         let digest = format!("{:x}", Sha256::digest(target.as_os_str().as_bytes()));
         let root = Path::new("/tmp").join(format!("ccid-{}", &digest[..16]));
+        prune_asides(&root);
         match fs::symlink_metadata(&root) {
             Ok(meta) if meta.is_dir() && meta.uid() == rustix::process::geteuid().as_raw() => {
                 if remove_owned_tree(&root).is_err() {
@@ -1702,7 +1750,7 @@ mod tests {
         fs::create_dir_all(target.join(".ccid/source-v1")).unwrap();
         fs::write(target.join(".ccid/source-v1/foreign"), "kept").unwrap();
         fs::write(source.join("value"), "source").unwrap();
-        // An unowned directory is set aside with its contents, never deleted, and the source is built afresh.
+        // An unowned directory is set aside with its contents (pruned only days later), and the source is built afresh.
         drop(StableSource::prepare(&source, &target).unwrap());
         assert_eq!(
             fs::read_to_string(aside(&target, "source-v1").join("foreign")).unwrap(),
@@ -1730,6 +1778,34 @@ mod tests {
             .unwrap()
             .is_symlink());
         assert_eq!(fs::read_to_string(source.join("value")).unwrap(), "source");
+    }
+
+    /// Entries set aside are pruned by age (made writable first); recent ones and foreign names stay.
+    #[cfg(unix)]
+    #[test]
+    fn entries_set_aside_are_pruned_after_some_days() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::TempDir::new().unwrap();
+        let source = temp.path().join("input");
+        let target = temp.path().join("target");
+        let ccid = target.join(".ccid");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&ccid).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let old = (now - ASIDE_KEPT_FOR - std::time::Duration::from_secs(60)).as_nanos();
+        let recent = (now - std::time::Duration::from_secs(60)).as_nanos();
+        let old_tree = ccid.join(format!("source-v1.aside-{old}"));
+        fs::create_dir_all(old_tree.join("locked")).unwrap();
+        fs::set_permissions(old_tree.join("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+        let old_marker = ccid.join(format!("source-v1.owner.aside-{old}"));
+        fs::write(&old_marker, "half").unwrap();
+        let recent_tree = ccid.join(format!("source-v1.aside-{recent}"));
+        fs::create_dir_all(&recent_tree).unwrap();
+        let other = ccid.join("source-v1.aside-notes");
+        fs::create_dir_all(&other).unwrap();
+        drop(StableSource::prepare(&source, &target).unwrap());
+        assert!(!old_tree.exists() && !old_marker.exists());
+        assert!(recent_tree.is_dir() && other.is_dir());
     }
 
     /// The one entry set aside beside `.ccid/<name>`.
