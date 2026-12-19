@@ -1573,6 +1573,53 @@ mod tests {
         }
     }
 
+    /// The environment handed to `render_in` reaches the contributed-project guard, and the fixture's entry
+    /// matches: a repository whose origin is the fixture's fork is refused, one with another origin is not.
+    #[test]
+    fn render_in_refuses_a_working_copy_whose_origin_is_the_fixtures_contributed_fork() {
+        let git = |root: &Path, arguments: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(arguments)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {arguments:?}");
+        };
+        let manifest = Path::new(".ci/ccid.toml");
+        let refused = tempfile::tempdir().unwrap();
+        git(refused.path(), &["init", "-q"]);
+        git(
+            refused.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://forge.example/me/fixture-contributed.git",
+            ],
+        );
+        let error = render_in(refused.path(), manifest, true, &fixture_environment())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("render refused") && error.contains("fixture-contributed"),
+            "{error}"
+        );
+        // Another origin passes the guard (and then stops at the missing manifest, not at the guard).
+        let other = tempfile::tempdir().unwrap();
+        git(other.path(), &["init", "-q"]);
+        git(
+            other.path(),
+            &["remote", "add", "origin", "https://forge.example/me/owned"],
+        );
+        let error = render_in(other.path(), manifest, true, &fixture_environment())
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("contributed project"), "{error}");
+    }
+
     #[test]
     fn a_current_render_reports_no_transition() {
         for (name, root) in transition_fixtures() {
