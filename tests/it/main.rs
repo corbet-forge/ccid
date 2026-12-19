@@ -62,7 +62,7 @@ mod upstream_sync;
 /// `CCID_PLACEMENT_FILE` names (or does not name, or names a file this sandbox cannot see).
 const PLACEMENT_FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/src/contributed/fixtures/placement.json"
+    "/crates/ccidx/src/contributed/fixtures/placement.json"
 );
 
 /// `std::process::Command` that starts with `CCID_PLACEMENT_FILE` set to [`PLACEMENT_FIXTURE`] (on the child
