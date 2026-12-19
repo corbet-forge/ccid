@@ -27,7 +27,7 @@ fn the_namespace_is_the_scripts_sha256sum_prefix() {
 
 #[test]
 fn the_tool_pin_is_the_check_shells_pin() {
-    let shell = include_str!("../render/check-shell.nix");
+    let shell = include_str!("../../../../src/render/check-shell.nix");
     assert!(
         shell.contains(&format!(
             "https://github.com/NixOS/nixpkgs/archive/{NIXPKGS_REVISION}.tar.gz"
