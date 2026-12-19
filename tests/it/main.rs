@@ -65,9 +65,6 @@ const PLACEMENT_FIXTURE: &str = concat!(
     "/crates/ccidx/src/contributed/fixtures/placement.json"
 );
 
-/// `std::process::Command` that starts with `CCID_PLACEMENT_FILE` set to [`PLACEMENT_FIXTURE`] (on the child
-/// only, never in this process, so parallel tests cannot race). A test that needs another placement, or none,
-/// still says so with `.env(..)` or `.env_remove(..)` after `new`.
 /// The machine's admission gates as a CI runner exports them. A test's processes never inherit them:
 /// a ccid child would otherwise wait for the host's memory or I/O pressure inside a test whose own
 /// `CI_TIMEOUT` is seconds (2026-12-19: seven deadline failures at load 190 to 200, each child held
@@ -90,8 +87,10 @@ fn private_heavy_lock() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("ccid-it-{}.heavy-eval.lock", std::process::id()))
 }
 
-/// Every process a test starts: the placement fixture, no machine admission gate, a private
-/// heavy-eval lock.
+/// `std::process::Command` that starts with `CCID_PLACEMENT_FILE` set to [`PLACEMENT_FIXTURE`] (on the child
+/// only, never in this process, so parallel tests cannot race). A test that needs another placement, or none,
+/// still says so with `.env(..)` or `.env_remove(..)` after `new`.
+/// It also removes the machine's admission gates and gives the child a private heavy-eval lock.
 pub(crate) struct Command(std::process::Command);
 
 impl Command {

@@ -455,7 +455,6 @@ fn the_retired_secret_keys_are_refused_not_ignored() {
 #[cfg(unix)]
 #[test]
 fn forgejo_fetch_step_retries_the_copy_then_asks_the_forge() {
-    use std::os::unix::fs::PermissionsExt;
     let root = forgejo_repository(&forgejo_manifest("runs_on='heavy'\n"));
     render(root.path(), false).unwrap();
     let text = fs::read_to_string(root.path().join(".forgejo/workflows/ci.yml")).unwrap();
@@ -478,13 +477,11 @@ fn forgejo_fetch_step_retries_the_copy_then_asks_the_forge() {
         (9, false, false),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("sleep");
-        fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         let counter = dir.path().join("n");
+        // `sleep` is a shell function, not a stub file: executing a file this process has just written
+        // races with a fork on another test thread ("Text file busy" under load).
         let script = format!(
-            "set -eu\nPATH={}:$PATH\nfetch() {{ n=$(cat {c} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {c}; if [ {forge} = 1 ] && {{ [ \"${{GIT_CONFIG_COUNT:-}}\" != 0 ] || [ \"${{GIT_CONFIG_SYSTEM:-}}\" != /dev/null ]; }} ; then return 1; fi; [ $n -gt {fails} ]; }}\n{block}\n",
-            dir.path().display(),
+            "set -eu\nsleep() {{ :; }}\nfetch() {{ n=$(cat {c} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {c}; if [ {forge} = 1 ] && {{ [ \"${{GIT_CONFIG_COUNT:-}}\" != 0 ] || [ \"${{GIT_CONFIG_SYSTEM:-}}\" != /dev/null ]; }} ; then return 1; fi; [ $n -gt {fails} ]; }}\n{block}\n",
             c = counter.display(),
             forge = u8::from(forge_only),
         );
