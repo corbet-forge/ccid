@@ -71,6 +71,22 @@ fn base_job(id: &str, runs_on: &str, writes: bool) -> Job {
 fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) -> String {
     let which = format!("--program {}", quote(&program.name));
     let tool = |os: &str| tools_step(&["cidr"], os);
+    // A job that runs the repository's commands: when they start `ccid`, it is fetched by digest too and put on `PATH`
+    // (cidr hands a command `PATH` but no `CCID_BIN`).
+    let code_tools = |os: &str| -> Vec<Step> {
+        if program.calls_ccid {
+            vec![
+                tools_step(&["cidr", "ccid"], os),
+                Step::run(
+                    "Put ccid on PATH",
+                    Role::Fetch,
+                    "dirname \"$CCID_BIN\" >> \"$GITHUB_PATH\"".to_owned(),
+                ),
+            ]
+        } else {
+            vec![tool(os)]
+        }
+    };
     let mut jobs: Vec<Job> = Vec::new();
 
     // The first look: refuse a release that must not start, before anything is built.
@@ -88,7 +104,7 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
     // The build runs the repository's code and holds nothing; it says which legs the version needs.
     let mut build = base_job("build", RUNNER, false);
     build.needs = vec!["preflight".into()];
-    build.steps.push(tool(RUNNER));
+    build.steps.extend(code_tools(RUNNER));
     build.steps.push(source_step());
     if !program.legs.is_empty() {
         let mut plan =
@@ -148,7 +164,7 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
             "${{{{ !cancelled() && needs.build.result == 'success' && needs.upload.result == 'success' && contains(needs.build.outputs.legs, '{os}'){} }}}}",
             earlier.concat()
         ));
-        job.steps.push(tool(os));
+        job.steps.extend(code_tools(os));
         job.steps.push(source_step());
         let leg = format!("{os} --repo . {which} --work \"$RUNNER_TEMP/leg\"");
         job.steps.push(token_step(
@@ -183,7 +199,11 @@ fn workflow(marker: &str, config: &Publish, program: &Program, several: bool) ->
         "${{{{ !cancelled() && needs.upload.result == 'success'{} && {MAIN_ONLY} }}}}",
         finished.concat()
     ));
-    promote.steps.push(tool(RUNNER));
+    if program.seal {
+        promote.steps.extend(code_tools(RUNNER));
+    } else {
+        promote.steps.push(tool(RUNNER));
+    }
     promote.steps.push(source_step());
     let work = format!("--repo . {which} --work \"$RUNNER_TEMP/promote\"");
     promote.steps.push(token_step(
@@ -302,6 +322,7 @@ mod tests {
             kind: Kind::Crate,
             legs: Vec::new(),
             seal: false,
+            calls_ccid: false,
             channels: vec![Channel::Crates, Channel::Jsr, Channel::Aur],
         }
     }
