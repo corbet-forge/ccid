@@ -89,6 +89,10 @@ fn read(root: &Path, relative: &str) -> String {
 }
 
 /// Compare with the golden file, or write it with `CCID_BLESS_PIPELINE_GOLDEN=1`.
+/// The `ccid-render-stamp` line is stripped on both sides before comparing:
+/// it names the build that ran (version and revision), not the body, so no
+/// golden holds one build's identity. Its presence is asserted by
+/// `a_fresh_render_carries_the_stamp` in `crates/ccidmain/src/render.rs`.
 fn golden(name: &str, actual: &str) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join(GOLDEN)
@@ -99,8 +103,10 @@ fn golden(name: &str, actual: &str) {
     }
     let expected = fs::read_to_string(&path)
         .unwrap_or_else(|_| panic!("missing golden {name}: run with CCID_BLESS_PIPELINE_GOLDEN=1"));
+    // Stripped on both sides (see above): the golden holds the fixed
+    // `# ccid-render-stamp: 0.1.0 -` line a fresh render starts from.
     assert!(
-        expected == actual,
+        crate::without_stamp(&expected) == crate::without_stamp(actual),
         "golden {name} differs; review the diff and bless with CCID_BLESS_PIPELINE_GOLDEN=1\n--- actual ---\n{actual}"
     );
 }

@@ -183,6 +183,22 @@ pub(crate) fn write_program(path: &std::path::Path, content: impl AsRef<[u8]>) {
     );
 }
 
+/// `text` with its `ccid-render-stamp` line (the line after the marker)
+/// removed: the stamp-blind comparison goldens use, because the stamp names
+/// the build that ran, not the body. Presence on a fresh render is asserted
+/// by `a_fresh_render_carries_the_stamp` in `crates/ccidmain/src/render.rs`.
+pub(crate) fn without_stamp(text: &str) -> String {
+    let mut lines: Vec<&str> = text.lines().collect();
+    if lines.len() > 1 && lines[1].starts_with("# ccid-render-stamp:") {
+        lines.remove(1);
+    }
+    let mut out = lines.join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 /// `ccid::render::render` in this process, against only the placement fixture (the environment is passed, not set).
 pub(crate) fn render_with_fixture(
     repo: &std::path::Path,

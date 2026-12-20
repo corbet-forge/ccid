@@ -230,9 +230,15 @@ fn digests(files: &[(&str, String)]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for relative in &report.files {
         let bytes = fs::read(root.path().join(relative)).unwrap();
+        // The stamp line names the build (version, revision): stripped
+        // here, because no golden holds one build's identity. Its presence
+        // on a fresh render is asserted by `a_fresh_render_carries_the_stamp`
+        // in `crates/ccidmain/src/render.rs`.
+        let text = String::from_utf8_lossy(&bytes);
+        let stamped = crate::without_stamp(&text);
         out.insert(
             relative.display().to_string(),
-            format!("{:x}", Sha256::digest(&bytes)),
+            format!("{:x}", Sha256::digest(stamped.as_bytes())),
         );
     }
     // A second render changes nothing and the check is clean.
