@@ -381,16 +381,27 @@ mod setup {
             ccidl::tee::StreamDest::ParentStderr,
         )
         .map_err(|error| failure(format!("[runtime] cannot run nix build: {error}")))?;
+        // A reader left behind (a process the build started still holds its output): the exit
+        // status decides either way, but the note belongs on the line below.
+        let note = if output.detached {
+            " (a process the build started still holds its output)"
+        } else {
+            ""
+        };
         if !output.status.success() {
             return Err(failure(format!(
-                "[runtime] nix build of the job's tools failed ({}){}",
+                "[runtime] nix build of the job's tools failed ({}){}{}",
                 output.status,
+                note,
                 if output.stderr_tail.is_empty() {
                     String::new()
                 } else {
                     format!("; last output lines:\n{}", output.stderr_tail.joined())
                 }
             )));
+        }
+        if output.detached {
+            eprintln!("[runtime] nix build of the job's tools succeeded{note}");
         }
         let paths: Vec<PathBuf> = String::from_utf8(output.stdout)?
             .lines()

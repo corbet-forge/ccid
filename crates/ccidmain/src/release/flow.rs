@@ -253,6 +253,13 @@ impl Job {
             ccidl::tee::StreamDest::ParentStderr,
         )
         .map_err(|error| failure(format!("cannot run the checks {checks:?}: {error}")))?;
+        // A reader left behind (a process the checks started still holds their output): the exit
+        // status decides either way, but the note belongs on the line below.
+        let note = if output.detached {
+            " (a process the checks started still holds their output)"
+        } else {
+            ""
+        };
         if !output.status.success() {
             // The child already printed its own reason (e.g. `check seal failed: ...`) to
             // stderr, streamed above; the run's exit code is this flow's 1 by convention (see
@@ -261,15 +268,23 @@ impl Job {
             // would turn into exit 2).
             let tail = last_lines(&[output.stdout_tail, output.stderr_tail]);
             eprint!(
-                "ccid release: the checks {} failed: {}{}",
+                "ccid release: the checks {} failed: {}{}{}",
                 checks.join(", "),
                 output.status,
+                note,
                 tail
             );
             if !tail.is_empty() {
                 eprintln!();
             }
             return Ok(false);
+        }
+        if output.detached {
+            eprintln!(
+                "ccid release: the checks {} passed{}",
+                checks.join(", "),
+                note
+            );
         }
         Ok(true)
     }
