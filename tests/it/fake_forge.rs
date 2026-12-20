@@ -28,9 +28,27 @@ pub struct Release {
     pub tag: String,
     pub target: String,
     pub draft: bool,
+    /// Served as the forge's `prerelease` flag (`false` unless a test says otherwise).
+    pub prerelease: bool,
     pub name: String,
     pub body: String,
     pub assets: Vec<Asset>,
+}
+
+/// One workflow run row of the fake forge's `actions/runs` list.
+#[derive(Clone, Debug)]
+pub struct Run {
+    pub id: u64,
+    pub workflow_id: String,
+    pub head_sha: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub created_at: String,
+    /// `(job name, status, conclusion)` of the run's jobs.
+    pub jobs: Vec<(String, String, Option<String>)>,
+    /// Serve the Gitea-shaped run and job objects (`head_sha`, `created_at`, `conclusion`, jobs under
+    /// a `jobs` key) instead of the Forgejo shape this fake serves by default.
+    pub gitea_shape: bool,
 }
 
 #[derive(Default, Debug)]
@@ -39,6 +57,7 @@ pub struct State {
     pub releases: Vec<Release>,
     pub tags: BTreeMap<String, String>,
     pub statuses: Vec<(String, String)>,
+    pub runs: Vec<Run>,
     pub dispatched: Vec<String>,
     pub requests: Vec<String>,
     next: u64,
@@ -100,6 +119,56 @@ impl Forge {
         self.release(tag)
             .map(|r| r.assets.iter().map(|a| a.name.clone()).collect())
             .unwrap_or_default()
+    }
+
+    /// Record one finished `ci.yml` run of `sha` whose `verify` job ended `conclusion`, in the
+    /// Forgejo shape (a bare terminal `status` on the run and its job, `commit_sha`, `created`).
+    pub fn finished_verify(&self, sha: &str, id: u64, conclusion: &str) {
+        self.finished_run(sha, id, "ci.yml", &[("verify", conclusion)]);
+    }
+
+    /// Record one finished run of `workflow` at `sha`, its jobs ended as `jobs` says (name, terminal
+    /// state), in the Forgejo shape.
+    pub fn finished_run(&self, sha: &str, id: u64, workflow: &str, jobs: &[(&str, &str)]) {
+        // The run's bare status is the worst of its jobs' states that is not a success.
+        let status = jobs
+            .iter()
+            .map(|(_, state)| *state)
+            .find(|state| *state != "success")
+            .unwrap_or("success")
+            .to_owned();
+        self.state.lock().unwrap().runs.push(Run {
+            id,
+            workflow_id: workflow.to_owned(),
+            head_sha: sha.to_owned(),
+            status,
+            conclusion: None,
+            created_at: format!("2026-12-19T00:00:{id:02}Z"),
+            jobs: jobs
+                .iter()
+                .map(|(name, state)| (name.to_string(), state.to_string(), None))
+                .collect(),
+            gitea_shape: false,
+        });
+    }
+
+    /// Record one finished `ci.yml` run of `sha` whose `verify` job ended `conclusion`, in the
+    /// Gitea shape (`completed` with a `conclusion`, `head_sha`, `created_at`, jobs under `jobs`).
+    pub fn finished_verify_gitea(&self, sha: &str, id: u64, conclusion: &str) {
+        self.state.lock().unwrap().runs.push(Run {
+            id,
+            workflow_id: "ci.yml".to_owned(),
+            head_sha: sha.to_owned(),
+            status: "completed".to_owned(),
+            conclusion: Some(conclusion.to_owned()),
+            created_at: format!("2026-12-19T00:02:{id:02}Z"),
+            jobs: vec![(
+                "verify".to_owned(),
+                "completed".to_owned(),
+                Some(conclusion.to_owned()),
+            )],
+            gitea_shape: true,
+        });
     }
 }
 
@@ -174,12 +243,47 @@ fn reply(stream: &mut TcpStream, status: u16, body: &[u8]) -> std::io::Result<()
 fn release_json(release: &Release, base: &str) -> serde_json::Value {
     serde_json::json!({
         "id": release.id, "tag_name": release.tag, "target_commitish": release.target,
-        "draft": release.draft, "name": release.name, "body": release.body,
+        "draft": release.draft, "prerelease": release.prerelease, "name": release.name, "body": release.body,
         "assets": release.assets.iter().map(|a| serde_json::json!({
             "id": a.id, "name": a.name, "size": a.bytes.len(),
             "browser_download_url": format!("{base}/{OWNER_REPO}/releases/download/{}/{}", release.tag, a.name)
         })).collect::<Vec<_>>()
     })
+}
+
+/// One run as its shape serves it: Forgejo's (`commit_sha`, `created`, a bare terminal `status`, no
+/// conclusion, no `path`) by default, or the Gitea spelling this fake keeps for the other cases.
+fn run_json(run: &Run) -> serde_json::Value {
+    if run.gitea_shape {
+        let mut value = serde_json::json!({
+            "id": run.id, "workflow_id": run.workflow_id, "head_sha": run.head_sha,
+            "status": run.status, "created_at": run.created_at,
+            "name": run.workflow_id, "path": format!("{}/{}/.forgejo/workflows/{}", "o", "r", run.workflow_id)
+        });
+        if let Some(conclusion) = &run.conclusion {
+            value["conclusion"] = serde_json::Value::String(conclusion.clone());
+        }
+        value
+    } else {
+        serde_json::json!({
+            "id": run.id, "workflow_id": run.workflow_id, "commit_sha": run.head_sha,
+            "status": run.status, "created": run.created_at,
+        })
+    }
+}
+
+/// One job of a run, in the run's shape.
+fn job_json(run: &Run, job: &(String, String, Option<String>)) -> serde_json::Value {
+    let (name, status, conclusion) = job;
+    if run.gitea_shape {
+        let mut value = serde_json::json!({ "id": run.id, "name": name, "status": status });
+        if let Some(conclusion) = conclusion {
+            value["conclusion"] = serde_json::Value::String(conclusion.clone());
+        }
+        value
+    } else {
+        serde_json::json!({ "name": name, "status": status })
+    }
 }
 
 fn query_value(query: &str, key: &str) -> Option<String> {
@@ -258,6 +362,7 @@ fn serve(mut stream: TcpStream, state: &Arc<Mutex<State>>, base: &str) -> std::i
                 tag: value["tag_name"].as_str().unwrap().to_owned(),
                 target: value["target_commitish"].as_str().unwrap().to_owned(),
                 draft: value["draft"].as_bool().unwrap(),
+                prerelease: value["prerelease"].as_bool().unwrap_or(false),
                 name: value["name"].as_str().unwrap().to_owned(),
                 body: value["body"].as_str().unwrap().to_owned(),
                 assets: Vec::new(),
@@ -343,6 +448,35 @@ fn serve(mut stream: TcpStream, state: &Arc<Mutex<State>>, base: &str) -> std::i
                 200,
                 &json(serde_json::json!({ "state": "pending", "statuses": statuses })),
             )
+        }
+        ("GET", ["actions", "runs"]) => {
+            // The server-side filter works like the real forge's: runs of this commit only.
+            let head = query_value(&request.query, "head_sha").unwrap_or_default();
+            let runs: Vec<_> = state
+                .runs
+                .iter()
+                .filter(|run| run.head_sha == head)
+                .map(run_json)
+                .collect();
+            reply(
+                &mut stream,
+                200,
+                &json(serde_json::json!({ "workflow_runs": runs, "total_count": runs.len() })),
+            )
+        }
+        ("GET", ["actions", "runs", id, "jobs"]) => {
+            let id: u64 = id.parse().unwrap_or(0);
+            let Some(run) = state.runs.iter().find(|run| run.id == id) else {
+                return reply(&mut stream, 404, b"{}");
+            };
+            // Forgejo answers a bare array of jobs; the Gitea shape wraps them under `jobs`.
+            let jobs: Vec<_> = run.jobs.iter().map(|job| job_json(run, job)).collect();
+            let body = if run.gitea_shape {
+                json(serde_json::json!({ "jobs": jobs, "total_count": jobs.len() }))
+            } else {
+                json(serde_json::Value::Array(jobs))
+            };
+            reply(&mut stream, 200, &body)
         }
         ("POST", ["actions", "workflows", workflow, "dispatches"]) => {
             state.dispatched.push((*workflow).to_owned());

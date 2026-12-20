@@ -72,6 +72,9 @@ pub struct Job {
     pub security: bool,
     /// `[security] dependencies` of the manifest: which dependency sentence the notes carry.
     pub dependencies: crate::security::Dependencies,
+    /// The gating jobs the preflight proves the commit by — every job of `[verdict] jobs`, else
+    /// `verify` — each with the workflow file it declares (none when the manifest declares neither).
+    pub gating: Vec<(String, String)>,
 }
 
 fn git_head(repo: &Path) -> Result<String> {
@@ -142,6 +145,7 @@ impl Job {
                 .as_ref()
                 .map(|config| config.dependencies)
                 .unwrap_or_default(),
+            gating: gating_of(&manifest),
             config,
             sha,
         })
@@ -329,21 +333,133 @@ fn require_current(forge: &Forge, job: &Job) -> Result<()> {
     }
 }
 
-/// Refuse a release that must not start: another source than main, a version already released, a red verdict.
-pub fn preflight(job: &Job, forge: &Forge) -> Result<()> {
-    require_current(forge, job)?;
-    version_is_free(forge, &job.public_tag())?;
-    match forge.context_status(&job.sha, VERDICT)?.as_deref() {
-        Some("failure" | "error") => Err(failure(format!(
-            "the verdict of {} is red ({VERDICT}); a release is made of a green commit",
-            job.sha
-        ))),
-        Some(_) => Ok(()),
-        None => {
-            eprintln!("ccid release: the commit has no {VERDICT} status (not red); the build checks prove it");
-            Ok(())
+/// Every gating job the preflight proves a commit by, each with the workflow file it declares:
+/// every job of `[verdict] jobs`, else `verify` (the selection `ccid render` names) — its name in
+/// the forge's run list is the job, its workflow the file. Empty when the manifest declares neither.
+fn gating_of(manifest: &crate::Manifest) -> Vec<(String, String)> {
+    let names: Vec<String> = match &manifest.verdict {
+        Some(verdict) if !verdict.jobs.is_empty() => verdict.jobs.clone(),
+        _ if manifest.jobs.contains_key("verify") => vec!["verify".to_owned()],
+        _ => return Vec::new(),
+    };
+    names
+        .into_iter()
+        .map(|name| {
+            let workflow = manifest
+                .jobs
+                .get(&name)
+                .map(|declared| declared.workflow().to_owned())
+                .unwrap_or_default();
+            (name, format!("{workflow}.yml"))
+        })
+        .collect()
+}
+
+fn gating_jobs(job: &Job) -> Result<Vec<(String, String)>> {
+    if job.gating.is_empty() {
+        return Err(failure(
+            "the manifest declares no verify job and no [verdict] jobs: a release needs the job that proves a commit",
+        ));
+    }
+    Ok(job.gating.clone())
+}
+
+/// Whether every gating job is green in the newest finished run of the exact commit, or the reason
+/// one is not. The gating jobs of one workflow are read together: the newest finished run of that
+/// workflow that reported them decides all of them (a job a run did not report is missing, never
+/// green). A repository with an earlier release of this program may not override; a first release
+/// without any finished gating run may, and says plainly that it did.
+fn require_verify(job: &Job, forge: &Forge, first_release_without_ci: bool) -> Result<()> {
+    let gating = gating_jobs(job)?;
+    // Group the gating jobs by the workflow file each declares, in declaration order.
+    let mut workflows: Vec<(String, Vec<String>)> = Vec::new();
+    for (name, file) in &gating {
+        match workflows.iter_mut().find(|(held, _)| held == file) {
+            Some((_, names)) => names.push(name.clone()),
+            None => workflows.push((file.clone(), vec![name.clone()])),
         }
     }
+    let mut unseen: Vec<&str> = Vec::new();
+    for (workflow_file, names) in &workflows {
+        let results = forge.finished_jobs(&job.sha, workflow_file, names)?;
+        match results {
+            Some((run_id, jobs)) => {
+                for wanted in names {
+                    let found = jobs.iter().find(|found| &found.job == wanted);
+                    match found {
+                        Some(found)
+                            if found.finished && found.status.as_deref() == Some("success") => {}
+                        Some(found) => {
+                            let state = found
+                                .status
+                                .clone()
+                                .unwrap_or_else(|| "unfinished".to_owned());
+                            let noun = if names.len() == 1 {
+                                "verify".to_owned()
+                            } else {
+                                "gating".to_owned()
+                            };
+                            return Err(failure(format!(
+                                "the {wanted} job of the newest finished {noun} run {run_id} of {} is {state}: a release is made of a commit whose verify is green",
+                                job.sha
+                            )));
+                        }
+                        None => {
+                            return Err(failure(format!(
+                                "the newest finished run {run_id} of {} does not report the {wanted} job: a release is made of a commit whose verify is green",
+                                job.sha
+                            )));
+                        }
+                    }
+                }
+            }
+            None => unseen.extend(names.iter().map(String::as_str)),
+        }
+    }
+    if unseen.is_empty() {
+        return Ok(());
+    }
+    let listed = unseen.join(", ");
+    if !first_release_without_ci {
+        return Err(failure(format!(
+            "no finished {listed} run of {} exists: refusing to release a commit CI never saw (rerun verify, or pass --first-release-without-ci for a repository's first release whose Actions came on after the commit)",
+            job.sha
+        )));
+    }
+    // One program's prefix: the part before the version in `public_tag` (`v1.2.0` -> `v`,
+    // `cli-v1.2.0` -> `cli-v`); another program's and a draft's releases do not count.
+    let own = job.public_tag();
+    let prefix = own
+        .find(|c: char| c.is_ascii_digit())
+        .map(|at| &own[..at])
+        .unwrap_or("");
+    if let Some(tag) = forge.earlier_release(&job.draft_tag(), prefix)? {
+        return Err(failure(format!(
+            "--first-release-without-ci is refused: the repository already has a release ({tag}); a release without a green verify is only for a first release"
+        )));
+    }
+    eprintln!(
+        "ccid release: releasing {} without a finished {listed} run of this commit (--first-release-without-ci; the repository's first release)",
+        job.sha
+    );
+    Ok(())
+}
+
+/// Refuse a release that must not start: another source than main, a version already released, a red
+/// verdict, or a newest finished verify run of the commit that is not green (or none at all).
+pub fn preflight(job: &Job, forge: &Forge, first_release_without_ci: bool) -> Result<()> {
+    require_current(forge, job)?;
+    version_is_free(forge, &job.public_tag())?;
+    if matches!(
+        forge.context_status(&job.sha, VERDICT)?.as_deref(),
+        Some("failure" | "error")
+    ) {
+        return Err(failure(format!(
+            "the verdict of {} is red ({VERDICT}); a release is made of a green commit",
+            job.sha
+        )));
+    }
+    require_verify(job, forge, first_release_without_ci)
 }
 
 fn describe(job: &Job) -> String {
@@ -381,11 +497,11 @@ fn collect(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
 }
 
 /// `ccid release build`: the release job.
-pub fn build(repo: &Path) -> Result<ExitCode> {
+pub fn build(repo: &Path, first_release_without_ci: bool) -> Result<ExitCode> {
     let job = Job::load(repo, None)?;
     let forge = Forge::from_env()?;
     eprintln!("ccid release: {}", describe(&job));
-    preflight(&job, &forge)?;
+    preflight(&job, &forge, first_release_without_ci)?;
     let dir = tempfile::Builder::new().prefix("ccid-release-").tempdir()?;
     if !job.run_checks(&job.config.build, dir.path(), false)? {
         return Ok(ExitCode::from(1));
@@ -639,10 +755,14 @@ fn check_public(forge: &Forge, job: &Job, tag: &str) -> Result<()> {
 // ---- the commands for scripts ----------------------------------------------------------------------------------
 
 /// `ccid release preflight`.
-pub fn preflight_command(repo: &Path, commit: Option<&str>) -> Result<ExitCode> {
+pub fn preflight_command(
+    repo: &Path,
+    commit: Option<&str>,
+    first_release_without_ci: bool,
+) -> Result<ExitCode> {
     let job = Job::load(repo, commit)?;
     let forge = Forge::from_env()?;
-    preflight(&job, &forge)?;
+    preflight(&job, &forge, first_release_without_ci)?;
     println!(
         "{} may proceed. Platforms: {}.",
         describe(&job),

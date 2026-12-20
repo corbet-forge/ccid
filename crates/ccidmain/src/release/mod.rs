@@ -676,17 +676,22 @@ pub enum Command {
         #[arg(long, default_value = ".")]
         repo: PathBuf,
     },
-    /// Refuse a release that must not start: a source that is not main, a version already released, a red verdict.
+    /// Refuse a release that must not start: a source that is not main, a version already released, a red verdict, or a commit whose newest finished verify run is not green.
     Preflight {
         #[arg(long, default_value = ".")]
         repo: PathBuf,
         #[arg(long)]
         commit: Option<String>,
+        /// A first release whose commit predates the repository's Actions: proceed with no finished verify run (refused once the repository has an earlier release).
+        #[arg(long)]
+        first_release_without_ci: bool,
     },
     /// The release job: preflight, the build checks, the draft with every file.
     Build {
         #[arg(long, default_value = ".")]
         repo: PathBuf,
+        #[arg(long)]
+        first_release_without_ci: bool,
     },
     /// A platform leg (windows or macos): the declared leg check, run against the draft of this commit.
     Leg {
@@ -758,7 +763,7 @@ pub fn run(command: &Command) -> Result<std::process::ExitCode> {
     // R11: a contributed project's releases are not ours to build, publish or mirror.
     match command {
         Command::Preflight { repo, .. }
-        | Command::Build { repo }
+        | Command::Build { repo, .. }
         | Command::Leg { repo, .. }
         | Command::Put { repo, .. }
         | Command::Fetch { repo, .. }
@@ -774,8 +779,15 @@ pub fn run(command: &Command) -> Result<std::process::ExitCode> {
     match command {
         Command::Version { repo } => flow::describe_version(repo, false),
         Command::Platforms { repo } => flow::describe_version(repo, true),
-        Command::Preflight { repo, commit } => flow::preflight_command(repo, commit.as_deref()),
-        Command::Build { repo } => flow::build(repo),
+        Command::Preflight {
+            repo,
+            commit,
+            first_release_without_ci,
+        } => flow::preflight_command(repo, commit.as_deref(), *first_release_without_ci),
+        Command::Build {
+            repo,
+            first_release_without_ci,
+        } => flow::build(repo, *first_release_without_ci),
         Command::Leg { os, repo } => flow::leg(repo, os),
         Command::Put {
             files,

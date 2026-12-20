@@ -67,7 +67,11 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 impl Fixture {
     fn new(manifest: &str, version: &str) -> Fixture {
-        Fixture::with_files(manifest, version, &[])
+        let fixture = Fixture::with_files(manifest, version, &[]);
+        fixture
+            .forge
+            .finished_verify(&fixture.sha.clone(), 1, "success");
+        fixture
     }
 
     /// [`Fixture::new`] with more files in the one commit.
@@ -109,6 +113,9 @@ impl Fixture {
         git(fixture.repo.path(), &["commit", "-q", "-m", "rendered"]);
         fixture.sha = git(fixture.repo.path(), &["rev-parse", "HEAD"]);
         fixture.forge.state.lock().unwrap().head = fixture.sha.clone();
+        fixture
+            .forge
+            .finished_verify(&fixture.sha.clone(), 1, "success");
         fixture
     }
 
@@ -448,6 +455,269 @@ fn the_preflight_refuses_a_stale_source_a_taken_version_and_a_red_verdict() {
         "{}",
         text(&taken)
     );
+}
+
+#[test]
+fn the_preflight_refuses_when_the_newest_finished_verify_run_is_red_or_absent() {
+    // Green goes.
+    let green = Fixture::new(LIBRARY, "1.2.0");
+    assert!(green.ccid(&["release", "preflight"], &[]).status.success());
+    // Red refuses: a newer finished run whose verify failed.
+    green
+        .forge
+        .finished_verify(&green.sha.clone(), 2, "failure");
+    let red = green.ccid(&["release", "preflight"], &[]);
+    assert!(!red.status.success(), "{}", text(&red));
+    assert!(
+        text(&red).contains("verify") && text(&red).contains("failure"),
+        "{}",
+        text(&red)
+    );
+    let red_build = green.ccid(&["release", "build"], &[]);
+    assert!(!red_build.status.success(), "{}", text(&red_build));
+    // None refuses: a commit CI never saw.
+    let unseen = Fixture::with_files(LIBRARY, "1.2.0", &[]);
+    let none = unseen.ccid(&["release", "preflight"], &[]);
+    assert!(!none.status.success(), "{}", text(&none));
+    assert!(
+        text(&none).contains("no finished verify run"),
+        "{}",
+        text(&none)
+    );
+    assert!(
+        text(&none).contains("--first-release-without-ci"),
+        "{}",
+        text(&none)
+    );
+}
+
+#[test]
+fn a_running_newest_run_does_not_hide_the_newest_finished_one() {
+    let fixture = Fixture::new(LIBRARY, "1.2.0");
+    fixture
+        .forge
+        .state
+        .lock()
+        .unwrap()
+        .runs
+        .push(crate::fake_forge::Run {
+            id: 9,
+            workflow_id: "ci.yml".to_owned(),
+            head_sha: fixture.sha.clone(),
+            status: "running".to_owned(),
+            conclusion: None,
+            created_at: "2026-12-19T00:01:00Z".to_owned(),
+            jobs: vec![("verify".to_owned(), "running".to_owned(), None)],
+            gitea_shape: false,
+        });
+    assert!(fixture
+        .ccid(&["release", "preflight"], &[])
+        .status
+        .success());
+    // A finished failure after it still refuses.
+    fixture
+        .forge
+        .finished_verify(&fixture.sha.clone(), 10, "failure");
+    let red = fixture.ccid(&["release", "preflight"], &[]);
+    assert!(!red.status.success(), "{}", text(&red));
+}
+
+/// The Gitea-shaped answers the preflight already read keep working (the other spelling).
+#[test]
+fn the_gitea_shaped_run_and_jobs_still_decide() {
+    let fixture = Fixture::with_files(LIBRARY, "1.2.0", &[]);
+    fixture
+        .forge
+        .finished_verify_gitea(&fixture.sha.clone(), 31, "success");
+    assert!(fixture
+        .ccid(&["release", "preflight"], &[])
+        .status
+        .success());
+    fixture
+        .forge
+        .finished_verify_gitea(&fixture.sha.clone(), 32, "failure");
+    let red = fixture.ccid(&["release", "preflight"], &[]);
+    assert!(!red.status.success(), "{}", text(&red));
+    assert!(text(&red).contains("failure"), "{}", text(&red));
+}
+
+/// Two gating jobs in `[verdict]`: every one must be green in the same newest finished run.
+#[test]
+fn every_gating_job_must_be_green_in_the_newest_finished_run() {
+    let two = LIBRARY.replace(
+        "[jobs.verify]",
+        "[jobs.check-shell-probe]\nscheduler = \"forgejo\"\nchecks = [\"test\"]\nworkflow = \"ci\"\ncommand = [\"ccid:run-declared-checks\"]\n\n\
+         [verdict]\njobs = [\"verify\", \"check-shell-probe\"]\n\n\
+         [jobs.verify]",
+    );
+    assert!(two.contains("check-shell-probe"));
+    // Both green in the newest finished run: the release proceeds.
+    let both = Fixture::with_files(&two, "1.2.0", &[]);
+    both.forge.finished_run(
+        &both.sha.clone(),
+        41,
+        "ci.yml",
+        &[("verify", "success"), ("check-shell-probe", "success")],
+    );
+    let green = both.ccid(&["release", "preflight"], &[]);
+    assert!(green.status.success(), "{}", text(&green));
+    // The second gating job red in that run refuses, naming it.
+    let second_red = Fixture::with_files(&two, "1.2.0", &[]);
+    second_red.forge.finished_run(
+        &second_red.sha.clone(),
+        42,
+        "ci.yml",
+        &[("verify", "success"), ("check-shell-probe", "failure")],
+    );
+    let refused = second_red.ccid(&["release", "preflight"], &[]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(
+        text(&refused).contains("check-shell-probe") && text(&refused).contains("failure"),
+        "{}",
+        text(&refused)
+    );
+    // A gating job the newest finished run does not report is missing, never green.
+    let missing = Fixture::with_files(&two, "1.2.0", &[]);
+    missing
+        .forge
+        .finished_run(&missing.sha.clone(), 43, "ci.yml", &[("verify", "success")]);
+    let refused = missing.ccid(&["release", "preflight"], &[]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(
+        text(&refused).contains("check-shell-probe") && text(&refused).contains("does not report"),
+        "{}",
+        text(&refused)
+    );
+    // And the override does not excuse a finished run: it only covers a commit no run finished.
+    let refused = missing.ccid(&["release", "preflight", "--first-release-without-ci"], &[]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+}
+
+#[test]
+fn the_first_release_override_goes_and_says_so_but_not_after_an_earlier_release() {
+    let fixture = Fixture::with_files(LIBRARY, "1.2.0", &[]);
+    let plain = fixture.ccid(&["release", "preflight"], &[]);
+    assert!(!plain.status.success());
+    let allowed = fixture.ccid(&["release", "preflight", "--first-release-without-ci"], &[]);
+    assert!(allowed.status.success(), "{}", text(&allowed));
+    assert!(
+        text(&allowed).contains("without a finished verify run"),
+        "{}",
+        text(&allowed)
+    );
+    assert!(
+        text(&allowed).contains("--first-release-without-ci"),
+        "{}",
+        text(&allowed)
+    );
+    let built = fixture.ccid(&["release", "build", "--first-release-without-ci"], &[]);
+    assert!(built.status.success(), "{}", text(&built));
+    // With an earlier release the override is refused.
+    let later = Fixture::with_files(LIBRARY, "1.2.0", &[]);
+    {
+        let mut state = later.forge.state.lock().unwrap();
+        state.releases.push(crate::fake_forge::Release {
+            id: 7,
+            tag: "v1.1.0".to_owned(),
+            target: "e".repeat(40),
+            draft: false,
+            prerelease: false,
+            name: "1.1.0".to_owned(),
+            body: String::new(),
+            assets: Vec::new(),
+        });
+    }
+    let refused = later.ccid(&["release", "preflight", "--first-release-without-ci"], &[]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(
+        text(&refused).contains("--first-release-without-ci is refused"),
+        "{}",
+        text(&refused)
+    );
+    assert!(text(&refused).contains("v1.1.0"), "{}", text(&refused));
+    // And without the flag the same commit is refused for having no finished run at all.
+    let plain = later.ccid(&["release", "preflight"], &[]);
+    assert!(!plain.status.success());
+    // An abandoned draft and another program's release are not an earlier release of this program:
+    // the override still goes (a draft is never published, and `cli-v` is not this program's prefix).
+    let ignored = Fixture::with_files(LIBRARY, "1.2.0", &[]);
+    {
+        let mut state = ignored.forge.state.lock().unwrap();
+        state.releases.extend([
+            crate::fake_forge::Release {
+                id: 8,
+                tag: format!("build-{}", ignored.sha),
+                target: ignored.sha.clone(),
+                draft: true,
+                prerelease: false,
+                name: "draft".to_owned(),
+                body: String::new(),
+                assets: Vec::new(),
+            },
+            crate::fake_forge::Release {
+                id: 9,
+                tag: "v0.9.0".to_owned(),
+                target: "d".repeat(40),
+                draft: true,
+                prerelease: false,
+                name: "0.9.0".to_owned(),
+                body: String::new(),
+                assets: Vec::new(),
+            },
+            crate::fake_forge::Release {
+                id: 10,
+                tag: "cli-v9.9.9".to_owned(),
+                target: "c".repeat(40),
+                draft: false,
+                prerelease: false,
+                name: "9.9.9".to_owned(),
+                body: String::new(),
+                assets: Vec::new(),
+            },
+        ]);
+    }
+    let allowed = ignored.ccid(&["release", "preflight", "--first-release-without-ci"], &[]);
+    assert!(allowed.status.success(), "{}", text(&allowed));
+    // A product's own earlier release refuses its own override (its prefix is `cli-v`).
+    let product =
+        "[release.cli]\nkind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"pack\"]\n";
+    let manifest = LIBRARY.replace(
+        "[release]\nkind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"pack\"]\n",
+        product,
+    );
+    assert!(manifest.contains("[release.cli]"));
+    let later_product = Fixture::with_files(&manifest, "1.2.0", &[]);
+    {
+        let mut state = later_product.forge.state.lock().unwrap();
+        state.releases.extend([
+            crate::fake_forge::Release {
+                id: 11,
+                tag: "v1.1.0".to_owned(),
+                target: "b".repeat(40),
+                draft: false,
+                prerelease: false,
+                name: "1.1.0".to_owned(),
+                body: String::new(),
+                assets: Vec::new(),
+            },
+            crate::fake_forge::Release {
+                id: 12,
+                tag: "cli-v1.1.0".to_owned(),
+                target: "a".repeat(40),
+                draft: false,
+                prerelease: false,
+                name: "1.1.0".to_owned(),
+                body: String::new(),
+                assets: Vec::new(),
+            },
+        ]);
+    }
+    let refused = later_product.ccid(
+        &["release", "preflight", "--first-release-without-ci"],
+        &[("CCID_RELEASE_PRODUCT", "cli")],
+    );
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(text(&refused).contains("cli-v1.1.0"), "{}", text(&refused));
 }
 
 #[test]
@@ -810,7 +1080,11 @@ mod pack_release {
             .filter(|(path, _)| with_constraints || !path.ends_with("build-constraints.txt"))
             .map(|(path, text)| (*path, text.as_str()))
             .collect();
-        Fixture::with_files(PACKED, "1.2.0", &files)
+        let fixture = Fixture::with_files(PACKED, "1.2.0", &files);
+        fixture
+            .forge
+            .finished_verify(&fixture.sha.clone(), 1, "success");
+        fixture
     }
 
     #[test]

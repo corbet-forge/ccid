@@ -90,7 +90,15 @@ holds the draft (`cancel-in-progress: false`).
 **`ccid release build`** (the release job)
 
 1. Preflight: the source is the tip of `main`; neither a release nor a tag `v<version>` exists (a version
-   is released once); the commit's `ccid/verdict` status is not red (an absent one is noted, not refused).
+   is released once); the commit's `ccid/verdict` status is not red (an absent one is noted, not refused);
+   and every gating job (each of `[verdict] jobs`, else `verify`) is green in the newest *finished*
+   run of the exact commit being released, in the workflow that job declares — a run that is still
+   waiting or running does not decide, an older finished one does. With no finished run CI never saw
+   the commit and the release is refused; a red or missing gating job in that run refuses the same
+   way, naming the job. The one exception is a program's first release whose Actions came on after
+   the commit: `--first-release-without-ci` proceeds, says plainly that it released without a
+   finished gating run, and is refused once the program has an earlier published release (an
+   abandoned draft, a prerelease, or another program's release in the same repository does not count).
 3. The `build` checks run (`ccid check`) with the credentials removed from their environment; they leave the
    release's files in `$CCID_RELEASE_DIR`: one flat directory, plain file names, no `SHA256SUMS`.
 4. The draft `build-<commit>` is created (target: the commit) and every file is uploaded, checked by size on
@@ -244,8 +252,8 @@ the primary's side (R8, R45); no job runs on a copy and ccid renders nothing for
 
 ```
 ccid release version | platforms [--repo .]
-ccid release preflight [--repo .] [--commit SHA]
-ccid release build | promote [--repo .]            (the jobs; started by ccid job-run)
+ccid release preflight [--repo .] [--commit SHA] [--first-release-without-ci]
+ccid release build [--first-release-without-ci] | promote [--repo .]            (the jobs; started by ccid job-run)
 ccid release leg windows|macos [--repo .]          (the jobs; started by ccid job-run)
 ccid release put FILE... | fetch [NAME...] --into DIR | discard | sums DIR
 ```

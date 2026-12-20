@@ -409,6 +409,110 @@ impl Forge {
         }
     }
 
+    /// The tag of an earlier release of the releasing program, if one exists: a published release
+    /// (not a draft, and not a prerelease when the forge says so) whose tag carries the program's tag
+    /// prefix (`v` for the single form, `<product>-v` for a product: the part before the version, as
+    /// [`super::Config::public_tag`] forms it). An abandoned draft or another program's release in the
+    /// same repository is not an earlier release of this program and does not count; the draft of the
+    /// commit being released (`own_tag`, which a resumed release may already hold) never counts either.
+    pub fn earlier_release(&self, own_tag: &str, prefix: &str) -> Result<Option<String>> {
+        for page in 1..=20 {
+            let reply = self.expect("GET", &format!("releases?limit=50&page={page}"), None, 60)?;
+            let list: Vec<serde_json::Value> = serde_json::from_slice(&reply.body)
+                .map_err(|_| failure("the forge's release list is not a JSON array"))?;
+            for item in &list {
+                let tag = item.get("tag_name").and_then(|t| t.as_str()).unwrap_or("");
+                if tag == own_tag || !tag.starts_with(prefix) {
+                    continue;
+                }
+                if item.get("draft").and_then(|d| d.as_bool()) == Some(true) {
+                    continue;
+                }
+                if item.get("prerelease").and_then(|p| p.as_bool()) == Some(true) {
+                    continue;
+                }
+                return Ok(Some(tag.to_owned()));
+            }
+            if list.is_empty() {
+                return Ok(None);
+            }
+        }
+        Err(failure("too many releases to scan for an earlier release"))
+    }
+
+    /// The outcomes of jobs `jobs` in the newest FINISHED run of workflow `workflow_file` at commit
+    /// `sha`: `(run id, one outcome per job the run reported)`, or `None` when no finished run of the
+    /// workflow at that commit reported any of them. A run still waiting or running is skipped, never
+    /// taken as the newest, so an older finished run decides; a finished run that reported none of the
+    /// jobs does not decide either. Unreadable answers are errors, never a pass.
+    pub fn finished_jobs(
+        &self,
+        sha: &str,
+        workflow_file: &str,
+        jobs: &[String],
+    ) -> Result<Option<(u64, Vec<FinishedJob>)>> {
+        let reply = self.expect(
+            "GET",
+            &format!("actions/runs?head_sha={sha}&limit=50"),
+            None,
+            60,
+        )?;
+        let value = Self::json(&reply)?;
+        let runs = run_list(&value)
+            .ok_or_else(|| failure("the forge's run list is not a JSON array"))?
+            .iter()
+            .filter(|run| run_matches_workflow(run, workflow_file))
+            .filter(|run| run_matches_sha(run, sha))
+            .filter(|run| run_outcome(run).is_some_and(|(finished, _, _)| finished))
+            .cloned()
+            .collect::<Vec<_>>();
+        // Newest first: the API lists newest first, and created / created_at / id say so too when present.
+        let mut runs: Vec<&serde_json::Value> = runs.iter().collect();
+        runs.sort_by_key(|run| std::cmp::Reverse(run_recency(run)));
+        for run in runs {
+            let Some(id) = run.get("id").and_then(|id| id.as_u64()) else {
+                continue;
+            };
+            let found = self.jobs_in_run(id, jobs)?;
+            if !found.is_empty() {
+                return Ok(Some((id, found)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The outcomes of jobs `jobs` of run `id`, in the order `jobs` names them; a job the run did not
+    /// report is absent from the result.
+    fn jobs_in_run(&self, id: u64, jobs: &[String]) -> Result<Vec<FinishedJob>> {
+        let mut held: Vec<serde_json::Value> = Vec::new();
+        for page in 1..=20 {
+            let reply = self.expect(
+                "GET",
+                &format!("actions/runs/{id}/jobs?limit=100&page={page}"),
+                None,
+                60,
+            )?;
+            let value = Self::json(&reply)?;
+            let listed = job_list(&value)
+                .ok_or_else(|| failure("the forge's job list is not a JSON array"))?;
+            held.extend(listed.iter().cloned());
+            if listed.len() < 100 {
+                break;
+            }
+            if page == 20 {
+                return Err(failure(format!("too many jobs to scan run {id}")));
+            }
+        }
+        Ok(jobs
+            .iter()
+            .filter_map(|job| {
+                held.iter()
+                    .find(|item| item.get("name").and_then(|n| n.as_str()) == Some(job.as_str()))
+                    .map(|item| finished_job_of(id, job, item))
+            })
+            .collect())
+    }
+
     pub fn create_draft(&self, tag: &str, sha: &str, title: &str, notes: &str) -> Result<()> {
         let body = serde_json::json!({
             "tag_name": tag, "target_commitish": sha, "name": title, "body": notes,
@@ -521,7 +625,171 @@ impl Forge {
     }
 }
 
+/// The outcome of one job in one finished run, as the release preflight judges it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedJob {
+    pub run_id: u64,
+    pub job: String,
+    /// Whether the job finished at all; an unfinished job of a finished run is not success.
+    pub finished: bool,
+    /// The job's terminal state (`success`, `failure`, ...), when it has one.
+    pub status: Option<String>,
+}
+
+/// The `workflow_runs` (or a bare array) of a run-list answer.
+fn run_list(value: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    value
+        .get("workflow_runs")
+        .and_then(|runs| runs.as_array())
+        .or_else(|| value.as_array())
+}
+
+/// The jobs of a job-list answer: a bare array (the Forgejo shape) or an object holding `jobs`.
+fn job_list(value: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    value
+        .as_array()
+        .or_else(|| value.get("jobs").and_then(|jobs| jobs.as_array()))
+}
+
+/// Whether a run is a run of workflow file `file` (`workflow_id` is the file, `path` names it before the `@`).
+fn run_matches_workflow(run: &serde_json::Value, file: &str) -> bool {
+    run.get("workflow_id")
+        .and_then(|v| v.as_str())
+        .is_some_and(|id| id == file || id.rsplit('/').next() == Some(file))
+        || run
+            .get("path")
+            .and_then(|v| v.as_str())
+            .is_some_and(|p| p.split('@').next().and_then(|p| p.rsplit('/').next()) == Some(file))
+}
+
+/// Whether a run names exactly `sha` as its head commit (a run that names no commit cannot be taken
+/// for it). Forgejo names it `commit_sha`; `head_sha` is the other spelling.
+fn run_matches_sha(run: &serde_json::Value, sha: &str) -> bool {
+    run.get("commit_sha")
+        .and_then(|v| v.as_str())
+        .or_else(|| run.get("head_sha").and_then(|v| v.as_str()))
+        .map(|head| head.eq_ignore_ascii_case(sha))
+        .unwrap_or(false)
+}
+
+/// `(finished, conclusion, status)` of a run or job answer. Forgejo answers a finished run with
+/// `status: "completed"` and a `conclusion`; the answers ccid already reads carry the terminal state in
+/// `status` itself (`success`, `waiting`, ...). Either spelling is finished only with a terminal state
+/// beside it: `completed` needs a conclusion, and a bare `success`/`failure`/`cancelled`/`skipped` is one.
+fn run_outcome(value: &serde_json::Value) -> Option<(bool, Option<String>, Option<String>)> {
+    let status = value
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let conclusion = value
+        .get("conclusion")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let finished = match (status.as_deref(), conclusion.as_deref()) {
+        (Some("completed"), Some(_)) => true,
+        (Some("completed"), None) => false,
+        (Some(state), _) => matches!(
+            state,
+            "success" | "failure" | "cancelled" | "skipped" | "timed_out"
+        ),
+        (None, Some(_)) => true,
+        (None, None) => false,
+    };
+    Some((finished, conclusion, status))
+}
+
+fn finished_job_of(run_id: u64, job: &str, item: &serde_json::Value) -> FinishedJob {
+    let (finished, conclusion, status) = run_outcome(item).unwrap_or((false, None, None));
+    FinishedJob {
+        run_id,
+        job: job.to_owned(),
+        finished,
+        status: conclusion.or(status),
+    }
+}
+
+/// How new a run is: its creation time (`created` on Forgejo, `created_at` in the other spelling),
+/// else its id (ids grow as runs are created).
+fn run_recency(run: &serde_json::Value) -> (String, u64) {
+    let created = run
+        .get("created")
+        .and_then(|v| v.as_str())
+        .or_else(|| run.get("created_at").and_then(|v| v.as_str()))
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let id = run.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+    (created, id)
+}
+
 /// curl exit codes of a transport that may work a moment later.
 fn is_transient(code: i32) -> bool {
     matches!(code, 6 | 7 | 18 | 28 | 35 | 52 | 55 | 56)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_is_finished_only_with_a_terminal_state() {
+        let outcome = |status: &str, conclusion: Option<&str>| {
+            let mut value = serde_json::json!({ "status": status });
+            if let Some(conclusion) = conclusion {
+                value["conclusion"] = serde_json::Value::String(conclusion.to_owned());
+            }
+            run_outcome(&value).unwrap()
+        };
+        assert!(outcome("completed", Some("success")).0);
+        assert!(!outcome("completed", None).0);
+        assert!(!outcome("in_progress", None).0);
+        assert!(!outcome("waiting", None).0);
+        assert!(outcome("success", None).0);
+        assert!(outcome("failure", None).0);
+    }
+
+    #[test]
+    fn a_run_names_its_workflow_file_and_its_exact_commit() {
+        let sha = "a".repeat(40);
+        // The Forgejo shape: commit_sha, workflow_id the file, created, a bare terminal status.
+        let run = serde_json::json!({
+            "id": 7, "workflow_id": "ci.yml", "commit_sha": sha,
+            "status": "success", "created": "2026-12-20T00:00:00Z",
+        });
+        assert!(run_matches_workflow(&run, "ci.yml"));
+        assert!(!run_matches_workflow(&run, "release.yml"));
+        assert!(run_matches_sha(&run, &sha));
+        assert!(!run_matches_sha(&run, &"b".repeat(40)));
+        assert_eq!(run_recency(&run), ("2026-12-20T00:00:00Z".to_owned(), 7));
+        assert!(run_outcome(&run).unwrap().0);
+        // The other spellings still read.
+        let older = serde_json::json!({
+            "id": 3, "workflow_id": "ci.yml", "head_sha": sha,
+            "status": "completed", "conclusion": "success",
+            "created_at": "2026-12-19T00:00:00Z",
+        });
+        assert!(run_matches_sha(&older, &sha));
+        assert_eq!(run_recency(&older), ("2026-12-19T00:00:00Z".to_owned(), 3));
+        let by_path =
+            serde_json::json!({ "path": "o/r/.forgejo/workflows/ci.yml@refs/heads/main" });
+        assert!(run_matches_workflow(&by_path, "ci.yml"));
+        // No commit named: never taken for the sha.
+        assert!(!run_matches_sha(&serde_json::json!({ "id": 1 }), &sha));
+    }
+
+    #[test]
+    fn a_job_list_is_a_bare_array_or_an_object_holding_jobs() {
+        let bare = serde_json::json!([{ "name": "verify", "status": "success" }]);
+        assert_eq!(job_list(&bare).unwrap().len(), 1);
+        let held = serde_json::json!({ "jobs": [{ "name": "verify", "status": "success" }] });
+        assert_eq!(job_list(&held).unwrap().len(), 1);
+        assert!(job_list(&serde_json::json!({ "total_count": 0 })).is_none());
+        let job = finished_job_of(4, "verify", &bare[0]);
+        assert!(job.finished && job.status.as_deref() == Some("success"));
+        let running = finished_job_of(
+            5,
+            "verify",
+            &serde_json::json!({ "name": "verify", "status": "running" }),
+        );
+        assert!(!running.finished);
+    }
 }
