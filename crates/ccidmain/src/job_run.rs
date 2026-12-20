@@ -507,35 +507,23 @@ pub fn fetch_push_range(
     fetch_depth(dir, want, token, pace, "2147483647")
 }
 
-/// The line `ccid capabilities` prints when a `--local` run stages siblings through git's credential helper and never puts the
-/// secret on a command line: a caller that hands a `--local` run a read credential (runner-suite) asks first.
+/// The line `ccid capabilities` prints when a `--local` run stages siblings only through the credential helpers git has configured
+/// (no secret on a command line, no helper of ccid's own): a caller that hands a `--local` run a read credential (runner-suite)
+/// gives it to a ccid that prints this line and to no other.
 pub const LOCAL_SIBLING_CREDENTIAL_CAPABILITY: &str = "local-sibling-credential-helper";
 
 /// The `-c` arguments that authenticate one fetch. A job token goes in as a request header (the runner's way). An EMPTY token (a
-/// `--local` run, see [`local_read_credential`]) puts no secret into the command line or into the `GIT_CONFIG_PARAMETERS` that git
-/// hands to its own child processes: git asks its configured credential helper, or, when `CCID_FORGE_TOKEN` is set, a helper that
-/// reads that variable from the environment (the argument holds the variable's name, never its value).
+/// `--local` run, see [`local_read_credential`]) adds nothing: no secret in the command line or in the `GIT_CONFIG_PARAMETERS` that git
+/// hands to its own child processes, and no helper of ccid's own: git asks the credential helpers that are configured for the host
+/// (the workstation's, or the file-backed one a runner-suite sandbox installs, each of which checks protocol, host and operation).
 fn fetch_auth_args(token: &str) -> Vec<String> {
-    let env_token = std::env::var("CCID_FORGE_TOKEN").unwrap_or_default();
-    fetch_auth_args_for(token, !env_token.is_empty())
-}
-
-fn fetch_auth_args_for(token: &str, env_token_set: bool) -> Vec<String> {
-    if !token.is_empty() {
-        return vec![
-            "-c".into(),
-            format!("http.extraHeader=Authorization: token {token}"),
-        ];
+    if token.is_empty() {
+        return Vec::new();
     }
-    if env_token_set {
-        return vec![
-            "-c".into(),
-            "credential.helper=".into(),
-            "-c".into(),
-            "credential.helper=!f() { echo username=x-access-token; echo \"password=$CCID_FORGE_TOKEN\"; }; f".into(),
-        ];
-    }
-    Vec::new()
+    vec![
+        "-c".into(),
+        format!("http.extraHeader=Authorization: token {token}"),
+    ]
 }
 
 /// `fetch` with a chosen depth: `1` for the checkout, `2147483647` (git's "everything", it also converts a shallow copy
@@ -1509,15 +1497,13 @@ fn prepare_job_fetch_keys(plan: &jobs::Plan) -> Result<Option<String>> {
     })
 }
 
-/// Whether a `--local` run holds a read credential for staging siblings: `CCID_FORGE_TOKEN` when set, else what `git credential fill`
-/// answers for the forge host without prompting (the helper the workstation already uses for it). Only the fact is returned: the
-/// secret is dropped here and never copied into a command line (see [`fetch_auth_args`]); the sibling fetches ask the same helper.
+/// Whether a `--local` run holds a read credential for staging siblings: what `git credential fill` answers for the forge host
+/// without prompting (the helper the workstation already uses for it). `CCID_FORGE_TOKEN` is not read here: a `--local` run has no
+/// helper of its own to hand it to git, and the sibling fetches ask only the helpers git has configured. Only the fact is returned:
+/// the secret is dropped here and never copied into a command line (see [`fetch_auth_args`]).
 #[cfg(unix)]
 fn local_read_credential(server_url: &str, pace: &Pace) -> Result<()> {
     use std::io::Write;
-    if std::env::var("CCID_FORGE_TOKEN").is_ok_and(|t| !t.is_empty()) {
-        return Ok(());
-    }
     let (scheme, rest) = server_url
         .split_once("://")
         .unwrap_or(("https", server_url));
@@ -1543,7 +1529,7 @@ fn local_read_credential(server_url: &str, pace: &Pace) -> Result<()> {
     if answered {
         Ok(())
     } else {
-        Err(failure("--local cannot stage sibling repositories: no read credential (set CCID_FORGE_TOKEN, or let the git credential helper answer for the forge host)"))
+        Err(failure("--local cannot stage sibling repositories: no read credential (let a git credential helper answer for the forge host)"))
     }
 }
 
@@ -1770,7 +1756,7 @@ pub fn run(options: &Options, pace: &Pace) -> Result<ExitCode> {
             None,
         )?;
         // A job that declares siblings stages them read-only from the forge, with the READ credential the workstation already has
-        // (CCID_FORGE_TOKEN, else the git credential helper's answer for the forge host); never a write token, never a prompt.
+        // (the git credential helper's answer for the forge host); never a write token, never a prompt.
         let staged = if plan.siblings.is_empty() {
             None
         } else {
@@ -2584,17 +2570,13 @@ mod tests {
         assert!(fetches[1].starts_with("/dev/null|0|"), "{fetches:?}");
     }
 
-    /// A `--local` run stages siblings with an empty token: no argument of any git process carries a secret or an Authorization header,
-    /// with or without `CCID_FORGE_TOKEN` (the helper it then names reads the variable; the argument holds the name only).
+    /// A `--local` run stages siblings with an empty token: no argument of any git process carries a secret, an Authorization header or a
+    /// helper of ccid's own, whether or not `CCID_FORGE_TOKEN` is set (it is not read); a job token on a runner stays a header.
     #[test]
-    fn an_empty_token_puts_no_secret_into_the_fetch_arguments() {
-        assert!(fetch_auth_args_for("", false).is_empty());
-        let with_env = fetch_auth_args_for("", true).join(" ");
-        assert!(with_env.contains("$CCID_FORGE_TOKEN"), "{with_env}");
-        assert!(!with_env.contains("extraHeader"), "{with_env}");
-        // a job token on a runner stays the header it always was
+    fn an_empty_token_puts_no_secret_and_no_helper_into_the_fetch_arguments() {
+        assert!(fetch_auth_args("").is_empty());
         assert_eq!(
-            fetch_auth_args_for("tok", false),
+            fetch_auth_args("tok"),
             ["-c", "http.extraHeader=Authorization: token tok"]
         );
     }
