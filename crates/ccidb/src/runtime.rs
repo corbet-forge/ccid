@@ -103,6 +103,8 @@ pub(crate) const NIXPKGS_NAR_HASH: &str = "sha256-IItrdb7Puk05RqOBWZYFC5X6Wl1sJm
 /// runtime never runs nix and installs nothing: it uses what is provisioned there and refuses, naming what is
 /// missing, otherwise (a host without the nix daemon, such as the release publish host's build unit).
 pub const PROVISIONED_ENV: &str = "CCID_RUNTIME_PROVISIONED";
+/// The nix store directory when `NIX_STORE_DIR` does not name another (as for nix itself).
+const NIX_STORE: &str = "/nix/store";
 /// What `ccid capabilities` prints about the runtime, one name per line, so a caller can refuse to rely on a mode this
 /// ccid lacks instead of failing halfway: `runtime-run` (a command with the `[runtime]` provisioned), `runtime-provision`
 /// (the prep command) and `runtime-provisioned` (runtime-run without nix from a directory named by [`PROVISIONED_ENV`]).
@@ -243,7 +245,7 @@ pub use setup::{prepare, provision, Prepared, Setup};
 mod setup {
     use super::{
         namespace, Runtime, BASE_TOOLS, FREEBSD_CC, FREEBSD_SUFFIX, NIXPKGS_NAR_HASH,
-        NIXPKGS_REVISION, PROVISIONED_ENV,
+        NIXPKGS_REVISION, NIX_STORE, PROVISIONED_ENV,
     };
     use crate::{failure, toolchain, Environment, Result};
     use std::{
@@ -489,9 +491,13 @@ mod setup {
 
     /// The store paths `dir` holds for `tools` (no nix, no daemon: a file read and a look at each path), or the
     /// refusal that names what is missing.
+    /// `store` is the nix store directory (`NIX_STORE_DIR`, else `/nix/store`): every recorded path must be one of its
+    /// entries. The directory is filled by a more privileged step for an isolated build, so a record naming any other
+    /// directory (which would put it on the build's PATH) is refused by name, never trusted.
     pub(crate) fn provisioned_tools(
         dir: &Path,
         tools: &[String],
+        store: &Path,
     ) -> std::result::Result<Vec<PathBuf>, String> {
         let wanted = all_tools(tools);
         let file = dir.join("tools").join(format!("{}.json", tool_key(tools)));
@@ -526,6 +532,21 @@ mod setup {
             return Err(format!(
                 "[runtime] {} names no store path; {advice}",
                 file.display()
+            ));
+        }
+        // An entry of the store itself: its parent is the store, literally (no `..`, no deeper or other directory).
+        if let Some(outside) = record.paths.iter().find(|path| {
+            path.parent() != Some(store)
+                || !matches!(
+                    path.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                )
+        }) {
+            return Err(format!(
+                "[runtime] the provisioned path {} of {} is not an entry of the nix store {}; {advice}",
+                outside.display(),
+                file.display(),
+                store.display()
             ));
         }
         if let Some(gone) = record
@@ -694,7 +715,11 @@ mod setup {
         // A provisioned runtime (CCID_RUNTIME_PROVISIONED) runs no nix and installs nothing.
         let provisioned = get(environment, PROVISIONED_ENV).map(PathBuf::from);
         let tool_paths = match &provisioned {
-            Some(dir) => match provisioned_tools(dir, &tools) {
+            Some(dir) => match provisioned_tools(
+                dir,
+                &tools,
+                Path::new(get(environment, "NIX_STORE_DIR").unwrap_or(OsStr::new(NIX_STORE))),
+            ) {
                 Ok(paths) => paths,
                 Err(message) => return Ok(Setup::Refused(message)),
             },

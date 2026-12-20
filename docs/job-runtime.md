@@ -186,7 +186,8 @@ installs a declared `[toolchain]` into its environment's Rust homes under the sh
 to run with `CCID_RUNTIME_PROVISIONED` set.
 
 With `CCID_RUNTIME_PROVISIONED=<dir>` the runtime never runs nix and installs nothing: it reads the tool set's record,
-checks that each store path is still there, takes the fleet data from `<dir>/fleet.json` when `CCID_FLEET_FILE` is not
+checks that each recorded path is an entry of the nix store (`NIX_STORE_DIR`, else `/nix/store`; any other
+directory is refused by name, since the record is written by a more privileged step for an isolated build) and is still there, takes the fleet data from `<dir>/fleet.json` when `CCID_FLEET_FILE` is not
 set, and accepts a `[toolchain]` only when it is already installed. Anything missing is refused with exit 1, naming
 it (the tool set and the record file with the prep command, a store path that is gone, a toolchain that is not
 installed). State, locks and scratch are as without it: `CI_CACHE_ROOT` (or `CARGO_HOME`) must be writable.

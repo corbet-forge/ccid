@@ -929,8 +929,11 @@ fn a_provisioned_runtime_runs_without_nix_and_refuses_what_is_not_provisioned() 
     let probe = "command -v python3-runtime-probe > \"$OUT/path\"";
     // The repository URL exactly as cidr's spool hands it over for a checkout without origin: `{forge}/{owner}/{repo}.git`.
     let spool_url = format!("{REPOSITORY_URL}.git");
+    // The fake store stands for /nix/store: provisioned paths must be its entries.
+    let store = fixture.root.join("store").display().to_string();
     let offline = [
         ("CCID_RUNTIME_PROVISIONED", provisioned_text.as_str()),
+        ("NIX_STORE_DIR", store.as_str()),
         ("CI_REPOSITORY_URL", spool_url.as_str()),
         ("CCID_FLEET_FILE", ""),
         ("CCID_CHANNEL_FILE", ""),
@@ -984,6 +987,44 @@ fn a_provisioned_runtime_runs_without_nix_and_refuses_what_is_not_provisioned() 
         "{}",
         text(&output)
     );
+    // A record naming a directory outside the store (it exists, it holds the tool) is refused by name: the record is
+    // written by the prep step, and nothing but store entries may reach the build's PATH. So is a `..` way out.
+    let outside = fixture.root.join("outside/python3");
+    stub(&outside.join("bin/python3-runtime-probe"), "exit 0");
+    for path in [
+        outside.display().to_string(),
+        format!("{store}/../outside/python3"),
+        // Its parent is the store, literally; it names the store's parent all the same.
+        format!("{store}/.."),
+    ] {
+        fs::write(
+            &records[0],
+            record_text.replace(
+                &fixture.root.join("store/python3").display().to_string(),
+                &path,
+            ),
+        )
+        .unwrap();
+        let output = run(&["runtime-run", "--repo", ".", "--", "true"], &offline);
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("is not an entry of the nix store"),
+            "{}",
+            text(&output)
+        );
+    }
+    // Without NIX_STORE_DIR the store is /nix/store, and the fake store's paths are outside it.
+    let mut real_store = offline;
+    real_store[1] = ("NIX_STORE_DIR", "");
+    fs::write(&records[0], &record_text).unwrap();
+    let output = run(&["runtime-run", "--repo", ".", "--", "true"], &real_store);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("is not an entry of the nix store /nix/store"),
+        "{}",
+        text(&output)
+    );
     fs::write(&records[0], record_text).unwrap();
     assert!(
         !fixture.root.join("log/nix").exists(),
@@ -1028,6 +1069,10 @@ fn a_provisioned_runtime_installs_no_toolchain() {
         .envs(fixture.environment(&[
             ("CI_REPOSITORY_URL", REPOSITORY_URL),
             ("CCID_RUNTIME_PROVISIONED", &provisioned_text),
+            (
+                "NIX_STORE_DIR",
+                &fixture.root.join("store").display().to_string(),
+            ),
         ]))
         .current_dir(&fixture.repo)
         .args(["runtime-run", "--repo", ".", "--", "true"])
