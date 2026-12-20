@@ -208,14 +208,23 @@ fn agree(packages: &[Package], release_version: &str) -> Result<()> {
     Err(failure(message))
 }
 
-/// PyPI's file-name form of a project name: lower case, `-` and `.` as `_` (the rule the publisher uses).
-fn normalised(name: &str) -> String {
-    name.chars()
-        .map(|c| match c {
-            '-' | '.' => '_',
-            c => c.to_ascii_lowercase(),
-        })
-        .collect()
+/// PyPI's file-name form of a project name: lower case, every run of `-`, `_` and `.` as one `_` (PEP 503's
+/// normalisation with `_`, which the build backends use for the sdist and wheel names).
+pub(crate) fn normalised(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut in_run = false;
+    for c in name.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            if !in_run {
+                out.push('_');
+            }
+            in_run = true;
+        } else {
+            out.push(c.to_ascii_lowercase());
+            in_run = false;
+        }
+    }
+    out
 }
 
 /// The npm tarball name: a scoped `@scope/name` becomes `scope-name`.

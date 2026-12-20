@@ -124,14 +124,9 @@ fn string_at<'a>(table: &'a toml::Value, path: &[&str]) -> Option<&'a str> {
     at.as_str()
 }
 
-/// The PyPI file-name form of a project name (pack.rs: lower case, `-` and `.` as `_`).
+/// The PyPI file-name form of a project name: pack.rs's own rule, so the two never differ.
 fn norm_pypi(name: &str) -> String {
-    name.chars()
-        .map(|c| match c {
-            '-' | '.' => '_',
-            c => c.to_ascii_lowercase(),
-        })
-        .collect()
+    crate::pack::normalised(name)
 }
 
 /// The npm tarball stem of a package name (pack.rs: `@scope/name` as `scope-name`).
@@ -261,14 +256,36 @@ fn crate_order(repo: &Path, crates: &[PackedCrate]) -> Result<Vec<String>> {
             }
         }
         let base = repo.join(&packed.dir);
+        let workspace = workspace_root(repo, &base)?;
         let mut deps = BTreeSet::new();
-        for dependency in tables
+        for (key, dependency) in tables
             .iter()
             .filter_map(|t| t.as_table())
-            .flat_map(|t| t.values())
+            .flat_map(|t| t.iter())
         {
-            if let Some(path) = dependency.get("path").and_then(toml::Value::as_str) {
-                if let Some(name) = by_dir.get(&canonical(&base.join(path))) {
+            // `key = { workspace = true }` takes its path from the root's [workspace.dependencies], relative to the root.
+            let inherited = dependency
+                .get("workspace")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false);
+            let found = if inherited {
+                workspace.as_ref().and_then(|(root, table)| {
+                    let path = table
+                        .get("workspace")?
+                        .get("dependencies")?
+                        .get(key)?
+                        .get("path")?
+                        .as_str()?;
+                    Some(root.join(path))
+                })
+            } else {
+                dependency
+                    .get("path")
+                    .and_then(toml::Value::as_str)
+                    .map(|path| base.join(path))
+            };
+            if let Some(dir) = found {
+                if let Some(name) = by_dir.get(&canonical(&dir)) {
                     if *name != packed.name {
                         deps.insert(name.clone());
                     }
@@ -278,6 +295,33 @@ fn crate_order(repo: &Path, crates: &[PackedCrate]) -> Result<Vec<String>> {
         edges.insert(packed.name.clone(), deps);
     }
     topo_sort(&nodes, &edges)
+}
+
+/// The workspace a crate directory belongs to: the nearest directory from `dir` up to the repository root whose
+/// `Cargo.toml` has a `[workspace]` table, with that manifest. None when there is none inside the repository.
+fn workspace_root(repo: &Path, dir: &Path) -> Result<Option<(std::path::PathBuf, toml::Value)>> {
+    let mut at = Some(dir);
+    while let Some(candidate) = at {
+        let manifest = candidate.join("Cargo.toml");
+        if manifest.is_file() {
+            let text = fs::read_to_string(&manifest).map_err(|error| {
+                failure(format!(
+                    "convert cannot read {}: {error}",
+                    manifest.display()
+                ))
+            })?;
+            let table: toml::Value = toml::from_str(&text)
+                .map_err(|error| failure(format!("{} is not TOML: {error}", manifest.display())))?;
+            if table.get("workspace").is_some() {
+                return Ok(Some((candidate.to_path_buf(), table)));
+            }
+        }
+        if candidate == repo {
+            break;
+        }
+        at = candidate.parent();
+    }
+    Ok(None)
 }
 
 /// Topological order (dependencies first); ties by name. A cycle is refused naming it.
@@ -948,6 +992,9 @@ mod tests {
     #[test]
     fn the_pypi_name_is_pep503_normalised() {
         assert_eq!(norm_pypi("My.Package-Name"), "my_package_name");
+        // A run of separators is one `_`, as PEP 503 and the wheel name have it.
+        assert_eq!(norm_pypi("a--b.c"), "a_b_c");
+        assert_eq!(norm_pypi("A_-_B"), "a_b");
     }
 
     #[test]
@@ -996,6 +1043,44 @@ mod tests {
         .unwrap();
         let at = |name: &str| text.find(&format!("\"{name}-{{version}}.crate\"")).unwrap();
         assert!(at("m") < at("z") && at("z") < at("a"), "m, z, a: {text}");
+    }
+
+    #[test]
+    fn a_dependency_inherited_from_the_workspace_orders_the_crates() {
+        // `a` inherits `z` from [workspace.dependencies]: its path is relative to the root, not to `a`.
+        let repo = library_repo(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/a\", \"crates/z\"]\n\
+                 [workspace.dependencies]\nz = { path = \"crates/z\", version = \"1.0.0\" }\n",
+            ),
+            (
+                "crates/a/Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"1.0.0\"\n[dependencies]\nz = { workspace = true }\n",
+            ),
+            (
+                "crates/z/Cargo.toml",
+                "[package]\nname = \"z\"\nversion = \"1.0.0\"\n",
+            ),
+        ]);
+        let checks = BTreeMap::from([
+            (
+                "pack-a".to_owned(),
+                pack_check(Some("crates/a"), None, None),
+            ),
+            (
+                "pack-z".to_owned(),
+                pack_check(Some("crates/z"), None, None),
+            ),
+        ]);
+        let text = library_convert(
+            repo.path(),
+            "kind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"pack-a\", \"pack-z\"]\nregistries = [\"crates\"]\n",
+            &checks,
+        )
+        .unwrap();
+        let at = |name: &str| text.find(&format!("\"{name}-{{version}}.crate\"")).unwrap();
+        assert!(at("z") < at("a"), "z before a: {text}");
     }
 
     #[test]
