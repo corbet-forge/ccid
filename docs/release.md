@@ -261,4 +261,4 @@ JSR; JSR is now left out until it can be published from our side (see JSR above)
 A library's own packing code (a `release-check.py`, a `publish.py`, the packing steps of a GitHub release workflow)
 goes with them: `kind = "pack"` makes the files, the publisher uploads them.
 
-At `render_schema = 3` the notes end with a "Security and dependencies" section ([security.md](security.md)); a fork gets none.
+At `render_schema = 3` the notes end with a "Security and dependencies" section ([security.md](security.md)); a fork gets none. Under cidr, every promoted release carries a `release-record.json` written by the release itself (covered by `SHA256SUMS`), and ccid's own releases do too, so the channel guard reads each row's record anonymously from the public forge release instead of a staged file.

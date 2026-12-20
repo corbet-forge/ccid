@@ -187,7 +187,7 @@ fn fetch_release(
 /// Refuses a channel row whose revision has no release record, or whose sha256 differs from the record.
 /// Reads cidr's `release-record.json` bytes (cidr `src/release/record.rs`: schema, program, commit, assets
 /// with platform/name/size/sha256/url) and checks them against one channel entry. A pure function over the
-/// record bytes, so the deployment that can reach the forge supplies the record (see the test below);
+/// record bytes, so the channel test fetches the record the release itself wrote (see the test below);
 /// verify itself stays forge-independent.
 fn recording_guard(data: &[u8], revision: &str, digest: &str) -> Result<(), String> {
     let record: Value = serde_json::from_slice(data)
@@ -230,25 +230,122 @@ fn recording_guard(data: &[u8], revision: &str, digest: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// When a release record is staged for the channel check (`CCID_RELEASE_RECORD_DIR` names the directory
-/// holding `release-record.json` per revision, or `CCID_RELEASE_RECORD` names the file directly), every
-/// channel row must have one and its sha256 must match it; without a record staged the check is skipped
-/// (a workstation / verify run reads no forge). The deployment must supply the record: the generic package
-/// registry listing needs a token this test has not got, so the record arrives as a file.
+/// Channel rows released before ccid released through cidr: their releases carry no `release-record.json`,
+/// because the release itself did not write one then. This list only ever shrinks (a row leaves it when the
+/// channel moves past it); a new row is never added to it.
+const GRANDFATHERED: [&str; 1] = ["d489e3b58030aedfb78defec256f2de48740b5f4"];
+
+/// The scheme://host of `url` (its origin), for deriving the forge API from the package base.
+fn forge_base(url: &str) -> Option<String> {
+    let after_scheme = url.split_once("://")?.1;
+    let host = after_scheme.split('/').next()?;
+    (!host.is_empty()).then(|| format!("{}://{host}", url.split_once("://").unwrap().0))
+}
+
+/// Picks, per release in one page of the forge's release-list API, the `browser_download_url` of its asset
+/// named `release-record.json`; a release without that asset contributes nothing. A pure function over the
+/// API JSON, so the paging and fetching around it stay testable (see the tests below).
+fn record_urls(page: &[u8]) -> Result<Vec<String>, String> {
+    let releases: Value = serde_json::from_slice(page)
+        .map_err(|error| format!("the forge release list is not JSON: {error}"))?;
+    let releases = releases
+        .as_array()
+        .ok_or_else(|| "the forge release list is not a JSON array".to_owned())?;
+    Ok(releases
+        .iter()
+        .filter_map(|release| {
+            release["assets"].as_array().and_then(|assets| {
+                assets
+                    .iter()
+                    .find(|asset| asset["name"] == "release-record.json")
+            })
+        })
+        .filter_map(|asset| asset["browser_download_url"].as_str().map(str::to_owned))
+        .collect())
+}
+
+/// Every `release-record.json` the forge's published ccid releases carry, fetched and mapped by the record's
+/// own commit. The release itself writes the record (cidr writes it into every release it promotes, covered
+/// by `SHA256SUMS`), nobody stages it; ccid is a public repository, so the anonymous API suffices. Paging is
+/// bounded and stops at the first empty page; a forge outage reads as `forge unreachable: ...` via
+/// `fetch_release`, like the published-digest check.
+fn fetch_release_records(
+    forge: &str,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
+    const PAGE_SIZE: usize = 50;
+    const MAX_PAGES: usize = 20;
+    let mut records = std::collections::BTreeMap::new();
+    for page in 1..=MAX_PAGES {
+        let url = format!(
+            "{forge}/api/v1/repos/corbet-forge/ccid/releases?limit={PAGE_SIZE}&page={page}"
+        );
+        let listed = fetch_release(&url, FORGE_FETCH_ATTEMPTS, &FORGE_RETRY_DELAYS)?;
+        let urls = record_urls(&listed.bytes)?;
+        let empty_page = serde_json::from_slice::<Value>(&listed.bytes)
+            .ok()
+            .and_then(|page| page.as_array().cloned())
+            .is_some_and(|releases| releases.is_empty());
+        if empty_page {
+            break;
+        }
+        for url in urls {
+            let fetched = fetch_release(&url, FORGE_FETCH_ATTEMPTS, &FORGE_RETRY_DELAYS)?;
+            let record: Value = serde_json::from_slice(&fetched.bytes)
+                .map_err(|error| format!("release-record.json from {url} is not JSON: {error}"))?;
+            let commit = record["commit"]
+                .as_str()
+                .ok_or_else(|| format!("release-record.json from {url} names no commit"))?
+                .to_owned();
+            records.insert(commit, fetched.bytes);
+        }
+    }
+    Ok(records)
+}
+
+/// Checks one channel row against the records the forge's releases carry: a grandfathered row is skipped
+/// with a line on stderr, a row with no record fails naming its revision, any other row must pass
+/// `recording_guard` on its record.
+fn check_row(
+    records: &std::collections::BTreeMap<String, Vec<u8>>,
+    revision: &str,
+    digest: &str,
+) -> Result<(), String> {
+    match records.get(revision) {
+        Some(data) => recording_guard(data, revision, digest),
+        None if GRANDFATHERED.contains(&revision) => {
+            eprintln!(
+                "channel revision {revision}: no release record (grandfathered, released before ccid released through cidr): skipped"
+            );
+            Ok(())
+        }
+        None => Err(format!(
+            "channel revision {revision} has no release record on the forge"
+        )),
+    }
+}
+
+/// Every ccid channel row (default and each class except `macos`; the `previous` entries and `tools` are not
+/// ccid rows of today) must have a record the release itself wrote, whose commit is the row's revision and
+/// whose linux asset sha256 is the row's. Gated exactly like the published-digest check: it runs when
+/// `CCID_TOOL_URL` is set (CI with the forge), otherwise it writes the skip reason and returns. The forge's
+/// base (scheme://host) is derived from `CCID_TOOL_URL`, and the public repository's releases are read
+/// anonymously through its API.
 #[test]
 fn channel_rows_have_a_release_record_with_the_named_digest() {
+    let Some(tool_url) = std::env::var("CCID_TOOL_URL")
+        .ok()
+        .filter(|value| !value.is_empty())
+    else {
+        eprintln!("CCID_TOOL_URL is not set: record guard skipped");
+        let _ = std::fs::write(marker(), "skipped: CCID_TOOL_URL is not set\n");
+        return;
+    };
+    let forge = forge_base(&tool_url).unwrap_or_else(|| {
+        panic!("CCID_TOOL_URL {tool_url:?} has no scheme://host to derive the forge from")
+    });
+    let records = fetch_release_records(&forge).unwrap_or_else(|error| panic!("{error}"));
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("channel.json");
     let channel: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let dir = std::env::var("CCID_RELEASE_RECORD_DIR")
-        .ok()
-        .filter(|v| !v.is_empty());
-    let file = std::env::var("CCID_RELEASE_RECORD")
-        .ok()
-        .filter(|v| !v.is_empty());
-    if dir.is_none() && file.is_none() {
-        eprintln!("no release record staged (CCID_RELEASE_RECORD_DIR/CCID_RELEASE_RECORD unset): record guard skipped");
-        return;
-    }
     let mut entries = vec![("default", &channel["default"])];
     if let Some(classes) = channel["classes"].as_object() {
         entries.extend(
@@ -261,20 +358,7 @@ fn channel_rows_have_a_release_record_with_the_named_digest() {
     for (class, entry) in entries {
         let revision = entry["revision"].as_str().unwrap();
         let digest = entry["sha256"].as_str().unwrap();
-        let record_path = match (&dir, &file) {
-            (Some(dir), _) => std::path::Path::new(dir)
-                .join(revision)
-                .join("release-record.json"),
-            (None, Some(file)) => std::path::PathBuf::from(file),
-            _ => unreachable!(),
-        };
-        let data = std::fs::read(&record_path).unwrap_or_else(|error| {
-            panic!(
-                "channel revision {revision} (class {class}) has no release record at {}: {error}",
-                record_path.display()
-            )
-        });
-        recording_guard(&data, revision, digest)
+        check_row(&records, revision, digest)
             .unwrap_or_else(|error| panic!("{error} (class {class})"));
     }
     eprintln!("channel.json: release records checked");
@@ -321,6 +405,108 @@ fn the_record_guard_refuses_a_missing_or_mismatched_record() {
     // Not a record at all.
     assert!(recording_guard(b"{}", &revision, &digest).is_err());
     assert!(recording_guard(b"not json", &revision, &digest).is_err());
+}
+
+#[test]
+fn record_urls_picks_each_releases_record_url_and_ignores_releases_without_one() {
+    let page = serde_json::json!([
+        {"tag_name": "v0.1.0", "assets": [
+            {"name": "ccid-v0.1.0-x86_64-unknown-linux-gnu", "browser_download_url": "https://forge.example/ccid-v0.1.0-x86_64-unknown-linux-gnu"},
+            {"name": "release-record.json", "browser_download_url": "https://forge.example/release-record-v0.1.0.json"}
+        ]},
+        {"tag_name": "ccid-old", "assets": [
+            {"name": "ccid-linux.zip", "browser_download_url": "https://forge.example/ccid-linux.zip"}
+        ]},
+        {"tag_name": "v0.2.0", "assets": [
+            {"name": "release-record.json", "browser_download_url": "https://forge.example/release-record-v0.2.0.json"}
+        ]},
+        {"tag_name": "no-assets", "assets": []}
+    ])
+    .to_string();
+    assert_eq!(
+        record_urls(page.as_bytes()).unwrap(),
+        vec![
+            "https://forge.example/release-record-v0.1.0.json",
+            "https://forge.example/release-record-v0.2.0.json",
+        ]
+    );
+    assert!(record_urls(b"[]").unwrap().is_empty());
+    assert!(record_urls(b"not json").is_err());
+}
+
+#[test]
+fn a_stubbed_forge_record_makes_a_matching_row_pass_and_a_wrong_digest_fail() {
+    let revision = "a".repeat(40);
+    let digest = "b".repeat(64);
+    let record = sample_record(&revision, &digest);
+    // The stub serves, in order, over its own listener (its port must be known before the list naming the
+    // record can be built): page 1 (naming the record), the record, then page 2 (empty, ending the paging).
+    let records = {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local port");
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let record_url =
+            format!("{base}/corbet-forge/ccid/releases/download/v0.1.0/release-record.json");
+        let page1 = serde_json::json!([{
+            "tag_name": "v0.1.0",
+            "assets": [{
+                "name": "release-record.json",
+                "browser_download_url": record_url
+            }]
+        }])
+        .to_string();
+        let script: Vec<(u16, Vec<u8>)> = vec![
+            (200, page1.into_bytes()),
+            (200, record.clone()),
+            (200, b"[]".to_vec()),
+        ];
+        let counter = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let served = std::sync::Arc::clone(&counter);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => request.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let index = {
+                    let mut count = counter.lock().unwrap();
+                    let index = *count;
+                    *count += 1;
+                    index
+                };
+                let (code, body) = &script[index.min(script.len() - 1)];
+                let head = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+        let fetched = fetch_release_records(&base)
+            .unwrap_or_else(|error| panic!("the stubbed forge serves its records: {error}"));
+        assert_eq!(*served.lock().unwrap(), 3, "page, record, empty page");
+        fetched
+    };
+    assert_eq!(records.len(), 1);
+    // A matching row passes against the record the stubbed forge carries.
+    check_row(&records, &revision, &digest).unwrap();
+    // A row with another sha256 fails against that same record.
+    let error = check_row(&records, &revision, &"d".repeat(64))
+        .err()
+        .unwrap();
+    assert!(error.contains("differs from its release record"), "{error}");
+    // A row with no record on the (stubbed) forge and not grandfathered fails naming its revision.
+    let missing = "e".repeat(40);
+    let error = check_row(&records, &missing, &digest).err().unwrap();
+    assert!(error.contains(&missing), "{error}");
+    assert!(error.contains("no release record"), "{error}");
 }
 
 /// Evidence for operators: a passing test prints nothing in the CI log, so the outcome (checked or skipped) is also written below the target directory.
