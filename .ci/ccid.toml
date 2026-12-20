@@ -92,3 +92,15 @@ checks = ["native-compile-cache"]
 workflow = "acceptance"
 command = ["ccid:run-declared-checks"]
 events = ["manual"]
+
+# ccid's own release through cidr: one glibc Linux binary (ccid-v<version>-x86_64-unknown-linux-gnu), built
+# only when a release is dispatched. The build embeds the full commit as CCID_SOURCE_REVISION and refuses
+# to publish a binary whose `ccid source-revision` does not print it. The release job runs the channel's
+# current ccid; this binary enters the channel only by a later step.
+[checks.release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build.sh"]]
+# never cached: a cached check sees only its declared environment, and the release run hands over CIDR_RELEASE_*
+cache = false
+
+[publish]

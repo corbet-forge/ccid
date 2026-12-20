@@ -184,6 +184,145 @@ fn fetch_release(
     Err(last.expect("attempts >= 1 leaves a last failure"))
 }
 
+/// Refuses a channel row whose revision has no release record, or whose sha256 differs from the record.
+/// Reads cidr's `release-record.json` bytes (cidr `src/release/record.rs`: schema, program, commit, assets
+/// with platform/name/size/sha256/url) and checks them against one channel entry. A pure function over the
+/// record bytes, so the deployment that can reach the forge supplies the record (see the test below);
+/// verify itself stays forge-independent.
+fn recording_guard(data: &[u8], revision: &str, digest: &str) -> Result<(), String> {
+    let record: Value = serde_json::from_slice(data)
+        .map_err(|error| format!("release-record.json is not a release record: {error}"))?;
+    if record["schema"] != 1 {
+        return Err(format!(
+            "release-record.json has schema {}, this guard reads 1",
+            record["schema"]
+        ));
+    }
+    if record["program"] != "ccid" {
+        return Err(format!(
+            "release-record.json names program {:?}, not ccid",
+            record["program"]
+        ));
+    }
+    if record["commit"] != revision {
+        return Err(format!(
+            "channel revision {revision} has no release record (the record names commit {})",
+            record["commit"]
+        ));
+    }
+    let asset = record["assets"]
+        .as_array()
+        .and_then(|assets| {
+            assets.iter().find(|asset| {
+                asset["platform"] == "linux-x86_64"
+                    && asset["name"].as_str().is_some_and(|name| {
+                        name.starts_with("ccid-v") && name.ends_with("-x86_64-unknown-linux-gnu")
+                    })
+            })
+        })
+        .ok_or_else(|| format!("release record for {revision} names no ccid linux-x86_64 asset"))?;
+    if asset["sha256"] != digest {
+        return Err(format!(
+            "channel sha256 for {revision} differs from its release record ({} != {})",
+            digest, asset["sha256"]
+        ));
+    }
+    Ok(())
+}
+
+/// When a release record is staged for the channel check (`CCID_RELEASE_RECORD_DIR` names the directory
+/// holding `release-record.json` per revision, or `CCID_RELEASE_RECORD` names the file directly), every
+/// channel row must have one and its sha256 must match it; without a record staged the check is skipped
+/// (a workstation / verify run reads no forge). The deployment must supply the record: the generic package
+/// registry listing needs a token this test has not got, so the record arrives as a file.
+#[test]
+fn channel_rows_have_a_release_record_with_the_named_digest() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("channel.json");
+    let channel: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let dir = std::env::var("CCID_RELEASE_RECORD_DIR")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let file = std::env::var("CCID_RELEASE_RECORD")
+        .ok()
+        .filter(|v| !v.is_empty());
+    if dir.is_none() && file.is_none() {
+        eprintln!("no release record staged (CCID_RELEASE_RECORD_DIR/CCID_RELEASE_RECORD unset): record guard skipped");
+        return;
+    }
+    let mut entries = vec![("default", &channel["default"])];
+    if let Some(classes) = channel["classes"].as_object() {
+        entries.extend(
+            classes
+                .iter()
+                .filter(|(class, _)| class.as_str() != "macos")
+                .map(|(class, entry)| (class.as_str(), entry)),
+        );
+    }
+    for (class, entry) in entries {
+        let revision = entry["revision"].as_str().unwrap();
+        let digest = entry["sha256"].as_str().unwrap();
+        let record_path = match (&dir, &file) {
+            (Some(dir), _) => std::path::Path::new(dir)
+                .join(revision)
+                .join("release-record.json"),
+            (None, Some(file)) => std::path::PathBuf::from(file),
+            _ => unreachable!(),
+        };
+        let data = std::fs::read(&record_path).unwrap_or_else(|error| {
+            panic!(
+                "channel revision {revision} (class {class}) has no release record at {}: {error}",
+                record_path.display()
+            )
+        });
+        recording_guard(&data, revision, digest)
+            .unwrap_or_else(|error| panic!("{error} (class {class})"));
+    }
+    eprintln!("channel.json: release records checked");
+}
+
+fn sample_record(commit: &str, sha256: &str) -> Vec<u8> {
+    serde_json::json!({
+        "schema": 1,
+        "program": "ccid",
+        "product": null,
+        "repository": "corbet-forge/ccid",
+        "version": "0.1.0",
+        "class": "minor",
+        "commit": commit,
+        "tag": "v0.1.0",
+        "release_url": "https://forge.corbet.ch/corbet-forge/ccid/releases/tag/v0.1.0",
+        "assets": [{
+            "name": "ccid-v0.1.0-x86_64-unknown-linux-gnu",
+            "platform": "linux-x86_64",
+            "size": 42,
+            "sha256": sha256,
+            "url": "https://forge.corbet.ch/corbet-forge/ccid/releases/download/v0.1.0/ccid-v0.1.0-x86_64-unknown-linux-gnu"
+        }],
+        "packages": []
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[test]
+fn the_record_guard_refuses_a_missing_or_mismatched_record() {
+    let revision = "a".repeat(40);
+    let digest = "b".repeat(64);
+    let good = sample_record(&revision, &digest);
+    assert!(recording_guard(&good, &revision, &digest).is_ok());
+    // A record for another commit: the channel row has no release record.
+    let other = sample_record(&"c".repeat(40), &digest);
+    let error = recording_guard(&other, &revision, &digest).err().unwrap();
+    assert!(error.contains("has no release record"), "{error}");
+    // The right commit with another digest: the channel sha256 differs from the record.
+    let wrong = sample_record(&revision, &"d".repeat(64));
+    let error = recording_guard(&wrong, &revision, &digest).err().unwrap();
+    assert!(error.contains("differs from its release record"), "{error}");
+    // Not a record at all.
+    assert!(recording_guard(b"{}", &revision, &digest).is_err());
+    assert!(recording_guard(b"not json", &revision, &digest).is_err());
+}
+
 /// Evidence for operators: a passing test prints nothing in the CI log, so the outcome (checked or skipped) is also written below the target directory.
 fn marker() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("channel-check.txt")
