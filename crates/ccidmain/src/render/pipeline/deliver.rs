@@ -26,7 +26,7 @@
 use super::decl::{Kind, Program, Target};
 use super::steps::{download, source_step, strip_credentials, upload, PUSH_MAIN};
 use super::yaml::{self, Job, Role, Step, Workflow};
-use super::{quote, tools, tools_step, Deliver, RUNNER};
+use super::{quote, tools, tools_step_with, Deliver, RUNNER};
 use crate::{failure, Result};
 use std::collections::BTreeSet;
 
@@ -49,11 +49,12 @@ fn cidr_publishes_to_release() -> bool {
 
 /// The build job: the repository's code runs here and nothing here holds a credential. It is the CI check; with `hand_over` (the
 /// `release` destination) it also hands the bundle and its sums to the release job as artifacts of the run.
-fn build_job(programs: &[&str], hand_over: bool) -> Job {
+fn build_job(programs: &[&str], hand_over: bool, tools_body: &str) -> Job {
     let mut job = Job::new("build", RUNNER);
     job.condition = Some(PUSH_MAIN.to_owned());
     job.permissions = vec![("contents".into(), "read".into())];
-    job.steps.push(tools_step(&["cidr"], RUNNER));
+    job.steps
+        .push(tools_step_with(&["cidr"], RUNNER, tools_body));
     job.steps.push(source_step());
     for program in programs {
         let out = format!("$RUNNER_TEMP/release/{program}");
@@ -85,7 +86,7 @@ fn build_job(programs: &[&str], hand_over: bool) -> Job {
 /// build job made are put into a forge release of THIS repository with the job token (it can write releases and assets; it cannot
 /// write generic packages). Every run of the repository can write such a release, so the delivery side must treat it as an untrusted
 /// source; where a host unit exists this route is not used.
-fn release_job(programs: &[&str]) -> Job {
+fn release_job(programs: &[&str], tools_body: &str) -> Job {
     let mut job = Job::new("release", RUNNER);
     job.needs = vec!["build".into()];
     job.condition = Some(PUSH_MAIN.to_owned());
@@ -95,7 +96,8 @@ fn release_job(programs: &[&str]) -> Job {
         ("contents".into(), "write".into()),
         ("statuses".into(), "write".into()),
     ];
-    job.steps.push(tools_step(&["cidr"], RUNNER));
+    job.steps
+        .push(tools_step_with(&["cidr"], RUNNER, tools_body));
     for program in programs {
         let dir = format!("$RUNNER_TEMP/release/{program}");
         job.steps.push(download(
@@ -201,30 +203,44 @@ fn rollback_job(config: &Deliver, target: &Target) -> Job {
     job
 }
 
-/// The workflow for the targets of `.ci/delivery.toml`.
-pub(super) fn render(
+/// The workflow for the targets of `.ci/delivery.toml`, with the tools-step body `tools_body` (a declared previous body during a transition check).
+pub(super) fn render_with_tools_body(
     marker: &str,
     config: &Deliver,
     targets: &[Target],
     programs: &[Program],
+    tools_body: &str,
 ) -> Result<String> {
-    render_with(
+    render_with_tools(
         marker,
         config,
         targets,
         programs,
         cidr_publishes_to_release(),
+        tools_body,
     )
 }
 
-/// [`render`] with the release tool's capability named: a job that could only fail at run time is never rendered (the generator is
+/// The workflow with the release tool's capability named: a job that could only fail at run time is never rendered (the generator is
 /// tested with the flag switched on).
+#[cfg(test)]
 fn render_with(
     marker: &str,
     config: &Deliver,
     targets: &[Target],
     programs: &[Program],
     to_release: bool,
+) -> Result<String> {
+    render_with_tools(marker, config, targets, programs, to_release, tools::SCRIPT)
+}
+
+fn render_with_tools(
+    marker: &str,
+    config: &Deliver,
+    targets: &[Target],
+    programs: &[Program],
+    to_release: bool,
+    tools_body: &str,
 ) -> Result<String> {
     // The spelling is folded before it is judged: `Release`, ` release ` and `PACKAGE` meet the same refusal as the plain word.
     match config.destination.trim().to_ascii_lowercase().as_str() {
@@ -282,9 +298,9 @@ fn render_with(
         }
     }
     let used: Vec<&str> = used.into_iter().collect();
-    let mut jobs = vec![build_job(&used, release)];
+    let mut jobs = vec![build_job(&used, release, tools_body)];
     if release {
-        jobs.push(release_job(&used));
+        jobs.push(release_job(&used, tools_body));
     }
     let after = if release { "release" } else { "build" };
     for target in targets {
@@ -459,6 +475,13 @@ mod tests {
             }
         }
         // The pinned tool has the flag: the real renderer renders the weaker route.
-        assert!(render("m", &weaker_route("release"), &targets, &programs).is_ok());
+        assert!(render_with_tools_body(
+            "m",
+            &weaker_route("release"),
+            &targets,
+            &programs,
+            tools::SCRIPT
+        )
+        .is_ok());
     }
 }

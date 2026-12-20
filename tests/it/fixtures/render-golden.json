@@ -2,18 +2,18 @@
   "dead-label": {
     ".ci/check-shell.nix": "d13e76b16ecbde0a06b49d0131e1e81d92e62f0dd414f2984db9941407e48d9f",
     ".ci/jobs.json": "9d1b7040e097cdf76eb96aae6a3a8634c5d705e9b47be5c2210dc8a144e258ea",
-    ".forgejo/workflows/ci.yml": "9e974509353a93ed5e184f7b1e14377fa64f99820c4ff11fb1d567bb6f74caab",
-    ".forgejo/workflows/deep.yml": "cc6a98ac92924f8b78f4035908b2fbf4145b0083798269f81188a213def042e8"
+    ".forgejo/workflows/ci.yml": "dd768cf9856e41b87dcb09004cc0d366837b759c7ac489ceb5d8e88fe842295b",
+    ".forgejo/workflows/deep.yml": "fdbcd590a5b39e853fbf80074d130abe7ce9fce133429ba13f4c9a1be6ea6e80"
   },
   "default-upstream": {
     ".ci/jobs.json": "7fc7d923bbc8a16672f118c3d57ee4c1664c6f0429b149972acfe5ef5a1eb429",
-    ".forgejo/workflows/ci.yml": "7275611085a376937c4c3a45e65f0699f99479af0d0ffa0b67a8c1ece71e2171",
-    ".forgejo/workflows/downstream-check.yml": "f50af31f8bfd186d2fac47aa31077a05efeb8f03c1a124461b158cfc98721000",
-    ".forgejo/workflows/upstream-sync.yml": "4778e7a0aa5247feb27aea9d36eb3c311f28f6b481e8d75b66aa4063614c4b26"
+    ".forgejo/workflows/ci.yml": "69c2c7ef7adca9ca94b5b018d61b1325f58f8f15999f507ee8bca8d857ab96b7",
+    ".forgejo/workflows/downstream-check.yml": "43a580184457cda7ccade63f2e01b7319f3856231f18a3700b6ab122ea842c2e",
+    ".forgejo/workflows/upstream-sync.yml": "dd0281bb2eb30f94d16928b9168b6a36c4508895d15a8a9bc1c819425d58d8ee"
   },
   "manual-remote": {
     ".ci/jobs.json": "3b448ae03ef8bb7f5a2c431ae2731baa190efca2ff0fe92f8dca50767af7d231",
-    ".forgejo/workflows/ci.yml": "85682ae4a40061ac75fcfd871a63d202a8bf96c6a415e2e25bb3338509157119"
+    ".forgejo/workflows/ci.yml": "9a865757be5076e9e8cc371968ea887915c4802dc860a3e4163f63f7385b3da6"
   },
   "pinned-forgejo": {
     ".ci/jobs.json": "4d64cfd44c81f6f4f332b4d166209a6c9b2ae058f512b161df59f190ede1193e",
@@ -21,7 +21,7 @@
   },
   "push-pr": {
     ".ci/jobs.json": "2c2d53462a3f31f9c6e7607e11c5336e6139d0724f1a06af660026d91bb7a474",
-    ".forgejo/workflows/ci.yml": "fdcc246fb49aa8e8ba54dfd0d27e53871da06773e680108d7041304b96360874",
-    ".forgejo/workflows/pr.yml": "7f364870e2bfc457e702cce398b4862e7625d5f1fae533be7d276213f9b35928"
+    ".forgejo/workflows/ci.yml": "b2e263b332bfd48bb9b86c81baf55103feaea022fb8e44ff18ce3661297ccbf3",
+    ".forgejo/workflows/pr.yml": "f8fde8448016969c12d0313f15ceb182f90f26442b43721e3af646e4a73adea7"
   }
 }
