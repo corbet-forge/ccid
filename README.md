@@ -54,7 +54,7 @@ to manufacture a new green badge.
 
 `ccid cached --check test,clippy` runs the selected checks through
 [moon](https://moonrepo.dev), executed by the
-[cmnp](https://git.corbet.ch/corbet-forge/cmnp) library: each check becomes one moon task whose command is
+[cmnp](https://git.corbet.ch/corbet-forge/cidb/src/branch/main/cmnp) library: each check becomes one moon task whose command is
 the ordinary `ccid check` for that check. moon hashes the repository inputs plus a
 tool identity (this ccid revision, the linker request and the toolchain versions
 of each check) and skips checks whose exact inputs already passed. With
