@@ -628,10 +628,32 @@ fn the_tools_step_fetches_a_channel_member_by_digest_and_refuses_a_binary_that_d
         "{cidr}"
     );
     assert_eq!(fs::read_to_string(cidr).unwrap(), binary);
-    // A binary that no longer matches the channel's digest is refused on the next run, before anything runs.
+    // A cached copy whose digest has moved on is fetched again from the package base and
+    // replaced by the atomic rename over the 0555 file, not refused: the evil bytes never
+    // run and the tool on disk is the release.
     fs::remove_file(cidr).unwrap();
     executable(Path::new(cidr), "#!/bin/sh\necho evil\n");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(cidr, fs::Permissions::from_mode(0o555)).unwrap();
+    }
     let output = run("cidr");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(cidr).unwrap(), binary);
+    // Without a package base, a copy that does not match the digest is still refused.
+    let mut no_base = envs("cidr");
+    no_base.retain(|(key, _)| key != "CIDR_TOOL_URL");
+    fs::remove_file(cidr).unwrap();
+    executable(Path::new(cidr), "#!/bin/sh\necho evil\n");
+    let borrowed: Vec<(&str, &str)> = no_base
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let output = bash(&tools, work.path(), &borrowed);
     assert_eq!(
         output.status.code(),
         Some(2),
