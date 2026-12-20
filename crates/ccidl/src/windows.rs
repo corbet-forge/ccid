@@ -59,7 +59,7 @@ pub(super) fn run(runner: &Runner, argv: &[String], capture: bool) -> Result<Str
         // exited first. A hard termination of ccid also closes this owned handle.
         drop(child);
         runner.command_event(json!({"event":"command","executable":Path::new(&argv[0]).file_name().map(|s|s.to_string_lossy()),"seconds":started.elapsed().as_secs_f64(),"exit_code":status.code()}));
-        if !status.success() { return Err(failure(format!("{} failed: {status}",Path::new(&argv[0]).file_name().unwrap_or_default().to_string_lossy()))); }
+        if !status.success() { return Err(failure(format!("the command {} failed: {status}",Path::new(&argv[0]).file_name().unwrap_or_default().to_string_lossy()))); }
         if let Some(reader) = reader {
             let bytes = time::timeout(Duration::from_secs(10), reader).await
                 .map_err(|_| failure("Captured output did not close after command termination"))???;

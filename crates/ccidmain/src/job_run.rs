@@ -1646,9 +1646,10 @@ fn execute_job(
     }
     if !plan.siblings.is_empty() {
         let Some((token, dir)) = push else {
-            return Err(failure(
-                "--local cannot stage sibling repositories without a job token",
-            ));
+            return Err(failure(format!(
+                "job {} declares siblings but --local run has no job token to stage them read-only",
+                options.job
+            )));
         };
         let (root, revisions) = stage_siblings(dir, &plan.siblings, options, token, pace)?;
         extra.insert("CCID_SIBLINGS_DIR".into(), root.display().to_string());
@@ -1674,7 +1675,7 @@ fn execute_job(
                     Some(prepared)
                 }
                 crate::runtime::Setup::Refused(message) => {
-                    eprintln!("ccid job-run: {message}");
+                    eprintln!("ccid job-run: [runtime] setup for job {} refused with exit code 1: {message}", options.job);
                     return Ok(ExitCode::from(1));
                 }
             }
@@ -1731,7 +1732,12 @@ fn execute_job(
     } else {
         argv.extend(plan.command.iter().map(Into::into));
     }
-    let mut command = match crate::check_shell::command(Path::new("."), &argv)? {
+    let mut command = match crate::check_shell::command(Path::new("."), &argv).map_err(|error| {
+        failure(format!(
+            "job {}: step to build the check-shell failed: {error}",
+            options.job
+        ))
+    })? {
         Some(command) => command,
         None => {
             let (program, args) = argv
@@ -1780,9 +1786,15 @@ fn execute_job(
                 None => CommandEnd::Code(1),
             },
             Err(error) => {
-                eprintln!("ccid job-run: cannot start the job command: {error}");
+                eprintln!(
+                    "ccid job-run: cannot start the command of job {}: {error}",
+                    options.job
+                );
                 drop(runtime);
-                return Err(failure(format!("cannot start the job command: {error}")));
+                return Err(failure(format!(
+                    "ccid job-run: cannot start the command of job {}: {error}",
+                    options.job
+                )));
             }
         };
         let check_ok = Command::new(exe)
@@ -1803,7 +1815,10 @@ fn execute_job(
     let error = command.exec();
     // Still here: the locks go with this process.
     drop(runtime);
-    Err(failure(format!("cannot start the job command: {error}")))
+    Err(failure(format!(
+        "ccid job-run: cannot start the command of job {}: {error}",
+        options.job
+    )))
 }
 
 #[cfg(test)]

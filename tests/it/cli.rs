@@ -543,3 +543,107 @@ impl Drop for FixtureCleanup {
         let _ = self.child.wait();
     }
 }
+
+/// A failing `ccid check` says which check failed, with its exit code: the direct runner's
+/// bare "`false` failed: exit status: 1" named only the program, and the check name was lost.
+#[test]
+fn a_failing_direct_check_names_the_check_and_its_exit_code() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("ccid.toml"),
+        "schema=1\nproject='fallback'\n[checks.mycheck]\nkind='commands'\ncommands=[['sh','-c','echo boom >&2; exit 3']]\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ccid"))
+        .args([
+            "check",
+            "--repo",
+            ".",
+            "--manifest",
+            "ccid.toml",
+            "--check",
+            "mycheck",
+        ])
+        .current_dir(root)
+        .env("CI_TIMEOUT", "30")
+        .env("CI_JOBS", "1")
+        .env("CI_NIX_JOBS", "1")
+        .env("CARGO_TARGET_DIR", root.join("targets"))
+        .env_remove("CCID_RESULT_CACHE")
+        .env_remove("CCID_REMOTE_CACHE")
+        .env_remove("CCID_PLACEMENT_FILE")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("check mycheck failed"),
+        "the failing check is named: {stderr}"
+    );
+    assert!(
+        stderr.contains("exit status: 3") || stderr.contains("exited with code 3"),
+        "its exit code is named: {stderr}"
+    );
+}
+
+/// A failing `ccid cached` run through moon says `moon failed for checks <name>` with the
+/// exit code. Before, only the runner's bare "`moon` failed: exit status: 1" reached stderr.
+#[test]
+#[cfg(unix)]
+fn a_failing_cached_check_names_moon_the_check_and_its_exit_code() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::write(
+        root.join("ccid.toml"),
+        "schema=1\nproject='fallback'\n[checks.mycheck]\nkind='commands'\ncommands=[['sh','-c','exit 4']]\ncache_inputs=['ccid.toml']\n",
+    )
+    .unwrap();
+    // A fake moon: `--version` answers a supported version so the cache path is taken, and
+    // `run` fails the way a real failing task run does.
+    let bin = root.join("bin");
+    crate::write_program(
+        &bin.join("moon"),
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"moon 2.5.3\"; exit 0; fi\nexit 1\n",
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_ccid"))
+        .args([
+            "cached",
+            "--repo",
+            ".",
+            "--manifest",
+            "ccid.toml",
+            "--check",
+            "mycheck",
+        ])
+        .current_dir(&root)
+        .env("PATH", &path)
+        .env(
+            "CI_REPOSITORY_URL",
+            "https://example.invalid/checks/fallback",
+        )
+        .env("CI_CACHE_ROOT", root.join("targets"))
+        .env("CARGO_TARGET_DIR", root.join("targets"))
+        .env("CI_TIMEOUT", "60")
+        .env("CI_JOBS", "1")
+        .env_remove("CCID_REMOTE_CACHE")
+        .env_remove("CCID_PLACEMENT_FILE")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("mycheck"),
+        "the failing check is named: {stderr}"
+    );
+    assert!(
+        stderr.contains("moon") && stderr.contains("exit status")
+            || stderr.contains("exited with code"),
+        "moon and the exit code are named: {stderr}"
+    );
+}

@@ -365,8 +365,7 @@ mod setup {
             .env_clear()
             .envs(environment)
             .args(["build", "--no-link", "--print-out-paths"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::inherit());
+            .stdin(Stdio::null());
         for tool in BASE_TOOLS
             .iter()
             .copied()
@@ -378,9 +377,22 @@ mod setup {
             .output()
             .map_err(|error| failure(format!("[runtime] cannot run nix build: {error}")))?;
         if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            let mut tail: Vec<&str> = stderr
+                .lines()
+                .filter(|line| !line.is_empty())
+                .rev()
+                .take(20)
+                .collect();
+            tail.reverse();
             return Err(failure(format!(
-                "[runtime] nix build of the job's tools failed ({})",
-                output.status
+                "[runtime] nix build of the job's tools failed ({}){}",
+                output.status,
+                if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!("; last output lines:\n{}", tail.join("\n"))
+                }
             )));
         }
         let paths: Vec<PathBuf> = String::from_utf8(output.stdout)?

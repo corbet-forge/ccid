@@ -54,6 +54,27 @@ fn check_deadline(current: Option<&str>) -> String {
         .to_string()
 }
 
+/// The last 20 non-empty lines of a failed check run's output (stdout, then stderr), formatted for
+/// the failure message; empty when there is nothing to show.
+fn last_lines(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for bytes in [stdout, stderr] {
+        for line in String::from_utf8_lossy(bytes).lines() {
+            if !line.is_empty() {
+                if lines.len() >= 20 {
+                    lines.remove(0);
+                }
+                lines.push(line.to_owned());
+            }
+        }
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", lines.join("\n"))
+    }
+}
+
 /// One release of one repository at one commit.
 pub struct Job {
     pub repo: PathBuf,
@@ -238,10 +259,27 @@ impl Job {
                 command.env_remove(name);
             }
         }
-        let status = command
-            .status()
+        let output = command
+            .output()
             .map_err(|error| failure(format!("cannot run the checks {checks:?}: {error}")))?;
-        Ok(status.success())
+        if !output.status.success() {
+            // The child already printed its own reason (e.g. `check seal failed: ...`) to
+            // stderr, which `.output()` captured; the run's exit code is this flow's 1 by
+            // convention (see callers), so the reason is printed here rather than returned
+            // as an error (which main would turn into exit 2).
+            let tail = last_lines(&output.stdout, &output.stderr);
+            eprint!(
+                "ccid release: the checks {} failed: {}{}",
+                checks.join(", "),
+                output.status,
+                tail
+            );
+            if !tail.is_empty() {
+                eprintln!();
+            }
+            return Ok(false);
+        }
+        Ok(true)
     }
 }
 
@@ -773,6 +811,19 @@ mod tests {
         assert_eq!(check_deadline(Some("2700")), "7200");
         assert_eq!(check_deadline(Some("10000")), "10000");
         assert_eq!(check_deadline(Some("soon")), "7200");
+    }
+
+    #[test]
+    fn the_last_twenty_lines_of_a_failed_check_are_shown() {
+        let tail = last_lines(b"out1\nout2\n", b"err-final\n");
+        assert_eq!(tail, "\nout1\nout2\nerr-final");
+        let many: String = (0..30).map(|n| format!("line{n}\n")).collect::<String>();
+        let tail = last_lines(many.as_bytes(), b"");
+        assert!(!tail.contains("line0"), "{tail}");
+        assert!(tail.contains("line29"), "{tail}");
+        assert!(tail.ends_with("line29"), "{tail}");
+        assert_eq!(last_lines(b"", b""), "");
+        assert_eq!(last_lines(b"ok\n", b""), "\nok");
     }
 
     #[test]

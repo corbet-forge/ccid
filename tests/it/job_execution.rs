@@ -618,3 +618,48 @@ fn job_run_fetches_with_the_job_token_and_rewrites_git_addresses_in_the_fetch_on
     );
     assert!(leaked.is_empty(), "the job command sees {leaked:?}");
 }
+
+/// `ccid job-run --local` with a command that cannot be started: the failure names the job and
+/// says the command could not be started, instead of a bare OS error.
+#[test]
+fn job_run_without_a_startable_command_names_the_job() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".ci")).unwrap();
+    fs::write(
+        repo.join(".ci/ccid.toml"),
+        "schema = 1\nproject = 'fixture'\n[render]\nrender_schema = 2\n\
+         [checks.test]\nkind = 'commands'\ncommands = [['true']]\n\
+         [jobs.verify]\nscheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\n\
+         command = ['/nonexistent/ccid-no-such-program']\n",
+    )
+    .unwrap();
+    crate::render_with_fixture(&repo, Path::new(".ci/ccid.toml"), false).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ccid"))
+        .current_dir(&repo)
+        .args(["job-run", "--local", "--source"])
+        .arg(&repo)
+        .args([
+            "--sha",
+            &"0".repeat(40),
+            "--job",
+            "verify",
+            "--repository",
+            "fixtures/repo",
+            "--server-url",
+            "https://forge.example",
+            "--owner",
+            "fixtures",
+        ])
+        .env("CCID_FORGE_TOKEN", "unused")
+        .env_remove("CCID_SANDBOX")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot start the command of job verify"),
+        "the job and step are named: {stderr}"
+    );
+}

@@ -863,8 +863,12 @@ fn run_checks_inner(
             runner.environment.remove(std::ffi::OsStr::new(&key));
         }
         let stopped = active.stop(&runner);
-        outcome?;
-        stopped?;
+        outcome.map_err(|error| failure(format!("check {name} failed: {error}")))?;
+        stopped.map_err(|error| {
+            failure(format!(
+                "check {name} failed while stopping its fixtures: {error}"
+            ))
+        })?;
         event(
             json!({"event":"check-success","check":name,"seconds":started.elapsed().as_secs_f64()}),
         );

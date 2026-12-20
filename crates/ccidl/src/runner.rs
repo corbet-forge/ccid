@@ -246,7 +246,7 @@ impl Runner {
         );
         if !status.success() && prefix.is_none() {
             return Err(failure(format!(
-                "{} failed: {status}",
+                "the command {} failed: {status}",
                 Path::new(&argv[0])
                     .file_name()
                     .unwrap_or_default()

@@ -456,7 +456,9 @@ pub(crate) fn run_cached_with_environment(
             }
             // The traced run is the check's run: a failure is the check's failure, as for any
             // check that runs outside the cached executor.
-            Measure::Ran(Err(error)) => return Err(error),
+            Measure::Ran(Err(error)) => {
+                return Err(failure(format!("check {name} failed: {error}")))
+            }
             Measure::Ran(Ok(())) => hit_metrics.push(json!({
                 "event": "cache-check",
                 "check": entry.check,
@@ -467,6 +469,7 @@ pub(crate) fn run_cached_with_environment(
         }
     }
     let executor_ran = !remaining.is_empty();
+    let remaining_names = remaining.join(", ");
     let outcome = if remaining.is_empty() {
         Ok(())
     } else {
@@ -493,6 +496,8 @@ pub(crate) fn run_cached_with_environment(
     } else {
         BTreeSet::new()
     };
+    let outcome = outcome
+        .map_err(|error| failure(format!("moon failed for checks {remaining_names}: {error}")));
     if outcome.is_ok() {
         if let Some(producer) = &producer {
             cached_verdict::record_success(
