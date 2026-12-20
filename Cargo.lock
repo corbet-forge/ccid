@@ -383,7 +383,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cmnp"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cmnp.git?rev=303b51560385cf48e55bcba658c6aff71644e84f#303b51560385cf48e55bcba658c6aff71644e84f"
+source = "git+https://git.corbet.ch/corbet-forge/cmnp.git?rev=a8cf8153f0fbbb7a20ca43e269b60d0a618c5b7b#a8cf8153f0fbbb7a20ca43e269b60d0a618c5b7b"
 dependencies = [
  "process-wrap",
  "serde",
@@ -455,7 +455,7 @@ dependencies = [
 [[package]]
 name = "cqlt"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-libre/cqlt?rev=bc6a5a8f64f1ed3dcc95bb082a3acb23f8f95735#bc6a5a8f64f1ed3dcc95bb082a3acb23f8f95735"
+source = "git+https://git.corbet.ch/corbet-libre/cqlt?rev=63314f03d75ec298e7a718055fc59dc883da6963#63314f03d75ec298e7a718055fc59dc883da6963"
 dependencies = [
  "serde",
  "serde_json",
