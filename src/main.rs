@@ -116,6 +116,8 @@ enum Action {
         action: ccid::tor::Action,
     },
     SourceRevision,
+    /// Print the optional abilities of this ccid, one name per line, for a caller that must refuse to rely on one it lacks (cidr's provisioned spool asks for `runtime-provisioned`).
+    Capabilities,
     /// Print the shared build profile (profiles/dev.toml) as a cargo config fragment, for the include file of a CARGO_HOME.
     DevProfile,
     VerifySource {
@@ -531,6 +533,12 @@ fn main() -> ExitCode {
         },
         Action::SourceRevision => {
             println!("{}", ccid::SOURCE_REVISION);
+            Ok(())
+        }
+        Action::Capabilities => {
+            for name in ccid::runtime::CAPABILITIES {
+                println!("{name}");
+            }
             Ok(())
         }
         Action::DevProfile => {

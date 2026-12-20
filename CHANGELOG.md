@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- New subcommand `ccid capabilities`: the optional abilities of this ccid, one name per line (`runtime-run`, `runtime-provision`, `runtime-provisioned` on unix), so a caller such as cidr's provisioned spool can refuse a ccid without the offline mode before it builds.
 - New subcommand `ccid runtime-provision --repo DIR --into DIR` and the variable `CCID_RUNTIME_PROVISIONED`: a prep step provisions a repository's `[runtime]` (tools with garbage-collector roots, their store paths, the fleet data, a declared `[toolchain]`), and a later `runtime-run` on a host without the nix daemon uses only what is provisioned there, never running nix or installing anything, and refuses naming what is missing. See `docs/job-runtime.md`.
 - New subcommand `ccid runtime-run --repo DIR -- <argv...>`: run one command with the repository's `[runtime]` provisioned exactly as `job-run` provisions it for a job (state, tools on `PATH`, fleet rules, toolchain lock, locks held until the command exits), exiting with the command's status; without `[runtime]` the command runs unchanged. The release flow wraps its build command this way, so a tool declared in `[runtime]` is provisioned for the release exactly as for verify. See `docs/job-runtime.md`.
 - The rendered `release.yml` limits `preflight`, `upload` and `promote` to `github.ref == 'refs/heads/main'` (as `handoff` already was): a dispatch on another branch no longer starts the jobs that hold the job token's release write; `build` and the legs follow from `needs`.

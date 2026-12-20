@@ -191,6 +191,10 @@ set, and accepts a `[toolchain]` only when it is already installed. Anything mis
 it (the tool set and the record file with the prep command, a store path that is gone, a toolchain that is not
 installed). State, locks and scratch are as without it: `CI_CACHE_ROOT` (or `CARGO_HOME`) must be writable.
 
+`ccid capabilities` prints `runtime-run`, `runtime-provision` and `runtime-provisioned`, one per line (on unix;
+nothing elsewhere). A caller that relies on this mode asks first and refuses a ccid that lacks the line: cidr's
+provisioned spool (`CIDR_SPOOL_RUNTIME=provisioned`) refuses before it builds.
+
 ## Concurrent jobs of one repository
 
 The scripts held `<state>/lock` exclusive for the whole job, so the jobs of one repository ran one at

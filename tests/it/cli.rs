@@ -91,6 +91,22 @@ fn source_revision_is_embedded_without_a_repository() {
 }
 
 #[test]
+fn capabilities_name_the_runtime_modes_one_per_line() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ccid"))
+        .arg("capabilities")
+        .current_dir(TempDir::new().unwrap().path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let names: Vec<&str> = stdout.lines().collect();
+    assert_eq!(names, ccid::runtime::CAPABILITIES);
+    // cidr's provisioned spool refuses a ccid that does not print this line.
+    #[cfg(unix)]
+    assert!(names.contains(&"runtime-provisioned"), "{stdout}");
+}
+
+#[test]
 fn invalid_later_checks_fail_before_planning_or_executing_the_selection() {
     let temp = TempDir::new().unwrap();
     let root = temp.path();

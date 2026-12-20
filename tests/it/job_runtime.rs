@@ -927,8 +927,11 @@ fn a_provisioned_runtime_runs_without_nix_and_refuses_what_is_not_provisioned() 
     let no_cache = fixture.root.join("no-cache").display().to_string();
     let out = fixture.root.join("out").display().to_string();
     let probe = "command -v python3-runtime-probe > \"$OUT/path\"";
+    // The repository URL exactly as cidr's spool hands it over for a checkout without origin: `{forge}/{owner}/{repo}.git`.
+    let spool_url = format!("{REPOSITORY_URL}.git");
     let offline = [
         ("CCID_RUNTIME_PROVISIONED", provisioned_text.as_str()),
+        ("CI_REPOSITORY_URL", spool_url.as_str()),
         ("CCID_FLEET_FILE", ""),
         ("CCID_CHANNEL_FILE", ""),
         ("XDG_CACHE_HOME", no_cache.as_str()),

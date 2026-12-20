@@ -103,6 +103,14 @@ pub(crate) const NIXPKGS_NAR_HASH: &str = "sha256-IItrdb7Puk05RqOBWZYFC5X6Wl1sJm
 /// runtime never runs nix and installs nothing: it uses what is provisioned there and refuses, naming what is
 /// missing, otherwise (a host without the nix daemon, such as the release publish host's build unit).
 pub const PROVISIONED_ENV: &str = "CCID_RUNTIME_PROVISIONED";
+/// What `ccid capabilities` prints about the runtime, one name per line, so a caller can refuse to rely on a mode this
+/// ccid lacks instead of failing halfway: `runtime-run` (a command with the `[runtime]` provisioned), `runtime-provision`
+/// (the prep command) and `runtime-provisioned` (runtime-run without nix from a directory named by [`PROVISIONED_ENV`]).
+#[cfg(unix)]
+pub const CAPABILITIES: &[&str] = &["runtime-run", "runtime-provision", "runtime-provisioned"];
+/// Off unix there is no runtime: no capability.
+#[cfg(not(unix))]
+pub const CAPABILITIES: &[&str] = &[];
 
 /// Tools every runtime provides: `ccid cached` runs checks through moon, and the toolchain
 /// lock provisions Rust through proto.
