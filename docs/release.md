@@ -204,7 +204,7 @@ Converted to `.ci/release.toml`, a library is one program of `kind = "library"` 
 of every pack check in `build`, in publish order (crates first, then npm, then pypi). Each package is
 `{ registry, name, file }` with `{version}` in the file: `crates` from that directory's `Cargo.toml`
 `[package].name` as `<name>-{version}.crate` (a pack check packs that one crate, so several crates come
-from several pack checks; a crate that depends by path on another packed crate, directly or through `{ workspace = true }`, outside
+from several pack checks; a crate that depends by path on another packed crate, directly or through `{ workspace = true }` (resolved in the workspace its `package.workspace` names, else the nearest), outside
 dev-dependencies, comes after it, ties by name, a cycle refused by name), `npm` from `package.json` `name`, `@scope/name` as
 `<scope>-<name>-{version}.tgz` (the `@` dropped, the `/` a `-`), otherwise `<name>-{version}.tgz`, and
 `pypi` from `pyproject.toml` `[project].name` as `<norm>-{version}.tar.gz` and

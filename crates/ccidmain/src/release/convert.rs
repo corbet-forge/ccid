@@ -156,6 +156,15 @@ fn pack_packages(
     let mut others: Vec<PackageDecl> = Vec::new();
     let mut pypi: Vec<PackageDecl> = Vec::new();
     for check in packs {
+        for (key, dir) in [
+            ("crates", &check.crates),
+            ("npm", &check.npm),
+            ("pypi", &check.pypi),
+        ] {
+            if let Some(dir) = dir {
+                inside_repo(dir, key, program_name)?;
+            }
+        }
         if let Some(dir) = &check.crates {
             let manifest_file = joined(dir, "Cargo.toml");
             let text = read_named(repo, &manifest_file)?;
@@ -256,7 +265,7 @@ fn crate_order(repo: &Path, crates: &[PackedCrate]) -> Result<Vec<String>> {
             }
         }
         let base = repo.join(&packed.dir);
-        let workspace = workspace_root(repo, &base)?;
+        let workspace = workspace_root(repo, &base, &table)?;
         let mut deps = BTreeSet::new();
         for (key, dependency) in tables
             .iter()
@@ -297,21 +306,63 @@ fn crate_order(repo: &Path, crates: &[PackedCrate]) -> Result<Vec<String>> {
     topo_sort(&nodes, &edges)
 }
 
-/// The workspace a crate directory belongs to: the nearest directory from `dir` up to the repository root whose
-/// `Cargo.toml` has a `[workspace]` table, with that manifest. None when there is none inside the repository.
-fn workspace_root(repo: &Path, dir: &Path) -> Result<Option<(std::path::PathBuf, toml::Value)>> {
+/// A pack check's directory stays inside the repository: relative, no `..`, so nothing above the repository is read.
+fn inside_repo(dir: &str, key: &str, program_name: &str) -> Result<()> {
+    let path = Path::new(dir);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(failure(format!(
+            "[release] {program_name}: the pack check's {key} directory {dir:?} leaves the repository"
+        )));
+    }
+    Ok(())
+}
+
+/// The workspace a crate directory belongs to, with its manifest: the directory its `package.workspace` names
+/// (relative to the crate, as cargo reads it), else the nearest directory from `dir` up to the repository root
+/// whose `Cargo.toml` has a `[workspace]` table. None when there is none inside the repository; a
+/// `package.workspace` that leads outside the repository or to no `[workspace]` is refused.
+fn workspace_root(
+    repo: &Path,
+    dir: &Path,
+    crate_manifest: &toml::Value,
+) -> Result<Option<(std::path::PathBuf, toml::Value)>> {
+    let read = |candidate: &Path| -> Result<Option<toml::Value>> {
+        let manifest = candidate.join("Cargo.toml");
+        if !manifest.is_file() {
+            return Ok(None);
+        }
+        let text = fs::read_to_string(&manifest).map_err(|error| {
+            failure(format!(
+                "convert cannot read {}: {error}",
+                manifest.display()
+            ))
+        })?;
+        toml::from_str(&text)
+            .map(Some)
+            .map_err(|error| failure(format!("{} is not TOML: {error}", manifest.display())))
+    };
+    if let Some(named) = string_at(crate_manifest, &["package", "workspace"]) {
+        let root = canonical_in(repo, &dir.join(named)).ok_or_else(|| {
+            failure(format!(
+                "convert: package.workspace = {named:?} in {} leads outside the repository",
+                dir.display()
+            ))
+        })?;
+        return match read(&root)? {
+            Some(table) if table.get("workspace").is_some() => Ok(Some((root, table))),
+            _ => Err(failure(format!(
+                "convert: package.workspace = {named:?} in {} names no [workspace] manifest",
+                dir.display()
+            ))),
+        };
+    }
     let mut at = Some(dir);
     while let Some(candidate) = at {
-        let manifest = candidate.join("Cargo.toml");
-        if manifest.is_file() {
-            let text = fs::read_to_string(&manifest).map_err(|error| {
-                failure(format!(
-                    "convert cannot read {}: {error}",
-                    manifest.display()
-                ))
-            })?;
-            let table: toml::Value = toml::from_str(&text)
-                .map_err(|error| failure(format!("{} is not TOML: {error}", manifest.display())))?;
+        if let Some(table) = read(candidate)? {
             if table.get("workspace").is_some() {
                 return Ok(Some((candidate.to_path_buf(), table)));
             }
@@ -322,6 +373,13 @@ fn workspace_root(repo: &Path, dir: &Path) -> Result<Option<(std::path::PathBuf,
         at = candidate.parent();
     }
     Ok(None)
+}
+
+/// `path` resolved, when it lies inside the repository `repo` (both canonical); None otherwise.
+fn canonical_in(repo: &Path, path: &Path) -> Option<std::path::PathBuf> {
+    let repo = fs::canonicalize(repo).ok()?;
+    let path = fs::canonicalize(path).ok()?;
+    path.starts_with(&repo).then_some(path)
 }
 
 /// Topological order (dependencies first); ties by name. A cycle is refused naming it.
@@ -1081,6 +1139,55 @@ mod tests {
         .unwrap();
         let at = |name: &str| text.find(&format!("\"{name}-{{version}}.crate\"")).unwrap();
         assert!(at("z") < at("a"), "z before a: {text}");
+    }
+
+    #[test]
+    fn an_explicit_package_workspace_is_the_root_inherited_paths_come_from() {
+        // The nearest [workspace] (the repository root) names no `z`; the one `a`'s package.workspace names does.
+        let repo = library_repo(&[
+            ("Cargo.toml", "[workspace]\nmembers = []\n"),
+            (
+                "tools/ws/Cargo.toml",
+                "[workspace]\nmembers = [\"../../libs/a\", \"../../libs/z\"]\n\
+                 [workspace.dependencies]\nz = { path = \"../../libs/z\" }\n",
+            ),
+            (
+                "libs/a/Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"1.0.0\"\nworkspace = \"../../tools/ws\"\n\
+                 [dependencies]\nz = { workspace = true }\n",
+            ),
+            (
+                "libs/z/Cargo.toml",
+                "[package]\nname = \"z\"\nversion = \"1.0.0\"\nworkspace = \"../../tools/ws\"\n",
+            ),
+        ]);
+        let checks = BTreeMap::from([
+            ("pack-a".to_owned(), pack_check(Some("libs/a"), None, None)),
+            ("pack-z".to_owned(), pack_check(Some("libs/z"), None, None)),
+        ]);
+        let release = "kind = \"library\"\nversion = \"libs/a/Cargo.toml\"\nbuild = [\"pack-a\", \"pack-z\"]\nregistries = [\"crates\"]\n";
+        let text = library_convert(repo.path(), release, &checks).unwrap();
+        let at = |name: &str| text.find(&format!("\"{name}-{{version}}.crate\"")).unwrap();
+        assert!(at("z") < at("a"), "z before a: {text}");
+    }
+
+    #[test]
+    fn a_pack_directory_that_leaves_the_repository_is_refused() {
+        let repo = library_repo(&[(
+            "a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"1.0.0\"\n",
+        )]);
+        for dir in ["../a", "a/../../x", "/etc"] {
+            let checks = BTreeMap::from([("pack".to_owned(), pack_check(Some(dir), None, None))]);
+            let error = library_convert(
+                repo.path(),
+                "kind = \"library\"\nversion = \"a/Cargo.toml\"\nbuild = [\"pack\"]\nregistries = [\"crates\"]\n",
+                &checks,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("leaves the repository"), "{dir}: {error}");
+        }
     }
 
     #[test]
