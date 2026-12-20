@@ -23,7 +23,10 @@ ccid measure-inputs --check verify [--repo .] [--depth 1] [--strace strace] [--n
 3. **Observations.** Every path inside the checkout that such a process opened, stat'ed, listed,
    executed, read as a link, changed into, or probed and did not find. `-y` names each descriptor's
    path, including the working directory of a relative call, so relative paths resolve exactly.
-   Tool state (`.git`, `.ccid`, `.moon`) and the check's declared `cache_outputs` are not inputs.
+   Tool state (`.git`, `.ccid`, `.moon`) and the check's declared `cache_outputs` are not inputs,
+   and neither is a missed linker/loader probe (`-l…`, a `lib*.so` soname, `glibc-hwcaps` or
+   `tmpfs` looked up at the top level): those depend on the machine's toolchain, not on the check,
+   whereas a missed configuration file is kept, since its creation can change the build.
 4. **Generalisation** (`--depth 1`): each observation becomes the top-level entry it lies under. A
    top-level file is itself, anything below a directory is `<dir>/**` (so a new file in a directory
    the check already reads is covered), and a top-level name looked for and not found is both

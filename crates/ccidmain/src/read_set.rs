@@ -435,6 +435,36 @@ fn relative_to<'a>(path: &'a Path, roots: &[PathBuf]) -> Option<&'a Path> {
     roots.iter().find_map(|root| path.strip_prefix(root).ok())
 }
 
+/// Whether a top-level `name` is a name linkers and loaders probe relative to the working
+/// directory: a `-l<library>` flag, a shared-object soname (`lib*.so`, optionally followed by a
+/// numeric version such as `.1` or `.6.1`), or `glibc-hwcaps`/`tmpfs`, which the dynamic loader
+/// looks for beside the working directory. Such a probe misses on every machine unless the
+/// repository really holds that name, and which of them a toolchain probes differs per machine,
+/// so a missed one says nothing about the check and would only add noise that differs per
+/// machine. Applied only to a lookup that missed: a repository may really hold a `lib*.so`
+/// file, and a missed configuration name such as `ccache.conf` can matter (its creation changes
+/// the build), so neither is dropped by this rule.
+fn missed_linker_probe(name: &str) -> bool {
+    if name == "glibc-hwcaps" || name == "tmpfs" || name.starts_with("-l") {
+        return true;
+    }
+    let Some(stem) = name.strip_prefix("lib") else {
+        return false;
+    };
+    if stem.ends_with(".so") {
+        return true;
+    }
+    match stem.split_once(".so.") {
+        Some((_, version)) => {
+            !version.is_empty()
+                && version
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        }
+        None => false,
+    }
+}
+
 /// Generalise observations to git globs at `depth` path components.
 pub(crate) fn generalise(
     observations: &[(PathBuf, Seen)],
@@ -463,6 +493,11 @@ pub(crate) fn generalise(
             continue;
         };
         if TOOL_STATE.contains(&first.as_str()) {
+            continue;
+        }
+        // A missed linker/loader probe (see `missed_linker_probe`) is dropped by its top-level
+        // name; a present one is kept whatever its name.
+        if *seen == Seen::Absent && missed_linker_probe(first) {
             continue;
         }
         let head: Vec<String> = components

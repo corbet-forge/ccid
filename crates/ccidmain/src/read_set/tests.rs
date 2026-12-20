@@ -222,6 +222,72 @@ fn deeper_generalisation_and_metacharacters() {
 }
 
 #[test]
+fn missed_linker_and_loader_probes_are_dropped_present_names_are_kept() {
+    let roots = vec![PathBuf::from(REPO)];
+    // Linkers and loaders probe these names relative to the working directory, so they miss
+    // there on every machine; a missed probe is dropped, by any name in these shapes.
+    for name in [
+        "-lc",
+        "-ldl",
+        "-lgcc_s",
+        "-lm",
+        "-lpthread",
+        "-lrt",
+        "-lutil",
+        "libgcc_s.so.1",
+        "libacl.so.1",
+        "libz.so.1",
+        "libfoo.so",
+        "libbar.so.6.1",
+        "glibc-hwcaps",
+        "tmpfs",
+    ] {
+        assert!(missed_linker_probe(name), "{name}");
+        let observations = vec![(PathBuf::from(format!("{REPO}/{name}")), Seen::Absent)];
+        assert_eq!(
+            globs(&generalise(&observations, &roots, 1).unwrap()),
+            [".ci/**"],
+            "{name} missed"
+        );
+        // A nested missed probe is dropped by its top-level name.
+        let observations = vec![(PathBuf::from(format!("{REPO}/{name}/probe")), Seen::Absent)];
+        assert_eq!(
+            globs(&generalise(&observations, &roots, 1).unwrap()),
+            [".ci/**"],
+            "{name} missed below"
+        );
+        // The same name present in the source is never dropped.
+        let observations = vec![(PathBuf::from(format!("{REPO}/{name}")), Seen::Present)];
+        let mut expected = vec![".ci/**", name];
+        expected.sort_unstable();
+        assert_eq!(
+            globs(&generalise(&observations, &roots, 1).unwrap()),
+            expected,
+            "{name} present"
+        );
+    }
+    // An ordinary missed name is still kept, and a probe shape with a non-numeric version is not
+    // a soname by this rule.
+    for name in [
+        "rust-toolchain.toml",
+        "ccache.conf",
+        "libfoo.so.x",
+        "libfoo.so.",
+        "libfoo.so.bak",
+        "libfoo.dylib",
+        "alibrary.so.1",
+    ] {
+        assert!(!missed_linker_probe(name), "{name}");
+        let observations = vec![(PathBuf::from(format!("{REPO}/{name}")), Seen::Absent)];
+        assert_eq!(
+            globs(&generalise(&observations, &roots, 1).unwrap()),
+            [".ci/**", name, format!("{name}/**").as_str()],
+            "{name} missed"
+        );
+    }
+}
+
+#[test]
 fn strace_strings_are_unescaped() {
     assert_eq!(unescape(r"a\x20b"), b"a b");
     assert_eq!(unescape(r"\303\251t\303\251"), "été".as_bytes());
