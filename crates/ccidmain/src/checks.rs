@@ -287,10 +287,13 @@ fn nix_mode(check: &Check) -> Result<&str> {
 pub(crate) fn validate_check(check: &Check) -> Result<()> {
     crate::narrowing::validate_declaration(check)?;
     if check.kind != crate::pack::KIND
-        && (check.crates.is_some() || check.npm.is_some() || check.pypi.is_some())
+        && (check.crates.is_some()
+            || check.npm.is_some()
+            || check.jsr.is_some()
+            || check.pypi.is_some())
     {
         return Err(failure(
-            "crates, npm and pypi are keys of kind = \"pack\" only",
+            "crates, npm, jsr and pypi are keys of kind = \"pack\" only",
         ));
     }
     let commands = match check.kind.as_str() {

@@ -202,7 +202,8 @@ pub enum Registry {
     Npm,
     Pypi,
     Aur,
-    /// Declared, never packed: its files are the library's own, and the key goes to JSR as a file, not through a command line.
+    /// Packed by [`crate::pack`] from its `jsr` key (the tarball `deno publish` uploads); the upload
+    /// carries the credential from a file (the `Authorization` header), never a command line.
     Jsr,
 }
 
@@ -577,7 +578,7 @@ impl Config {
             .registries
             .iter()
             .copied()
-            .filter(|registry| !matches!(registry, Registry::Aur | Registry::Jsr))
+            .filter(|registry| !matches!(registry, Registry::Aur))
             .collect();
         if let Some(registry) = packed.iter().find(|r| !published.contains(r)) {
             return Err(failure(format!(
@@ -1021,6 +1022,25 @@ mod tests {
     fn a_pack_check_packs_for_exactly_the_registries_published() {
         let pack = "kind = \"pack\"\ncrates = \".\"\nnpm = \"js\"\npypi = \"py\"";
         assert!(validated(&library("[\"crates\", \"npm\", \"pypi\"]", pack, "")).is_ok());
+        // jsr is packed too, from its own key.
+        let with_jsr = "kind = \"pack\"\ncrates = \".\"\nnpm = \"js\"\njsr = \"js\"\npypi = \"py\"";
+        assert!(validated(&library(
+            "[\"crates\", \"npm\", \"jsr\", \"pypi\"]",
+            with_jsr,
+            ""
+        ))
+        .is_ok());
+        let jsr_never_packed = validated(&library(
+            "[\"crates\", \"npm\", \"pypi\", \"jsr\"]",
+            pack,
+            "",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            jsr_never_packed.contains("jsr") && jsr_never_packed.contains("never packed"),
+            "{jsr_never_packed}"
+        );
         // aur is not packed: its recipe is not a library package.
         assert!(validated(&library(
             "[\"crates\", \"npm\", \"pypi\", \"aur\"]",
@@ -1082,7 +1102,8 @@ mod tests {
     fn registries_are_a_closed_set() {
         let ok = config("kind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"p\"]\nregistries = [\"crates\", \"npm\"]\n");
         assert_eq!(ok.registries, vec![Registry::Crates, Registry::Npm]);
-        // JSR is declared like AUR (nothing is packed for it); it is published from our side, with the key read from a file.
+        // JSR is a packed registry (its pack key makes the tarball deno publish uploads); the upload
+        // carries the credential from a file, published from our side.
         let jsr = config("kind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"p\"]\nregistries = [\"crates\", \"jsr\"]\n");
         assert_eq!(jsr.registries, vec![Registry::Crates, Registry::Jsr]);
         // Homebrew is a tap the pipeline generates, not a registry of this table.

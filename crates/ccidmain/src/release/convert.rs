@@ -129,6 +129,31 @@ fn string_at<'a>(table: &'a toml::Value, path: &[&str]) -> Option<&'a str> {
     at.as_str()
 }
 
+/// The JSR package config of a pack `jsr` directory, read as pack.rs reads it (deno.json/deno.jsonc
+/// before jsr.json/jsr.jsonc, comments stripped): which file, and its JSON.
+fn jsr_config_for_convert(
+    repo: &Path,
+    dir: &str,
+    program_name: &str,
+) -> Result<(String, serde_json::Value)> {
+    for name in ["deno.json", "deno.jsonc", "jsr.json", "jsr.jsonc"] {
+        let file = joined(dir, name);
+        let path = repo.join(&file);
+        if !path.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&path)
+            .map_err(|error| failure(format!("convert cannot read {}: {error}", path.display())))?;
+        let stripped = crate::pack::strip_jsonc(&text);
+        let json: serde_json::Value = serde_json::from_str(&stripped)
+            .map_err(|error| failure(format!("{file} is not JSON: {error}")))?;
+        return Ok((file, json));
+    }
+    Err(failure(format!(
+        "[release] {program_name}: the pack check's jsr directory {dir:?} holds no package config (deno.json, deno.jsonc, jsr.json or jsr.jsonc)"
+    )))
+}
+
 /// The PyPI file-name form of a project name: pack.rs's own rule, so the two never differ.
 fn norm_pypi(name: &str) -> String {
     crate::pack::normalised(name)
@@ -146,7 +171,7 @@ struct PackedCrate {
 }
 
 /// The packages of the pack checks of one library, as `packages` tables: crates first (in
-/// dependency order), then npm, then pypi, each in the order of the checks in `build`.
+/// dependency order), then npm, then jsr, then pypi, each in the order of the checks in `build`.
 ///
 /// pack.rs packs, per pack check, the one crate whose `Cargo.toml` is in its `crates`
 /// directory (`cargo package --package <its [package].name>`), so several crates come from
@@ -159,11 +184,13 @@ fn pack_packages(
 ) -> Result<Vec<PackageDecl>> {
     let mut crates: Vec<PackedCrate> = Vec::new();
     let mut others: Vec<PackageDecl> = Vec::new();
+    let mut jsr: Vec<PackageDecl> = Vec::new();
     let mut pypi: Vec<PackageDecl> = Vec::new();
     for check in packs {
         for (key, dir) in [
             ("crates", &check.crates),
             ("npm", &check.npm),
+            ("jsr", &check.jsr),
             ("pypi", &check.pypi),
         ] {
             if let Some(dir) = dir {
@@ -199,6 +226,31 @@ fn pack_packages(
                 file: format!("{}-{{version}}.tgz", tarball_stem(name)),
             });
         }
+        if let Some(dir) = &check.jsr {
+            let (file, json) = jsr_config_for_convert(repo, dir, program_name)?;
+            let name = json.get("name").and_then(|v| v.as_str()).ok_or_else(|| {
+                failure(format!("[release] {program_name}: {file} holds no name"))
+            })?;
+            if name.split_once('/').is_none_or(|(scope, rest)| {
+                !scope.starts_with('@')
+                    || scope.len() == 1
+                    || rest.is_empty()
+                    || rest.contains('/')
+                    || name.contains("..")
+            }) {
+                return Err(failure(format!(
+                    "[release] {program_name}: {file} names {name:?}: a JSR package name must be @scope/name"
+                )));
+            }
+            jsr.push(PackageDecl {
+                registry: "jsr".to_owned(),
+                name: name.to_owned(),
+                file: format!(
+                    "{}-{{version}}.jsr.tar.gz",
+                    crate::pack::jsr_tarball_stem(name)
+                ),
+            });
+        }
         if let Some(dir) = &check.pypi {
             let file = joined(dir, "pyproject.toml");
             let text = read_named(repo, &file)?;
@@ -231,6 +283,7 @@ fn pack_packages(
         })
         .collect();
     packages.extend(others);
+    packages.extend(jsr);
     packages.extend(pypi);
     Ok(packages)
 }
@@ -524,8 +577,9 @@ pub fn convert_in(
                 let packed = match registry {
                     Registry::Crates => packs.iter().any(|p| p.crates.is_some()),
                     Registry::Npm => packs.iter().any(|p| p.npm.is_some()),
+                    Registry::Jsr => packs.iter().any(|p| p.jsr.is_some()),
                     Registry::Pypi => packs.iter().any(|p| p.pypi.is_some()),
-                    Registry::Aur | Registry::Jsr => true,
+                    Registry::Aur => true,
                 };
                 if !packed {
                     return Err(failure(format!(
@@ -968,10 +1022,20 @@ mod tests {
     }
 
     fn pack_check(crates: Option<&str>, npm: Option<&str>, pypi: Option<&str>) -> crate::Check {
+        pack_check4(crates, npm, None, pypi)
+    }
+
+    fn pack_check4(
+        crates: Option<&str>,
+        npm: Option<&str>,
+        jsr: Option<&str>,
+        pypi: Option<&str>,
+    ) -> crate::Check {
         crate::Check {
             kind: crate::pack::KIND.into(),
             crates: crates.map(str::to_owned),
             npm: npm.map(str::to_owned),
+            jsr: jsr.map(str::to_owned),
             pypi: pypi.map(str::to_owned),
             ..crate::Check::default()
         }
@@ -1075,23 +1139,32 @@ mod tests {
                 "{\"name\":\"@corbet-labs/cgreet\",\"version\":\"0.3.0\"}",
             ),
             (
+                "js/@corbet-labs/cgreet/jsr.json",
+                "{\"name\":\"@corbet-labs/cgreet\",\"version\":\"0.3.0\"}",
+            ),
+            (
                 "py/pyproject.toml",
                 "[project]\nname = \"cgreet\"\nversion = \"0.3.0\"\n",
             ),
         ]);
         let checks = BTreeMap::from([(
             "pack".to_owned(),
-            pack_check(Some("."), Some("js/@corbet-labs/cgreet"), Some("py")),
+            pack_check4(
+                Some("."),
+                Some("js/@corbet-labs/cgreet"),
+                Some("js/@corbet-labs/cgreet"),
+                Some("py"),
+            ),
         )]);
         let text = library_convert(
             repo.path(),
-            "kind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"pack\"]\nregistries = [\"crates\", \"npm\", \"pypi\"]\n",
+            "kind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"pack\"]\nregistries = [\"crates\", \"npm\", \"jsr\", \"pypi\"]\n",
             &checks,
         )
         .unwrap();
         assert_eq!(text.matches("[[program]]").count(), 1, "{text}");
         assert!(
-            text.contains("channels = [\"crates\", \"npm\", \"pypi\"]"),
+            text.contains("channels = [\"crates\", \"npm\", \"jsr\", \"pypi\"]"),
             "{text}"
         );
         assert!(text.contains("file = \"cgreet-{version}.crate\""), "{text}");
@@ -1100,14 +1173,83 @@ mod tests {
             "{text}"
         );
         assert!(
+            text.contains("file = \"corbet-labs-cgreet-{version}.jsr.tar.gz\""),
+            "{text}"
+        );
+        assert!(
             text.contains("file = \"cgreet-{version}.tar.gz\""),
             "{text}"
         );
-        // Crates first, then npm, then pypi.
+        // Crates first, then npm, then jsr, then pypi.
         let crates_at = text.find("cgreet-{version}.crate").unwrap();
         let npm_at = text.find("corbet-labs-cgreet-{version}.tgz").unwrap();
+        let jsr_at = text
+            .find("corbet-labs-cgreet-{version}.jsr.tar.gz")
+            .unwrap();
         let pypi_at = text.find("cgreet-{version}.tar.gz").unwrap();
-        assert!(crates_at < npm_at && npm_at < pypi_at, "{text}");
+        assert!(
+            crates_at < npm_at && npm_at < jsr_at && jsr_at < pypi_at,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_jsr_only_library_converts_with_its_tarball() {
+        let repo = library_repo(&[(
+            "jsr.json",
+            "{\"name\":\"@scope/demo\",\"version\":\"1.2.0\"}",
+        )]);
+        let checks =
+            BTreeMap::from([("pack".to_owned(), pack_check4(None, None, Some("."), None))]);
+        let text = library_convert(
+            repo.path(),
+            "kind = \"library\"\nversion = \"jsr.json\"\nbuild = [\"pack\"]\nregistries = [\"jsr\"]\n",
+            &checks,
+        )
+        .unwrap();
+        assert!(text.contains("registry = \"jsr\""), "{text}");
+        assert!(text.contains("name = \"@scope/demo\""), "{text}");
+        assert!(
+            text.contains("file = \"scope-demo-{version}.jsr.tar.gz\""),
+            "{text}"
+        );
+        // deno.json (here .jsonc) is read too, comments and all.
+        let repo = library_repo(&[(
+            "deno.jsonc",
+            "{\n// comment\n\"name\": \"@s/demo\",\n\"version\": \"1.2.0\",\n}\n",
+        )]);
+        let checks =
+            BTreeMap::from([("pack".to_owned(), pack_check4(None, None, Some("."), None))]);
+        let text = library_convert(
+            repo.path(),
+            "kind = \"library\"\nversion = \"deno.jsonc\"\nbuild = [\"pack\"]\nregistries = [\"jsr\"]\n",
+            &checks,
+        )
+        .unwrap();
+        assert!(
+            text.contains("file = \"s-demo-{version}.jsr.tar.gz\""),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_jsr_registry_without_a_pack_key_is_refused_naming_the_key() {
+        let repo = library_repo(&[(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"1.2.0\"\n",
+        )]);
+        let checks = BTreeMap::from([("pack".to_owned(), pack_check(Some("."), None, None))]);
+        let error = library_convert(
+            repo.path(),
+            "kind = \"library\"\nversion = \"Cargo.toml\"\nbuild = [\"pack\"]\nregistries = [\"crates\", \"jsr\"]\n",
+            &checks,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("jsr") && error.contains("no pack check in build has a jsr key"),
+            "{error}"
+        );
     }
 
     #[test]

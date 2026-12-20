@@ -164,12 +164,13 @@ one check of `kind = "pack"` and names it in `[release] build`:
 kind = "pack"
 crates = "."                        # the directory of the published crate's Cargo.toml
 npm = "js/@corbet-labs/cgreet"      # the directory of its package.json
+jsr = "js/@corbet-labs/cgreet"      # the directory of its jsr.json / deno.json(c)
 pypi = "py"                         # the directory of its pyproject.toml
 
 [release]
 kind = "library"
 version = "Cargo.toml"
-registries = ["crates", "npm", "pypi"]
+registries = ["crates", "npm", "jsr", "pypi"]
 build = ["pack"]
 ```
 
@@ -177,18 +178,36 @@ build = ["pack"]
 |---|---|---|
 | `crates` | `<name>-<version>.crate` | `cargo fetch --locked`, then `cargo package --locked --offline` from the clean checkout (never `--allow-dirty`) |
 | `npm` | `<name>-<version>.tgz` (`@scope/name` as `scope-name-<version>.tgz`) | the commit's files (`git archive`), `bun install --frozen-lockfile` or `npm ci`, then `npm pack` (so `prepack` builds) |
+| `jsr` | `<scope>-<name>-<version>.jsr.tar.gz` (`@scope/name` with the `@` dropped and the `/` a `-`) | the same files, collected as `deno publish` collects them (below), written reproducibly |
 | `pypi` | `<norm>-<version>.tar.gz` and `<norm>-<version>-py3-none-any.whl` | the same files, `uv build --no-config --build-constraints build-constraints.txt --require-hashes` |
 
 The rules, all refused when the manifest is read (`render --check`, `release version`, `preflight`) or before any
 tool runs:
 
-- The keys name exactly the registries of `registries` without `aur` and `jsr`: a registry with no key is "published, never
+- The keys name exactly the registries of `registries` without `aur`: a registry with no key is "published, never
   packed", a key with no registry is "packed, never published". A native wheel is a
   binary with platforms (R21), not a library pack: any file other than the two above is refused by name.
+- A `jsr` key names the package directory whose config (`jsr.json` or `deno.json`/`deno.jsonc`: `name`
+  `@scope/name`, `version`, `exports`) `deno publish` would publish. The pack collects exactly the files
+  publish collects: the config's `publish.include` (a closed set) and `publish.exclude` over the top-level
+  `exclude` (last match wins, `!` re-includes), the `.gitignore` files of the package and its ancestors up to
+  a `.git` boundary (an explicitly included plain path overrides them), with `.git` and `node_modules`
+  directories skipped, symlinks skipped with one warning line each, and `.DS_Store`/`.gitignore` files
+  dropped; of `vendor/` only what `deno publish` skips (the resolved workspace vendor directory when the
+  workspace config sets `vendor = true`, plus the package-local `vendor` exclude a package config's own
+  `vendor = true` adds) — a directory named `vendor` elsewhere in the package is collected. Publish
+  globs match case-insensitively. The config file itself and a licence file (stored at `/LICENSE` when it
+  comes from outside the package) are force-included. Paths must be valid JSR package paths. Modules are
+  stored verbatim: a bare specifier an import map or a `package.json` would resolve — which
+  `deno publish` rewrites in the uploaded files — is refused, naming the file. The tarball is written
+  reproducibly (sorted `./<path>` entries, mtime from `SOURCE_DATE_EPOCH`, uid/gid 0, mode 0644, a gzip
+  header with no name and mtime 0 from `flate2`), so two packs of a commit are byte-identical; JSR stores
+  and compares the files per entry (the version manifest's per-path sha256), and the publisher uploads
+  this file byte for byte and compares those digests.
 - The pack check belongs to `build` and is the only one. It is never a check of a job: a commit's verify does not pack
   (A8), and a pack is never cached, because the release run makes its files from the commit.
 - Every package carries the release version (`Cargo.toml` `[package].version`, `package.json` `version`,
-  `pyproject.toml` `[project].version`); a workspace-inherited or `dynamic` version cannot be released.
+  the JSR config's `version`, `pyproject.toml` `[project].version`); a workspace-inherited or `dynamic` version cannot be released.
 - The Python build backend is pinned by hashes in `<pypi>/build-constraints.txt`, a lock file (`uv pip compile
   --universal --generate-hashes`) refreshed with the other locks (R48), so no build input is resolved at release time.
   `SOURCE_DATE_EPOCH` is the committer time of the commit: packing the same commit twice gives the same bytes.
@@ -214,16 +233,17 @@ for `VERSION` and `COMMIT`): cidr sets the first, the old flow the second. Messa
 Converted to `.ci/release.toml`, a library is one program of `kind = "library"` under one tag `v<version>`
 (`<product>-v<version>` only for a declared product): `name`, `version`, `build` (the pack check as a
 `ccid check --repo . --check <name>` argv), `channels` (the `registries`), and `packages` read from the keys
-of every pack check in `build`, in publish order (crates first, then npm, then pypi). Each package is
+of every pack check in `build`, in publish order (crates first, then npm, then jsr, then pypi). Each package is
 `{ registry, name, file }` with `{version}` in the file: `crates` from that directory's `Cargo.toml`
 `[package].name` as `<name>-{version}.crate` (a pack check packs that one crate, so several crates come
 from several pack checks; a crate that depends by path on another packed crate, directly or through `{ workspace = true }` (resolved in the workspace its `package.workspace` names, else the nearest), outside
 dev-dependencies, comes after it, ties by name, a cycle refused by name), `npm` from `package.json` `name`, `@scope/name` as
-`<scope>-<name>-{version}.tgz` (the `@` dropped, the `/` a `-`), otherwise `<name>-{version}.tgz`, and
+`<scope>-<name>-{version}.tgz` (the `@` dropped, the `/` a `-`), otherwise `<name>-{version}.tgz`, `jsr` from that
+directory's `jsr.json`/`deno.json(c)` `name` as `<scope>-<name>-{version}.jsr.tar.gz`, and
 `pypi` from `pyproject.toml` `[project].name` as `<norm>-{version}.tar.gz` and
 `<norm>-{version}-py3-none-any.whl` with `<norm>` the PEP 503 form (lower case, every run of `-`, `_` and `.` as one `_`, as
-pack.rs writes it). `jsr` and `aur` go into `channels` with no packed file, as the pack rules above say.
-A registry with no pack key and no such rule is refused with its reason.
+pack.rs writes it). `aur` goes into `channels` with no packed file, as the pack rules above say.
+A registry with no pack key and no such rule is refused with its reason (for `jsr`, naming the pack `jsr` key to add).
 
 ## Moving to `.ci/release.toml`
 
@@ -239,14 +259,15 @@ committed; advisories stay a check on every commit, so a vulnerable lock is red 
 
 ## JSR
 
-`jsr` is a registry of the table, declared like `aur`: nothing is packed for it (its files are the library's own, in the release's
-source archive), so a pack check has no key for it. Until 2026-12 it was refused, and an upload failed on the publisher host:
-`deno publish` takes the token only as `--token <value>`, and a key never goes into a command line there, so the release
-tool's publication of JSR is dry-run only. The repair is not in the table: the upload goes through JSR's HTTP API with the
-credential read from a file (the `Authorization` header from a file for `curl`). That upload runs in the host unit that publishes the
-release ([pipeline.md](pipeline.md)), which holds the token as a systemd credential; no workflow job holds it. The workflow
-`.github/workflows/jsr-publish.yml` that earlier releases rendered (GitHub's OIDC) stays retired
-([mirror-forges.md](mirror-forges.md)).
+`jsr` is a packed registry like the others: a pack check's `jsr` key names the package directory, and the
+pack makes `<scope>-<name>-<version>.jsr.tar.gz`, the tarball `deno publish` uploads (above). The upload
+goes through JSR's HTTP API with the credential read from a file (the `Authorization` header from a file
+for `curl`): `deno publish` takes the token only as `--token <value>`, and a key never goes into a command
+line there. That upload runs in the host unit that publishes the release ([pipeline.md](pipeline.md)),
+which holds the token as a systemd credential; no workflow job holds it. The publisher uploads the pack's
+file byte for byte and identifies a published version by comparing the per-file sha256 of its entries with
+the version's published manifest. The workflow `.github/workflows/jsr-publish.yml` that earlier releases
+rendered (GitHub's OIDC) stays retired ([mirror-forges.md](mirror-forges.md)).
 
 ## Copies on other forges
 

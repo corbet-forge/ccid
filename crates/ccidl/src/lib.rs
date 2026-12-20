@@ -186,12 +186,15 @@ pub struct Check {
     /// The check reads the release channel's fleet data: its keys include the fleet digest and it refuses to run without fleet data.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub fleet: bool,
-    /// `kind = "pack"` only: the directory of the crate's `Cargo.toml`, of the npm package's `package.json` and of the
-    /// Python package's `pyproject.toml` that the release packs (see `pack`).
+    /// `kind = "pack"` only: the directory of the crate's `Cargo.toml`, of the npm package's `package.json`, of the
+    /// JSR package's `jsr.json`/`deno.json(c)` and of the Python package's `pyproject.toml` that the release packs
+    /// (see `pack`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crates: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub npm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jsr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pypi: Option<String>,
 }
