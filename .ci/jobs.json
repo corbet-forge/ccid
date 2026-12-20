@@ -2,7 +2,7 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "",
-  "manifest_sha256": "aec402f302bba56782419c90d7f2c6c2558f98c1584a7666543b379b12f39607",
+  "manifest_sha256": "8a7ede4e481a3b949e048d309484da716d6f9ce1ac02fcfd4c2698dfa6dec3ff",
   "jobs": {
     "cache-acceptance": {
       "job": "cache-acceptance",
@@ -56,6 +56,8 @@
         "test",
         "compile",
         "registry-publisher",
+        "channel-manifest",
+        "channel-manifest-test",
         "portable-paths"
       ],
       "workflow": "ci",

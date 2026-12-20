@@ -29,6 +29,23 @@ commands = [["python3", ".ci/registry_publish_test.py"]]
 cache_inputs = [".ci/**", "adapters/**"]
 cache_inputs_measured = { tool = "dd61c61735d0604289c845018890f0e63b0db7f6", commands = "a080feadca890cf0a400149f99adcd6255ba5e92e25f712f4769686fc74bd37b", inputs = "1323caf6ce017b8afcfbe6c0376e74dbb1a0a7e8963489f5bc52c7cfadcbb279", layout = "66aeff8854e4a6a0aa29418badf60d98155be3f8a12e63bc916c4ceb0c31f369", date = "2026-12-18" }
 
+# A change of channel.json (its default/linux row) or of this manifest must pass the ccid release the channel
+# then names, before it lands: runners run that release, and on 2026-12-18 a new `cache_inputs_measured` field
+# landed here while the channel still named a ccid that predated it (`unknown field`, CI red until the channel
+# moved). The script reads the checkout's channel row, reuses or fetches that release the way the shim does
+# (tool root / ccid-channel cache, else $CCID_TOOL_URL, else the package base .ci/release.json names), verifies
+# its sha256, and runs `render --check` with it. Uncached: it may fetch. A no-op when the running ccid already
+# is the channel release (it parsed this manifest to run the check).
+[checks.channel-manifest]
+kind = "commands"
+cache = false
+commands = [["python3", ".ci/channel_manifest_check.py"]]
+
+# The script's logic offline: a fixture channel pointing at a local file, matching and mismatching digests.
+[checks.channel-manifest-test]
+kind = "commands"
+commands = [["python3", ".ci/channel_manifest_check_test.py"]]
+
 # The acceptance tiers live in the one integration-test binary (`tests/it`):
 # `--test it` plus the module filter selects exactly the former test file.
 [checks.cache-acceptance]
@@ -46,7 +63,7 @@ events = ["manual"]
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-checks = ["test", "compile", "registry-publisher"]
+checks = ["test", "compile", "registry-publisher", "channel-manifest", "channel-manifest-test"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
 
