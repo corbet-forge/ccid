@@ -545,6 +545,7 @@ fn main() -> ExitCode {
             for name in ccid::runtime::CAPABILITIES {
                 println!("{name}");
             }
+            println!("{}", ccid::render::STAMP_CAPABILITY);
             Ok(())
         }
         Action::DevProfile => {

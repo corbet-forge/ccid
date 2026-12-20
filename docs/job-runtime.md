@@ -225,7 +225,8 @@ nothing changes. A declared `[toolchain]` still takes its lock in provisioned mo
 and the exact toolchain above wins over its `stable` default for `RUSTUP_TOOLCHAIN`.
 
 `ccid capabilities` prints `runtime-run`, `runtime-provision`, `runtime-provisioned` and
-`runtime-toolchain`, one per line (on unix; nothing elsewhere). A caller that relies on this mode asks first
+`runtime-toolchain`, one per line (on unix; nothing elsewhere), then `render-stamp` on every platform (see
+`docs/rendering.md`). A caller that relies on this mode asks first
 and refuses a ccid that lacks the line: cidr's provisioned spool (`CIDR_SPOOL_RUNTIME=provisioned`) refuses
 before it builds, and a caller that provisions an exact toolchain refuses a ccid without `runtime-toolchain`.
 

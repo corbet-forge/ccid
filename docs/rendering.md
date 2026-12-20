@@ -217,7 +217,10 @@ generated check-shell after `[check_shell]` was removed, a retired file)
 would be deleted by `render` as the extreme case of a differing body, so a
 strictly higher stamp on it refuses both `render` and `render --check` with
 the same sentence, while an equal, older or missing stamp keeps today's
-drift-or-delete behaviour. A development build of the
+drift-or-delete behaviour. `ccid capabilities` prints `render-stamp` for a
+ccid that writes the stamp and refuses as above, so a caller that relies on
+the refusal (a fleet re-render, which must never render a repository down to
+an older release) refuses a ccid without that line. A development build of the
 released version (the same version, another revision) neither refuses nor is
 refused by the release. A missing or malformed stamp is treated as oldest,
 never an error.
