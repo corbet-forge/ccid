@@ -59,6 +59,16 @@ enum Action {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Provision the repository's `[runtime]` into a directory for a later `runtime-run` on a host without the nix daemon (`CCID_RUNTIME_PROVISIONED=<dir>`): the tools with garbage-collector roots, their store paths, the fleet data, and a declared `[toolchain]` in this environment's Rust homes.
+    #[cfg(unix)]
+    RuntimeProvision {
+        /// The repository whose `.ci/ccid.toml` declares the runtime.
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// The directory to provision into.
+        #[arg(long)]
+        into: PathBuf,
+    },
     /// Run one command of a pipeline step with the read-only fetch keys prepared (no checkout, no manifest): the command gets `GIT_SSH_COMMAND` and none of the key material.
     #[cfg(unix)]
     StepRun {
@@ -502,6 +512,13 @@ fn main() -> ExitCode {
             Ok(code) => return code,
             Err(error) => Err(error),
         },
+        #[cfg(unix)]
+        Action::RuntimeProvision { repo, into } => {
+            match ccid::job_run::runtime_provision(&repo, &into) {
+                Ok(code) => return code,
+                Err(error) => Err(error),
+            }
+        }
         #[cfg(unix)]
         Action::StepRun {
             fetch_keys,

@@ -1244,6 +1244,21 @@ fn run_runtime_command(
     // `CIDR_CHANNEL_FILE` standing for it), else the shim's last fetched channel; what is named
     // already wins, and a missing copy is reported by the runtime's own refusal below.
     let mut provisioned = environment.clone();
+    // A runtime provisioned by an earlier step brings the fleet data it was provisioned with.
+    if crate::value(&provisioned, crate::fleet::FLEET_FILE_ENV).is_none() {
+        if let Some(dir) = crate::value(&provisioned, crate::runtime::PROVISIONED_ENV)
+            .filter(|dir| !dir.is_empty())
+        {
+            let copy = Path::new(&dir).join("fleet.json");
+            if copy.is_file() {
+                crate::set(
+                    &mut provisioned,
+                    crate::fleet::FLEET_FILE_ENV,
+                    copy.as_os_str(),
+                );
+            }
+        }
+    }
     if crate::value(&provisioned, "CCID_CHANNEL_FILE").is_none() {
         if let Some(copy) = crate::value(&provisioned, "CIDR_CHANNEL_FILE") {
             crate::set(&mut provisioned, "CCID_CHANNEL_FILE", copy);
@@ -1283,6 +1298,89 @@ fn run_runtime_command(
         Some(code) => code,
         None => status.signal().map_or(1, |signal| 128 + signal),
     })))
+}
+
+/// `ccid runtime-provision --repo <checkout> --into <dir>`: the step before a host that has no nix daemon runs
+/// `runtime-run` with `CCID_RUNTIME_PROVISIONED=<dir>`. It builds the repository's `[runtime]` tools with
+/// garbage-collector roots in `<dir>`, records them, copies the fleet data the runtime will need to
+/// `<dir>/fleet.json`, and installs a declared `[toolchain]` into this environment's Rust homes. Fleet data and the
+/// repository URL come from the same sources `runtime-run` uses.
+pub fn runtime_provision(repo: &Path, into: &Path) -> Result<ExitCode> {
+    provision_runtime(
+        repo,
+        into,
+        &std::env::vars_os().collect(),
+        &Pace::default().git,
+    )
+}
+
+fn provision_runtime(
+    repo: &Path,
+    into: &Path,
+    environment: &crate::Environment,
+    git: &std::ffi::OsStr,
+) -> Result<ExitCode> {
+    let root = repo.canonicalize()?;
+    let manifest = crate::load_manifest(&root, Path::new(".ci/ccid.toml"))?.0;
+    let Some(runtime) = manifest.runtime.as_ref() else {
+        eprintln!(
+            "ccid runtime-provision: the repository declares no [runtime]; nothing to provision"
+        );
+        return Ok(ExitCode::SUCCESS);
+    };
+    if crate::value(environment, crate::runtime::PROVISIONED_ENV).is_some_and(|dir| !dir.is_empty())
+    {
+        return Err(failure(format!(
+            "runtime-provision builds a runtime; {} names one that is already provisioned: unset it",
+            crate::runtime::PROVISIONED_ENV
+        )));
+    }
+    let mut provisioned = environment.clone();
+    if crate::value(&provisioned, "CCID_CHANNEL_FILE").is_none() {
+        if let Some(copy) = crate::value(&provisioned, "CIDR_CHANNEL_FILE") {
+            crate::set(&mut provisioned, "CCID_CHANNEL_FILE", copy);
+        }
+    }
+    if let Some(path) =
+        crate::fleet::provide_for_job("runtime-provision", &provisioned, &BTreeMap::new())
+    {
+        crate::set(&mut provisioned, crate::fleet::FLEET_FILE_ENV, path);
+    }
+    let fleet_file = crate::value(&provisioned, crate::fleet::FLEET_FILE_ENV)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| {
+            failure(format!(
+                "runtime-provision needs the release channel's fleet data for the provisioned runtime ({} names a channel copy, or CCID_CHANNEL_FILE / CIDR_CHANNEL_FILE)",
+                crate::fleet::FLEET_FILE_ENV
+            ))
+        })?;
+    // The fleet data must be valid before it is handed on.
+    crate::fleet::load(&provisioned).map_err(|error| {
+        failure(format!(
+            "runtime-provision: the fleet data is not usable: {error}"
+        ))
+    })?;
+    let repository_url = crate::value(&provisioned, "CI_REPOSITORY_URL")
+        .filter(|url| !url.is_empty())
+        .map_or_else(|| origin_url(&root, git), Ok)?;
+    fs::create_dir_all(into)?;
+    let into = into.canonicalize()?;
+    let runtime = crate::runtime::Runtime {
+        config: runtime.clone(),
+        toolchain: manifest.toolchain.clone(),
+    };
+    let record = crate::runtime::provision(&runtime, &provisioned, &repository_url, &into)?;
+    let partial = into.join(".fleet.json.partial");
+    fs::copy(&fleet_file, &partial)?;
+    fs::rename(&partial, into.join("fleet.json"))?;
+    eprintln!(
+        "ccid runtime-provision: {} and {} written; a runtime with {}={} uses them without nix",
+        record.display(),
+        into.join("fleet.json").display(),
+        crate::runtime::PROVISIONED_ENV,
+        into.display()
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 /// The URL of the checkout's `origin` remote, verbatim: the text

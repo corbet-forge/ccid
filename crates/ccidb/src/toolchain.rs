@@ -412,6 +412,35 @@ pub fn ensure(
     )))
 }
 
+/// [`ensure`] for a host that must not install anything (a runtime provisioned by an earlier step,
+/// `CCID_RUNTIME_PROVISIONED`): the main lock SHARED when the toolchain is ready, else an error naming
+/// what is missing. Nothing is installed, nothing is fetched, the exclusive lock is never taken.
+pub fn ensure_provisioned(
+    lock_file: &Path,
+    want: &Want,
+    timeout: Duration,
+    environment: &Environment,
+) -> Result<Held> {
+    let gate_path = {
+        let mut name = lock_file.as_os_str().to_owned();
+        name.push(".gate");
+        PathBuf::from(name)
+    };
+    let gate = open_lock(&gate_path)?;
+    let main = open_lock(lock_file)?;
+    acquire(&gate, Mode::Exclusive, timeout, "admission gate")?;
+    acquire(&main, Mode::Shared, timeout, "shared toolchain")?;
+    let warm = ready(want, environment)?;
+    gate.unlock()?;
+    drop(gate);
+    if warm {
+        return Ok(Held { file: main });
+    }
+    Err(failure(
+        "toolchain-lock: the Rust toolchain [toolchain] needs is not provisioned here, and with CCID_RUNTIME_PROVISIONED nothing is installed: the prep step's `ccid runtime-provision` installs it into this RUSTUP_HOME",
+    ))
+}
+
 /// `rustup which --toolchain stable cargo`: the stable cargo a job's `PATH` should find first
 /// (the cached runners' `cargo_bin`). A missing or non-executable answer is an error.
 pub fn stable_cargo(environment: &Environment) -> Result<PathBuf> {

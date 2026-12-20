@@ -845,3 +845,197 @@ fn job_run_without_the_forge_arguments_is_a_usage_error() {
         .unwrap();
     assert_eq!(mirror.status.code(), Some(2), "{}", text(&mirror));
 }
+
+/// `ccid runtime-provision` builds the runtime once with garbage-collector roots; a later `runtime-run` with
+/// `CCID_RUNTIME_PROVISIONED` uses it without ever running nix (the release publish host's build unit has no daemon),
+/// and refuses, naming what is missing, when the provisioned directory does not hold the repository's tools.
+#[test]
+fn a_provisioned_runtime_runs_without_nix_and_refuses_what_is_not_provisioned() {
+    let fixture = Fixture::new("true", RUNTIME);
+    let tool = fixture.root.join("store/python3/bin/python3-runtime-probe");
+    stub(&tool, "exit 0");
+    let provisioned = fixture.root.join("provisioned");
+    let provisioned_text = provisioned.display().to_string();
+    let run = |args: &[&str], extra: &[(&str, &str)]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+        command.env_clear();
+        command
+            .envs(fixture.environment(&[("CI_REPOSITORY_URL", REPOSITORY_URL)]))
+            .current_dir(&fixture.repo)
+            .args(args);
+        for (key, value) in extra {
+            if value.is_empty() {
+                command.env_remove(*key);
+            } else {
+                command.env(*key, *value);
+            }
+        }
+        command.output().unwrap()
+    };
+    // The prep step: nix builds with roots in the directory; the record and the fleet data are written.
+    let output = run(
+        &[
+            "runtime-provision",
+            "--repo",
+            ".",
+            "--into",
+            &provisioned_text,
+        ],
+        &[],
+    );
+    assert!(output.status.success(), "{}", text(&output));
+    let nix = fs::read_to_string(fixture.root.join("log/nix")).unwrap();
+    assert!(
+        nix.contains("build --out-link") && nix.contains(&provisioned_text),
+        "the prep step's nix build leaves its roots in the directory: {nix}"
+    );
+    let records: Vec<PathBuf> = fs::read_dir(provisioned.join("tools"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&records[0]).unwrap()).unwrap();
+    assert_eq!(
+        record["tools"],
+        serde_json::json!(["moon", "proto", "python3"])
+    );
+    assert_eq!(
+        record["paths"][2],
+        serde_json::json!(fixture.root.join("store/python3").display().to_string())
+    );
+    assert_eq!(
+        fs::read(provisioned.join("fleet.json")).unwrap(),
+        fs::read(fixture.root.join("channel.json")).unwrap(),
+        "the fleet data the runtime will need is copied"
+    );
+    // A second provisioning refuses to build over a provisioned runtime by mistake.
+    let output = run(
+        &[
+            "runtime-provision",
+            "--repo",
+            ".",
+            "--into",
+            &provisioned_text,
+        ],
+        &[("CCID_RUNTIME_PROVISIONED", &provisioned_text)],
+    );
+    assert!(!output.status.success(), "{}", text(&output));
+    // The build unit: no fleet file of its own, no channel copy; nix must never run.
+    fs::remove_file(fixture.root.join("log/nix")).unwrap();
+    let no_cache = fixture.root.join("no-cache").display().to_string();
+    let out = fixture.root.join("out").display().to_string();
+    let probe = "command -v python3-runtime-probe > \"$OUT/path\"";
+    let offline = [
+        ("CCID_RUNTIME_PROVISIONED", provisioned_text.as_str()),
+        ("CCID_FLEET_FILE", ""),
+        ("CCID_CHANNEL_FILE", ""),
+        ("XDG_CACHE_HOME", no_cache.as_str()),
+        ("OUT", out.as_str()),
+    ];
+    let output = run(
+        &["runtime-run", "--repo", ".", "--", "sh", "-c", probe],
+        &offline,
+    );
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        fs::read_to_string(fixture.out("path"))
+            .unwrap()
+            .contains("store/python3/bin/python3-runtime-probe"),
+        "the provisioned tool is on the command's PATH"
+    );
+    assert!(
+        !fixture.root.join("log/nix").exists(),
+        "a provisioned runtime never runs nix"
+    );
+    // A directory that does not hold this tool set: refused, naming it and the prep command; still no nix.
+    let empty = fixture.root.join("empty-provisioned");
+    fs::create_dir_all(&empty).unwrap();
+    fs::copy(fixture.root.join("channel.json"), empty.join("fleet.json")).unwrap();
+    let empty_text = empty.display().to_string();
+    let mut refused = offline;
+    refused[0] = ("CCID_RUNTIME_PROVISIONED", empty_text.as_str());
+    let output = run(&["runtime-run", "--repo", ".", "--", "true"], &refused);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("are not provisioned in") && stderr.contains("ccid runtime-provision"),
+        "{stderr}"
+    );
+    // A provisioned store path that is gone: refused, naming it.
+    let record_text = fs::read_to_string(&records[0]).unwrap();
+    let gone = fixture.root.join("store/gone").display().to_string();
+    fs::write(
+        &records[0],
+        record_text.replace(
+            &fixture.root.join("store/python3").display().to_string(),
+            &gone,
+        ),
+    )
+    .unwrap();
+    let output = run(&["runtime-run", "--repo", ".", "--", "true"], &offline);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("is gone"),
+        "{}",
+        text(&output)
+    );
+    fs::write(&records[0], record_text).unwrap();
+    assert!(
+        !fixture.root.join("log/nix").exists(),
+        "no refusal ran nix either"
+    );
+}
+
+/// With `CCID_RUNTIME_PROVISIONED` a `[toolchain]` that is not installed is refused, never installed.
+#[test]
+fn a_provisioned_runtime_installs_no_toolchain() {
+    let tables = RUNTIME.replace(
+        "stable:wasm32-unknown-unknown",
+        "stable:x86_64-unknown-linux-musl",
+    );
+    let fixture = Fixture::new("true", &tables);
+    let provisioned = fixture.root.join("provisioned");
+    let provisioned_text = provisioned.display().to_string();
+    // The tools are provisioned (the stub nix prints the fake store); the stub rustup lists no musl target.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+    command.env_clear();
+    let output = command
+        .envs(fixture.environment(&[("CI_REPOSITORY_URL", REPOSITORY_URL)]))
+        .current_dir(&fixture.repo)
+        .args([
+            "runtime-provision",
+            "--repo",
+            ".",
+            "--into",
+            &provisioned_text,
+        ])
+        .output()
+        .unwrap();
+    // The prep step tries to install the target (the stub refuses `target add`), so it fails: that is the prep
+    // step's job. What matters here is the build unit.
+    assert!(!output.status.success(), "{}", text(&output));
+    // The tool set's record was written before the toolchain step, so only the toolchain is missing.
+    assert!(provisioned.join("tools").is_dir());
+    let _ = fs::remove_file(fixture.root.join("log/rustup"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+    command.env_clear();
+    let output = command
+        .envs(fixture.environment(&[
+            ("CI_REPOSITORY_URL", REPOSITORY_URL),
+            ("CCID_RUNTIME_PROVISIONED", &provisioned_text),
+        ]))
+        .current_dir(&fixture.repo)
+        .args(["runtime-run", "--repo", ".", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("nothing is installed"), "{stderr}");
+    let rustup = fs::read_to_string(fixture.root.join("log/rustup")).unwrap_or_default();
+    assert!(
+        !rustup.contains("target add") && !rustup.contains("component add"),
+        "a provisioned runtime asks rustup nothing that installs: {rustup}"
+    );
+}

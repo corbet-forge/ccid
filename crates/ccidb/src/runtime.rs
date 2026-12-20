@@ -99,6 +99,11 @@ pub(crate) const NIXPKGS_REVISION: &str = "b7c2ada94fe99c15b0dbcf4d11fd7850b957a
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const NIXPKGS_NAR_HASH: &str = "sha256-IItrdb7Puk05RqOBWZYFC5X6Wl1sJmCfh5MWVHw5iMM=";
 
+/// The directory an earlier step provisioned runtimes into (`ccid runtime-provision --into`). With it set the
+/// runtime never runs nix and installs nothing: it uses what is provisioned there and refuses, naming what is
+/// missing, otherwise (a host without the nix daemon, such as the release publish host's build unit).
+pub const PROVISIONED_ENV: &str = "CCID_RUNTIME_PROVISIONED";
+
 /// Tools every runtime provides: `ccid cached` runs checks through moon, and the toolchain
 /// lock provisions Rust through proto.
 pub(crate) const BASE_TOOLS: [&str; 2] = ["moon", "proto"];
@@ -224,13 +229,13 @@ pub(crate) fn namespace(repository_url: &str) -> String {
 }
 
 #[cfg(unix)]
-pub use setup::{prepare, Prepared, Setup};
+pub use setup::{prepare, provision, Prepared, Setup};
 
 #[cfg(unix)]
 mod setup {
     use super::{
         namespace, Runtime, BASE_TOOLS, FREEBSD_CC, FREEBSD_SUFFIX, NIXPKGS_NAR_HASH,
-        NIXPKGS_REVISION,
+        NIXPKGS_REVISION, PROVISIONED_ENV,
     };
     use crate::{failure, toolchain, Environment, Result};
     use std::{
@@ -357,15 +362,25 @@ mod setup {
     }
 
     /// `nix build --no-link --print-out-paths` of the tools at the check-shell's pin: the store
-    /// paths in nix's order.
-    pub(crate) fn build_tools(tools: &[String], environment: &Environment) -> Result<Vec<PathBuf>> {
+    /// paths in nix's order. With `out_link` the build leaves garbage-collector roots there instead
+    /// (`--out-link`, nix numbers them), so the paths outlive the build (a provisioned runtime).
+    pub(crate) fn build_tools(
+        tools: &[String],
+        environment: &Environment,
+        out_link: Option<&Path>,
+    ) -> Result<Vec<PathBuf>> {
         let source = format!("github:NixOS/nixpkgs/{NIXPKGS_REVISION}?narHash={NIXPKGS_NAR_HASH}");
         let mut command = Command::new("nix");
         command
             .env_clear()
             .envs(environment)
-            .args(["build", "--no-link", "--print-out-paths"])
+            .arg("build")
             .stdin(Stdio::null());
+        match out_link {
+            Some(link) => command.arg("--out-link").arg(link),
+            None => command.arg("--no-link"),
+        };
+        command.arg("--print-out-paths");
         for tool in BASE_TOOLS
             .iter()
             .copied()
@@ -414,6 +429,164 @@ mod setup {
             ));
         }
         Ok(paths)
+    }
+
+    /// The tools a runtime builds besides moon and proto: the declared ones, then the FreeBSD cross
+    /// compiler when a `[toolchain]` target asks for it.
+    fn declared_tools(runtime: &Runtime) -> Vec<String> {
+        let mut tools = runtime.config.tools.clone();
+        if freebsd(runtime) {
+            tools.push(FREEBSD_CC.into());
+        }
+        tools
+    }
+
+    fn freebsd(runtime: &Runtime) -> bool {
+        runtime.toolchain.as_ref().is_some_and(|toolchain| {
+            toolchain
+                .targets
+                .iter()
+                .any(|target| target.ends_with(FREEBSD_SUFFIX))
+        })
+    }
+
+    /// Every attribute a runtime builds, in nix's order: moon, proto, then `tools`.
+    fn all_tools(tools: &[String]) -> Vec<String> {
+        BASE_TOOLS
+            .iter()
+            .map(|tool| (*tool).to_owned())
+            .chain(tools.iter().cloned())
+            .collect()
+    }
+
+    /// The name a provisioned tool set has below `<dir>/tools`: the pin and the attributes, hashed.
+    pub(crate) fn tool_key(tools: &[String]) -> String {
+        use sha2::{Digest, Sha256};
+        let text = format!(
+            "{NIXPKGS_REVISION}\n{NIXPKGS_NAR_HASH}\n{}",
+            all_tools(tools).join("\n")
+        );
+        format!("{:x}", Sha256::digest(text.as_bytes()))[..24].to_owned()
+    }
+
+    /// `<dir>/tools/<key>.json`: what `ccid runtime-provision` built for one tool set.
+    #[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ProvisionedTools {
+        pub(crate) schema: u32,
+        pub(crate) nixpkgs: String,
+        pub(crate) tools: Vec<String>,
+        pub(crate) paths: Vec<PathBuf>,
+    }
+
+    /// The store paths `dir` holds for `tools` (no nix, no daemon: a file read and a look at each path), or the
+    /// refusal that names what is missing.
+    pub(crate) fn provisioned_tools(
+        dir: &Path,
+        tools: &[String],
+    ) -> std::result::Result<Vec<PathBuf>, String> {
+        let wanted = all_tools(tools);
+        let file = dir.join("tools").join(format!("{}.json", tool_key(tools)));
+        let advice = format!(
+            "the prep step runs `ccid runtime-provision --repo . --into {}`",
+            dir.display()
+        );
+        let text = fs::read_to_string(&file).map_err(|error| {
+            format!(
+                "[runtime] tools {} are not provisioned in {} ({}: {error}); {advice}",
+                wanted.join(" "),
+                dir.display(),
+                file.display()
+            )
+        })?;
+        let record: ProvisionedTools = serde_json::from_str(&text).map_err(|error| {
+            format!(
+                "[runtime] {} is not a provisioned tool set: {error}",
+                file.display()
+            )
+        })?;
+        if record.schema != 1 || record.nixpkgs != NIXPKGS_REVISION || record.tools != wanted {
+            return Err(format!(
+                "[runtime] {} provisions {} at nixpkgs {}, this runtime needs {} at {NIXPKGS_REVISION}; {advice}",
+                file.display(),
+                record.tools.join(" "),
+                record.nixpkgs,
+                wanted.join(" ")
+            ));
+        }
+        if record.paths.is_empty() {
+            return Err(format!(
+                "[runtime] {} names no store path; {advice}",
+                file.display()
+            ));
+        }
+        if let Some(gone) = record
+            .paths
+            .iter()
+            .find(|path| !path.is_absolute() || !path.exists())
+        {
+            return Err(format!(
+                "[runtime] the provisioned store path {} of {} is gone; {advice}",
+                gone.display(),
+                file.display()
+            ));
+        }
+        Ok(record.paths)
+    }
+
+    /// `ccid runtime-provision`: build `runtime`'s tools at the check-shell's pin with garbage-collector roots
+    /// below `<into>/tools/<key>/`, record the store paths in `<into>/tools/<key>.json` for a later runtime with
+    /// `CCID_RUNTIME_PROVISIONED=<into>`, and install a declared `[toolchain]` into this environment's Rust homes
+    /// under the shared-first toolchain lock. Returns the record's path. This step may use nix and the network;
+    /// the provisioned runtime never does.
+    pub fn provision(
+        runtime: &Runtime,
+        environment: &Environment,
+        repository_url: &str,
+        into: &Path,
+    ) -> Result<PathBuf> {
+        let tools = declared_tools(runtime);
+        let key = tool_key(&tools);
+        let roots = into.join("tools").join(&key);
+        fs::create_dir_all(&roots)?;
+        let paths = build_tools(&tools, environment, Some(&roots.join("root")))?;
+        let record = ProvisionedTools {
+            schema: 1,
+            nixpkgs: NIXPKGS_REVISION.into(),
+            tools: all_tools(&tools),
+            paths,
+        };
+        let file = into.join("tools").join(format!("{key}.json"));
+        let partial = into.join("tools").join(format!(".{key}.json.partial"));
+        let mut text = serde_json::to_string_pretty(&record)?;
+        text.push('\n');
+        fs::write(&partial, text)?;
+        fs::rename(&partial, &file)?;
+        if let Some(declared) = &runtime.toolchain {
+            let (_, toolchains) = layout(environment, repository_url)?;
+            fs::create_dir_all(&toolchains)?;
+            let mut probe = environment.clone();
+            crate::cache::apply_canonical_rust_homes(&mut probe);
+            let held = toolchain::ensure(
+                &toolchains.join("install.lock"),
+                &want_of(declared)?,
+                timeout(environment)?,
+                &probe,
+            )?;
+            drop(held);
+        }
+        Ok(file)
+    }
+
+    fn want_of(declared: &super::ToolchainConfig) -> Result<toolchain::Want> {
+        Ok(toolchain::Want {
+            nightly: declared.nightly,
+            targets: declared
+                .targets
+                .iter()
+                .map(|target| toolchain::parse_target(target))
+                .collect::<Result<_>>()?,
+        })
     }
 
     /// `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` for every pair, after the `GIT_CONFIG_COUNT`
@@ -508,17 +681,17 @@ mod setup {
         // The FreeBSD cross target is an opt-in capability: declaring `stable:x86_64-unknown-freebsd` in
         // `[toolchain] targets` (rustup brings the standard library) adds the nixpkgs cross compiler
         // with its FreeBSD sysroot and points cargo and the `cc` crate at it. No network, content-keyed.
-        let freebsd = runtime.toolchain.as_ref().is_some_and(|toolchain| {
-            toolchain
-                .targets
-                .iter()
-                .any(|target| target.ends_with(FREEBSD_SUFFIX))
-        });
-        let mut tools = runtime.config.tools.clone();
-        if freebsd {
-            tools.push(FREEBSD_CC.into());
-        }
-        let tool_paths = build_tools(&tools, environment)?;
+        let freebsd = freebsd(runtime);
+        let tools = declared_tools(runtime);
+        // A provisioned runtime (CCID_RUNTIME_PROVISIONED) runs no nix and installs nothing.
+        let provisioned = get(environment, PROVISIONED_ENV).map(PathBuf::from);
+        let tool_paths = match &provisioned {
+            Some(dir) => match provisioned_tools(dir, &tools) {
+                Ok(paths) => paths,
+                Err(message) => return Ok(Setup::Refused(message)),
+            },
+            None => build_tools(&tools, environment, None)?,
+        };
         let proto_home = toolchains.join("proto");
         let mut variables: BTreeMap<String, String> = BTreeMap::new();
         // PATH as the script built it: each tool's bin in front (the last one first), then the
@@ -589,15 +762,14 @@ mod setup {
             }
             probe.insert("PATH".into(), path.clone());
             crate::cache::apply_canonical_rust_homes(&mut probe);
-            let want = toolchain::Want {
-                nightly: declared.nightly,
-                targets: declared
-                    .targets
-                    .iter()
-                    .map(|target| toolchain::parse_target(target))
-                    .collect::<Result<_>>()?,
+            let want = want_of(declared)?;
+            let lock = toolchains.join("install.lock");
+            let held = if provisioned.is_some() {
+                toolchain::ensure_provisioned(&lock, &want, timeout, &probe)
+            } else {
+                toolchain::ensure(&lock, &want, timeout, &probe)
             };
-            match toolchain::ensure(&toolchains.join("install.lock"), &want, timeout, &probe) {
+            match held {
                 Ok(held) => toolchain_lock = Some(held),
                 Err(error) => return Ok(Setup::Refused(error.to_string())),
             }

@@ -168,6 +168,29 @@ The release flow wraps its build (and a leg's) command this way when the reposit
 tool is provisioned for the release exactly as for verify and is never re-declared in a release
 script. The channel's ccid must carry `runtime-run` before a channel release tool that wraps does.
 
+## A host without the nix daemon: `ccid runtime-provision` and `CCID_RUNTIME_PROVISIONED`
+
+A host that must not reach the nix daemon (the release publish host's build unit runs repository code with no
+credential and no daemon) runs `runtime-run` on a runtime an earlier step provisioned:
+
+```sh
+ccid runtime-provision --repo <checkout> --into <dir>      # the prep step: may use nix, the daemon and the network
+CCID_RUNTIME_PROVISIONED=<dir> ccid runtime-run --repo . -- <argv...>   # the build: no nix, nothing installed
+```
+
+`runtime-provision` builds the repository's `[runtime]` tools (moon, proto and the declared ones, at the
+check-shell's pin) with garbage-collector roots below `<dir>/tools/<key>/`, records the pin, the attributes and the
+store paths in `<dir>/tools/<key>.json` (`<key>` hashes the pin and the attributes), copies the fleet data it was
+given (`CCID_FLEET_FILE`, `CCID_CHANNEL_FILE` / `CIDR_CHANNEL_FILE`, or the shim's channel) to `<dir>/fleet.json`, and
+installs a declared `[toolchain]` into its environment's Rust homes under the shared-first toolchain lock. It refuses
+to run with `CCID_RUNTIME_PROVISIONED` set.
+
+With `CCID_RUNTIME_PROVISIONED=<dir>` the runtime never runs nix and installs nothing: it reads the tool set's record,
+checks that each store path is still there, takes the fleet data from `<dir>/fleet.json` when `CCID_FLEET_FILE` is not
+set, and accepts a `[toolchain]` only when it is already installed. Anything missing is refused with exit 1, naming
+it (the tool set and the record file with the prep command, a store path that is gone, a toolchain that is not
+installed). State, locks and scratch are as without it: `CI_CACHE_ROOT` (or `CARGO_HOME`) must be writable.
+
 ## Concurrent jobs of one repository
 
 The scripts held `<state>/lock` exclusive for the whole job, so the jobs of one repository ran one at
