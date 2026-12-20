@@ -23,6 +23,7 @@ ccidc = { path = "../ccidc" }
 ccidtor = { path = "../ccidtor" }
 cmnp = { git = "https://git.corbet.ch/corbet-forge/cidb.git", rev = "a8cf8153f0fbbb7a20ca43e269b60d0a618c5b7b" }
 pinfile = { git = "https://git.corbet.ch/corbet-forge/cidl", rev = "62d265fa90668009700210efd3bd5f34da8f7f52" }
+ccmp = { git = "https://git.corbet.ch/corbet-forge/cidb.git", rev = "290fab526d7f534efbfe3575ef43ffe5e1db88ee" }
 clap = { version = "4.5", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -202,6 +202,14 @@ pub struct Check {
     pub jsr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pypi: Option<String>,
+    /// `kind = "ccmp"` only: the cargo binaries the release ships for every platform, built by the `ccmp` library
+    /// (see the ccmp check). Serialized only when non-empty, so an existing declaration keeps its exact identity.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bins: Vec<String>,
+    /// `kind = "ccmp"` only: the platform -> row id overrides, where the table's own id or alias would not name the
+    /// row this release ships (a platform id must not silently change libc). Serialized only when non-empty.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub rows: BTreeMap<String, String>,
 }
 /// Read and validate the manifest header; returns the parsed manifest and its exact bytes.
 /// Read a file, naming it in the error: a bare "No such file or directory" says nothing about a manifest that is missing.

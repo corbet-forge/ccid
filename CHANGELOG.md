@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A new check kind `ccmp`: a release build ships cargo binaries built by the `ccmp` library, one row of its target table per platform. It runs only inside a release build; a repository that declares none renders as before (see `docs/release.md`).
+
 ## 0.1.2 — 2026-12-23
 
 - The jobs of a release fetch the whole history of the commit and every tag (the tags from the forge itself), and fail when they cannot; before, they had one commit, so a repository's check of its version against the history was passed over. Re-render to get it.

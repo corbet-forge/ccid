@@ -296,6 +296,9 @@ pub(crate) fn validate_check(check: &Check) -> Result<()> {
             "crates, npm, jsr and pypi are keys of kind = \"pack\" only",
         ));
     }
+    if check.kind != crate::ccmpcheck::KIND && (!check.bins.is_empty() || !check.rows.is_empty()) {
+        return Err(failure("bins and rows are keys of kind = \"ccmp\" only"));
+    }
     let commands = match check.kind.as_str() {
         "cargo" => {
             if check.toolchain.as_deref() == Some("") {
@@ -315,6 +318,7 @@ pub(crate) fn validate_check(check: &Check) -> Result<()> {
             return Ok(());
         }
         "pack" => return crate::pack::validate(check),
+        "ccmp" => return crate::ccmpcheck::validate(check),
         "commands" if !check.commands.is_empty() => check.commands.clone(),
         "commands" => return Err(failure("Custom command selection is empty")),
         _ => return Err(failure(format!("Unknown check kind: {}", check.kind))),

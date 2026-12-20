@@ -24,6 +24,7 @@ pub mod advisories;
 mod cached;
 mod cached_outputs;
 mod cached_verdict;
+pub(crate) mod ccmpcheck;
 mod checks;
 pub mod contributed;
 mod dependency;
@@ -893,6 +894,10 @@ fn run_checks_inner(
                 "pack" => {
                     runner.nix_inventory = None;
                     pack::run(check, &runner)?;
+                }
+                "ccmp" => {
+                    runner.nix_inventory = None;
+                    ccmpcheck::run(check, &runner)?;
                 }
                 _ => return Err(failure(format!("Unknown check kind: {}", check.kind))),
             }

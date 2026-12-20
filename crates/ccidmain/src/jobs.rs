@@ -476,6 +476,14 @@ pub(crate) fn plan_parsed(
             "[jobs.{name}] names the check {pack}, which is kind = \"pack\": a pack runs in the release run only ([release] build), never in a job (operating model A8)"
         )));
     }
+    if let Some(ccmp) = checks
+        .iter()
+        .find(|name| manifest.checks[*name].kind == crate::ccmpcheck::KIND)
+    {
+        return Err(failure(format!(
+            "[jobs.{name}] names the check {ccmp}, which is kind = \"ccmp\": a ccmp build runs in the release run only, never in a job"
+        )));
+    }
     let effective = scheduler.unwrap_or(job.scheduler);
     if effective == Scheduler::Crow {
         return Err(failure(format!(
