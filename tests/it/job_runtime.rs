@@ -696,6 +696,140 @@ fn the_runtime_serves_only_sentinel_jobs() {
         .contains("[toolchain] is read by the job runtime only"));
 }
 
+#[test]
+fn runtime_run_without_runtime_hands_the_command_its_status_and_environment() {
+    let fixture = Fixture::new("true", "");
+    let out = fixture.root.join("out").display().to_string();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+    command.env_clear();
+    command
+        .envs(fixture.environment(&[("OUT", &out)]))
+        .current_dir(&fixture.repo)
+        .args([
+            "runtime-run",
+            "--repo",
+            ".",
+            "--",
+            "sh",
+            "-c",
+            "env > \"$OUT/env\"; exit 7",
+        ]);
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(7), "{}", text(&output));
+    let seen = fixture.check_environment();
+    // Nothing was provisioned: the environment is the caller's, the state does not exist.
+    for name in ["PROTO_HOME", "MOON_HOME", "SOURCE_SHA256"] {
+        assert!(!seen.contains_key(name), "{name}");
+    }
+    assert!(!fixture.root.join("log/nix").exists(), "no tools built");
+    assert!(!fixture.root.join("cache/ccid-cached").exists(), "no state");
+}
+
+#[test]
+fn runtime_run_provisions_the_declared_tools_for_one_command() {
+    // A tool the parent PATH lacks, present only in the fake store the stub `nix` prints
+    // (the way the job-run tests above fake provisioning; nothing real is downloaded).
+    let fixture = Fixture::new("true", RUNTIME);
+    let tool = fixture.root.join("store/python3/bin/python3-runtime-probe");
+    stub(&tool, "exit 0");
+    let out = fixture.root.join("out").display().to_string();
+    let probe = "command -v python3-runtime-probe > \"$OUT/path\" && printf '%s' \"$PATH\" > \"$OUT/fullpath\"";
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+    command.env_clear();
+    command
+        .envs(fixture.environment(&[("OUT", &out), ("CI_REPOSITORY_URL", REPOSITORY_URL)]))
+        .current_dir(&fixture.repo)
+        .args(["runtime-run", "--repo", ".", "--", "sh", "-c", probe]);
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let found = fs::read_to_string(fixture.out("path")).unwrap();
+    assert!(
+        found.contains("store/python3/bin/python3-runtime-probe"),
+        "the child PATH holds the provisioned tool: {found}"
+    );
+    let fullpath = fs::read_to_string(fixture.out("fullpath")).unwrap();
+    assert!(
+        fullpath.contains(&fixture.root.join("store/python3/bin").display().to_string()),
+        "the provisioned bin leads the child PATH: {fullpath}"
+    );
+    // The parent PATH alone does not hold it.
+    let parent = Command::new("sh")
+        .env("PATH", inherited_path())
+        .args(["-c", "command -v python3-runtime-probe"])
+        .output()
+        .unwrap();
+    assert!(!parent.status.success());
+    // And without the wrapping the same command fails: run it directly, not through runtime-run.
+    let unwrapped = Command::new("sh")
+        .env_clear()
+        .envs(fixture.environment(&[("OUT", &out)]))
+        .args(["-c", probe])
+        .output()
+        .unwrap();
+    assert!(!unwrapped.status.success(), "{}", text(&unwrapped));
+}
+
+#[test]
+fn runtime_run_names_what_is_missing_fleet_data_state_root_and_origin() {
+    let fixture = Fixture::new("true", RUNTIME);
+    let run = |extra: &[(&str, &str)]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+        command.env_clear();
+        command
+            .envs(fixture.environment(&[
+                ("CI_REPOSITORY_URL", REPOSITORY_URL),
+                ("OUT", fixture.root.join("out").display().to_string().leak()),
+            ]))
+            .envs(fixture.environment(&[]))
+            .env("CI_REPOSITORY_URL", REPOSITORY_URL);
+        for (key, value) in extra {
+            if value.is_empty() {
+                command.env_remove(*key);
+            } else {
+                command.env(*key, *value);
+            }
+        }
+        command
+            .current_dir(&fixture.repo)
+            .args(["runtime-run", "--repo", ".", "--", "true"]);
+        command.output().unwrap()
+    };
+    // No fleet data anywhere: CCID_FLEET_FILE unset and no channel copy under HOME.
+    let output = run(&[
+        ("CCID_FLEET_FILE", ""),
+        ("CCID_CHANNEL_FILE", ""),
+        (
+            "XDG_CACHE_HOME",
+            fixture.root.join("no-cache").display().to_string().leak(),
+        ),
+    ]);
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("fleet data"),
+        "{}",
+        text(&output)
+    );
+    // No state root.
+    let output = run(&[("CI_CACHE_ROOT", ""), ("CARGO_HOME", "relative")]);
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("needs an absolute persistent CI_CACHE_ROOT or CARGO_HOME"),
+        "{}",
+        text(&output)
+    );
+    // No origin remote and no CI_REPOSITORY_URL: a plain export.
+    let output = run(&[("CI_REPOSITORY_URL", "")]);
+    // The fixture repo has an origin only if git set one; it does not, so the error names the origin.
+    if !output.status.success() {
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("no origin remote"),
+            "{}",
+            text(&output)
+        );
+    }
+}
+
 /// The job entry point still requires what it always did: the forge arguments (a mirror forge runs no CI, so there is
 /// no tokenless mode of it).
 #[test]

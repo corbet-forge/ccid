@@ -141,6 +141,33 @@ After the source is staged and `render --check` passed, before the job command s
    `exec 2>&1`). The process is replaced (`exec`); both locks stay held by the job command and
    whatever it starts, until the last of them exits, exactly as with the script.
 
+## One command outside a job: `ccid runtime-run`
+
+A command run outside a job (a release's build command, run by the release tool in the checkout)
+needs the same tools, state and locks a declared check sees, without re-declaring them in its own
+script:
+
+```sh
+ccid runtime-run --repo . -- <argv...>
+```
+
+It reads the repository's `.ci/ccid.toml`; when the manifest declares `[runtime]` (and `[toolchain]`
+as `job-run` treats it), it prepares the runtime exactly as `job-run` does (step 1-8 above: state
+under `CI_CACHE_ROOT`/`CARGO_HOME`, the state lock, the tools on `PATH`, the fleet `insteadOf`
+rules and the toolchain lock), runs the command with that environment added and the locks held
+until the command exits, and exits with the command's status (a death by signal is `128 + signal`).
+Errors name what is missing: fleet data (from `CCID_FLEET_FILE`, `CCID_CHANNEL_FILE` /
+`CIDR_CHANNEL_FILE`, or the shim's `last-good.json`, as for `job-run`), the repository URL
+(`CI_REPOSITORY_URL`, else the checkout's `origin` remote), and the state root
+(`CI_CACHE_ROOT`/`CARGO_HOME`). Without `[runtime]` the command runs unchanged. Either way the command
+gets exactly the caller's environment (plus the runtime's) and a closed stdin, so wrapping a command
+changes nothing but its tools. `runtime-run` exists on unix hosts only, as the runtime does.
+
+The release flow wraps its build (and a leg's) command this way when the repository declares a
+`[runtime]` table, the same condition `job-run` provisions on, and the host is unix, so a declared
+tool is provisioned for the release exactly as for verify and is never re-declared in a release
+script. The channel's ccid must carry `runtime-run` before a channel release tool that wraps does.
+
 ## Concurrent jobs of one repository
 
 The scripts held `<state>/lock` exclusive for the whole job, so the jobs of one repository ran one at

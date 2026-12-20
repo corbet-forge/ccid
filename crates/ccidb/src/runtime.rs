@@ -224,7 +224,7 @@ pub(crate) fn namespace(repository_url: &str) -> String {
 }
 
 #[cfg(unix)]
-pub use setup::{prepare, Setup};
+pub use setup::{prepare, Prepared, Setup};
 
 #[cfg(unix)]
 mod setup {
@@ -347,7 +347,7 @@ mod setup {
             }
             if !told {
                 eprintln!(
-                    "ccid job-run: a job of this repository that runs a job script holds {} exclusively; waiting",
+                    "ccid runtime: a job of this repository that runs a job script holds {} exclusively; waiting",
                     path.display()
                 );
                 told = true;
@@ -623,7 +623,7 @@ mod setup {
                 .map_err(|_| failure("PATH is not valid UTF-8"))?,
         );
         eprintln!(
-            "ccid job-run: runtime state {} (tools: {})",
+            "ccid runtime: state {} (tools: {})",
             state.display(),
             BASE_TOOLS
                 .iter()

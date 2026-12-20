@@ -1165,6 +1165,146 @@ pub fn step_run(
     Err(failure(format!("cannot start {program}: {error}")))
 }
 
+/// The one [`crate::runtime::prepare`] call both entry points share: `job-run` for a job, `runtime-run` for one
+/// command. `environment` is the caller's environment with the caller's own variables for the job already applied;
+/// `repository_url` is the one the caller derived (the staged checkout's origin, an environment variable, nothing
+/// invented). Fleet aliases become git `insteadOf` rules; without fleet data the runtime refuses rather than
+/// fetching first-party dependencies through a legacy URL.
+fn prepare_runtime(
+    runtime: &crate::runtime::Runtime,
+    environment: &crate::Environment,
+    repository_url: &str,
+    exe: &Path,
+    git: &std::ffi::OsStr,
+) -> Result<crate::runtime::Setup> {
+    let (fleet, _) = crate::fleet::load(environment).map_err(|error| {
+        failure(format!(
+            "[runtime] needs the release channel's fleet data (CCID_FLEET_FILE names a channel copy, or the channel the runner shims): {error}"
+        ))
+    })?;
+    crate::runtime::prepare(
+        runtime,
+        environment,
+        repository_url,
+        exe,
+        git,
+        &fleet.insteadof_pairs(),
+    )
+}
+
+/// `ccid runtime-run -- <argv...>`: run one command with the repository's `[runtime]` provisioned
+/// exactly as `job-run` provisions it for a job, so a command run outside a job (a release's build
+/// command) sees the same tools, state and locks a declared check sees. Without `[runtime]` the
+/// command runs unchanged. The locks are held until the command exits and the exit is the command's
+/// (a death by signal is `128 + signal`). [`run_runtime_command`] is the testable core.
+pub fn runtime_run(repo: &Path, command: &[String]) -> Result<ExitCode> {
+    run_runtime_command(
+        repo,
+        command,
+        &std::env::vars_os().collect(),
+        &std::env::current_exe()?,
+        &Pace::default().git,
+    )
+}
+
+/// The body of [`runtime_run`] with its environment, executable and git named (tests). It is also what a
+/// `runtime-run` child of a test runs, so a fake-provisioning test takes the same path end to end.
+fn run_runtime_command(
+    repo: &Path,
+    command: &[String],
+    environment: &crate::Environment,
+    exe: &Path,
+    git: &std::ffi::OsStr,
+) -> Result<ExitCode> {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+    let Some((program, arguments)) = command.split_first() else {
+        return Err(failure("runtime-run needs a command after --"));
+    };
+    let root = repo.canonicalize()?;
+    let manifest = crate::load_manifest(&root, Path::new(".ci/ccid.toml"))?.0;
+    let Some(runtime) = manifest.runtime.as_ref() else {
+        // Nothing declared: the command runs unchanged, in this environment, with stdin closed as
+        // under a runtime, so wrapping a command or not changes nothing but its tools.
+        let status = Command::new(program)
+            .args(arguments)
+            .current_dir(&root)
+            .env_clear()
+            .envs(environment)
+            .stdin(Stdio::null())
+            .status()
+            .map_err(|error| failure(format!("cannot start {program}: {error}")))?;
+        return Ok(ExitCode::from(exit_byte(match status.code() {
+            Some(code) => code,
+            None => status.signal().map_or(1, |signal| 128 + signal),
+        })));
+    };
+    // Fleet data comes from the same sources `job-run` uses and, as there, is provisioned into the
+    // environment before the runtime is prepared: the runner's channel copy (`CCID_CHANNEL_FILE`,
+    // `CIDR_CHANNEL_FILE` standing for it), else the shim's last fetched channel; what is named
+    // already wins, and a missing copy is reported by the runtime's own refusal below.
+    let mut provisioned = environment.clone();
+    if crate::value(&provisioned, "CCID_CHANNEL_FILE").is_none() {
+        if let Some(copy) = crate::value(&provisioned, "CIDR_CHANNEL_FILE") {
+            crate::set(&mut provisioned, "CCID_CHANNEL_FILE", copy);
+        }
+    }
+    if let Some(path) = crate::fleet::provide_for_job("runtime-run", &provisioned, &BTreeMap::new())
+    {
+        crate::set(&mut provisioned, crate::fleet::FLEET_FILE_ENV, path);
+    }
+    let repository_url = crate::value(&provisioned, "CI_REPOSITORY_URL")
+        .filter(|url| !url.is_empty())
+        .map_or_else(|| origin_url(&root, git), Ok)?;
+    let runtime = crate::runtime::Runtime {
+        config: runtime.clone(),
+        toolchain: manifest.toolchain.clone(),
+    };
+    let prepared = match prepare_runtime(&runtime, &provisioned, &repository_url, exe, git)? {
+        crate::runtime::Setup::Ready(prepared) => prepared,
+        crate::runtime::Setup::Refused(message) => {
+            eprintln!("ccid runtime-run: {message}");
+            return Ok(ExitCode::from(1));
+        }
+    };
+    let mut child_env = provisioned.clone();
+    for (name, value) in &prepared.environment {
+        child_env.insert(name.into(), value.into());
+    }
+    let status = Command::new(program)
+        .args(arguments)
+        .current_dir(&root)
+        .env_clear()
+        .envs(&child_env)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|error| failure(format!("cannot start {program}: {error}")))?;
+    Ok(ExitCode::from(exit_byte(match status.code() {
+        Some(code) => code,
+        None => status.signal().map_or(1, |signal| 128 + signal),
+    })))
+}
+
+/// The URL of the checkout's `origin` remote, verbatim: the text
+/// [`crate::runtime::prepare`] keys the repository's state by, as `job-run` keys it by the URL it
+/// names in `CI_REPOSITORY_URL`. Without an origin there is no URL and nothing is invented.
+fn origin_url(repo: &Path, git: &std::ffi::OsStr) -> Result<String> {
+    let output = Command::new(git)
+        .arg("-C")
+        .arg(repo)
+        .args(["remote", "get-url", "origin"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| failure(format!("cannot run git: {error}")))?;
+    let url = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() || url.is_empty() {
+        return Err(failure(
+            "[runtime] needs the repository's URL: the checkout has no origin remote and CI_REPOSITORY_URL is not set",
+        ));
+    }
+    Ok(url)
+}
+
 /// Prepare the job's declared fetch keys once: refuse a pre-set `GIT_SSH_COMMAND`
 /// and decode every secret before the submodule checkout and the job command reuse
 /// the same files and command. `None` for a job without `fetch_keys`.
@@ -1525,24 +1665,10 @@ fn execute_job(
             for (key, value) in &extra {
                 environment.insert(key.into(), value.into());
             }
-            // Fleet aliases become git `insteadOf` rules, as the script's pairs did; without
-            // fleet data the job refuses rather than fetching through a legacy URL.
-            let (fleet, _) = crate::fleet::load(&environment).map_err(|error| {
-                failure(format!(
-                    "[runtime] needs the release channel's fleet data: {error}"
-                ))
-            })?;
             let repository_url = extra.get("CI_REPOSITORY_URL").cloned().ok_or_else(|| {
                 failure("[runtime] needs the repository's URL: the checkout has no origin remote")
             })?;
-            match crate::runtime::prepare(
-                runtime,
-                &environment,
-                &repository_url,
-                exe,
-                &pace.git,
-                &fleet.insteadof_pairs(),
-            )? {
+            match prepare_runtime(runtime, &environment, &repository_url, exe, &pace.git)? {
                 crate::runtime::Setup::Ready(prepared) => {
                     extra.extend(prepared.environment.clone());
                     Some(prepared)
@@ -1682,6 +1808,195 @@ fn execute_job(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn test_env(items: &[(&str, &str)]) -> crate::Environment {
+        items
+            .iter()
+            .map(|(name, value)| ((*name).into(), (*value).into()))
+            .collect()
+    }
+
+    fn repo_with(tables: &str) -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join(".ci")).unwrap();
+        fs::write(
+            root.join(".ci/ccid.toml"),
+            format!(
+                "schema = 1\nproject = \"fixture\"\n\n[render]\nrender_schema = 2\n\n[checks.probe]\nkind = \"commands\"\ncommands = [[\"true\"]]\n\n[jobs.verify]\nscheduler = \"forgejo\"\nruns_on = \"linux\"\nchecks = [\"probe\"]\nworkflow = \"ci\"\ncommand = [\"ccid:run-declared-checks\"]\n{tables}"
+            ),
+        )
+        .unwrap();
+        (temp, root)
+    }
+
+    #[test]
+    fn runtime_run_without_runtime_passes_the_command_through_with_its_status() {
+        let (_temp, root) = repo_with("");
+        let environment = test_env(&[("PATH", std::env::var("PATH").unwrap_or_default().as_str())]);
+        let code = run_runtime_command(
+            &root,
+            &[
+                "sh".to_owned(),
+                "-c".into(),
+                "echo pass-$1 | tr a-z A-Z".into(),
+                "sh".into(),
+                "through".into(),
+            ],
+            &environment,
+            Path::new("/nonexistent/ccid"),
+            std::ffi::OsStr::new("git"),
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let code = run_runtime_command(
+            &root,
+            &["sh".to_owned(), "-c".into(), "exit 7".into()],
+            &environment,
+            Path::new("/nonexistent/ccid"),
+            std::ffi::OsStr::new("git"),
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::from(7));
+        // A death by signal is the shell's conventional `128 + signal`.
+        let code = run_runtime_command(
+            &root,
+            &["sh".to_owned(), "-c".into(), "kill -TERM $$".into()],
+            &environment,
+            Path::new("/nonexistent/ccid"),
+            std::ffi::OsStr::new("git"),
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::from(143));
+        // The command gets exactly the environment it is given (HOME is not in it) and a closed stdin,
+        // as under a runtime.
+        let code = run_runtime_command(
+            &root,
+            &[
+                "sh".to_owned(),
+                "-c".into(),
+                "[ -z \"${HOME:-}\" ] && ! read -r line".into(),
+            ],
+            &environment,
+            Path::new("/nonexistent/ccid"),
+            std::ffi::OsStr::new("git"),
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn runtime_run_without_runtime_refuses_an_empty_command() {
+        let (_temp, root) = repo_with("");
+        let error = run_runtime_command(
+            &root,
+            &[],
+            &test_env(&[]),
+            Path::new("/nonexistent/ccid"),
+            std::ffi::OsStr::new("git"),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("runtime-run needs a command"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn runtime_run_with_runtime_sees_the_tool_the_parents_path_lacks() {
+        // Provisioning is faked the way `tests/it/job_runtime.rs` fakes it for `job-run`: stub
+        // `nix` prints a store path whose `bin` holds the tool, and the channel copy names the
+        // fleet. Nothing real is downloaded; the child is a real process of this binary (see
+        // `runtime_run`'s own test in `tests/it/job_runtime.rs` for the end-to-end form).
+        let fake = tempfile::tempdir().unwrap();
+        let base = fake.path().canonicalize().unwrap();
+        let store_bin = base.join("store/declaredtool/bin");
+        fs::create_dir_all(&store_bin).unwrap();
+        fs::write(store_bin.join("declaredtool"), "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                store_bin.join("declaredtool"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        let parent_path = format!(
+            "{}:{}",
+            base.join("bin").display(),
+            std::env::var_os("PATH")
+                .map(|v| v.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "/usr/bin:/bin".into())
+        );
+        fs::create_dir_all(base.join("bin")).unwrap();
+        let stub_nix = format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in *'#moon') echo \"{}/store/moon\";; *'#proto') echo \"{}/store/proto\";; *'#declaredtool') echo \"{}\";; esac; done\n",
+            base.display(),
+            base.display(),
+            base.join("store/declaredtool").display()
+        );
+        fs::write(base.join("bin/nix"), stub_nix).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(base.join("bin/nix"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for tool in ["moon", "proto"] {
+            fs::create_dir_all(base.join(format!("store/{tool}/bin"))).unwrap();
+        }
+        let channel = base.join("channel.json");
+        fs::write(
+            &channel,
+            r#"{"default":{"revision":"r","sha256":"s"},"fleet":{"schema":1,"first_party":["https://forge.example/new/"],"aliases":{"https://mirror.example/old/":"https://forge.example/new/"}}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(base.join("cache")).unwrap();
+        let (_temp, root) =
+            repo_with("\n[runtime]\ntools = [\"declaredtool\"]\ninstall_root = false\n");
+        let environment = test_env(&[
+            ("PATH", parent_path.as_str()),
+            (
+                "HOME",
+                &*Box::leak(base.join("home").display().to_string().into_boxed_str()),
+            ),
+            (
+                "CI_CACHE_ROOT",
+                &*Box::leak(base.join("cache").display().to_string().into_boxed_str()),
+            ),
+            ("CI_REPOSITORY_URL", "https://forge.example/fixtures/repo"),
+            (
+                "CCID_FLEET_FILE",
+                &*Box::leak(channel.display().to_string().into_boxed_str()),
+            ),
+        ]);
+        // The parent PATH itself has no declaredtool (and no sh: it is a minimal stub dir).
+        assert!(
+            std::process::Command::new("sh")
+                .env("PATH", parent_path.as_str())
+                .arg("-c")
+                .arg("command -v declaredtool")
+                .status()
+                .is_ok_and(|status| !status.success()),
+            "the parent PATH must lack declaredtool"
+        );
+        // With a [runtime], prepare puts the tool's bin on PATH for the child.
+        let hit = run_runtime_command(
+            &root,
+            &[
+                "sh".to_owned(),
+                "-c".into(),
+                "command -v declaredtool >/dev/null".into(),
+            ],
+            &environment,
+            Path::new("/nonexistent/ccid"),
+            std::ffi::OsStr::new("git"),
+        )
+        .unwrap();
+        assert_eq!(hit, ExitCode::SUCCESS);
+    }
+
     #[test]
     fn a_run_is_only_superseded_when_the_tip_has_a_run_of_the_same_workflow() {
         assert_eq!(
@@ -1787,8 +2102,6 @@ mod tests {
             "a tag is not a branch"
         );
     }
-
-    use super::*;
 
     /// Write an executable stub through a child process. A stub this process wrote itself would be
     /// held open for writing, for a moment, by any child a concurrent test forks then, and the

@@ -49,6 +49,16 @@ enum Action {
         #[arg(long, requires = "local")]
         source: Option<PathBuf>,
     },
+    /// Run one command with the repository's `[runtime]` provisioned as `job-run` provisions it for a job (no checkout, no job): the command gets the persistent state, the tools on `PATH` and the locks held until it exits; without `[runtime]` it runs unchanged.
+    #[cfg(unix)]
+    RuntimeRun {
+        /// The repository whose `.ci/ccid.toml` declares the runtime.
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// The command, after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
     /// Run one command of a pipeline step with the read-only fetch keys prepared (no checkout, no manifest): the command gets `GIT_SSH_COMMAND` and none of the key material.
     #[cfg(unix)]
     StepRun {
@@ -487,6 +497,11 @@ fn main() -> ExitCode {
                 Err(error) => Err(error),
             }
         }
+        #[cfg(unix)]
+        Action::RuntimeRun { repo, command } => match ccid::job_run::runtime_run(&repo, &command) {
+            Ok(code) => return code,
+            Err(error) => Err(error),
+        },
         #[cfg(unix)]
         Action::StepRun {
             fetch_keys,

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- New subcommand `ccid runtime-run --repo DIR -- <argv...>`: run one command with the repository's `[runtime]` provisioned exactly as `job-run` provisions it for a job (state, tools on `PATH`, fleet rules, toolchain lock, locks held until the command exits), exiting with the command's status; without `[runtime]` the command runs unchanged. The release flow wraps its build command this way, so a tool declared in `[runtime]` is provisioned for the release exactly as for verify. See `docs/job-runtime.md`.
 - The rendered `release.yml` limits `preflight`, `upload` and `promote` to `github.ref == 'refs/heads/main'` (as `handoff` already was): a dispatch on another branch no longer starts the jobs that hold the job token's release write; `build` and the legs follow from `needs`.
 - Release and delivery are jobs of the repository's pipeline, and no publishing credential is an Actions secret. A manifest with
   a `[publish]` table and a `.ci/release.toml` renders `.forgejo/workflows/release.yml` (or `release-<program>.yml`): `preflight`,
