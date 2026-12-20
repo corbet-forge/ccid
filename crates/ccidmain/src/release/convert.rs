@@ -31,12 +31,17 @@ pub enum Artifact {
     Several(Vec<Entry>),
 }
 
-/// One file of a platform: an own file name with `{version}`, or `{ upstream = "<name>" }`.
+/// One file of a platform: an own file name with `{version}`, or `{ upstream = "<name>" [, pin = "<file>"] }`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Entry {
     Own(String),
-    Upstream { upstream: String },
+    Upstream {
+        upstream: String,
+        /// The pin file each `{key}` of the upstream name is resolved from; absent when the name holds no placeholder.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pin: Option<String>,
+    },
 }
 
 fn is_false(value: &bool) -> bool {
@@ -619,14 +624,60 @@ pub fn convert_in(
     Ok(format!("schema = 1\n\n{text}"))
 }
 
-/// Parse `--artifact` and `--upstream` specs (`[<program>/]<platform>=<name>`; without `<program>/` the spec applies to
-/// `name`, the single form's `--name`). A platform given once with an own file is the single form; anything more is a list,
-/// own files first, in the order given. A name given twice is refused.
+/// Parse `--artifact`, `--upstream` and `--upstream-pin` specs (`[<program>/]<platform>=<name>`; without `<program>/` the spec
+/// applies to `name`, the single form's `--name`). A pin spec names the pin file of the upstream spec of the same program
+/// and platform (the only one: a platform's upstream bundles each carry at most one pin, and a second one would not say
+/// which bundle it belongs to); an upstream name with placeholders needs its pin, an upstream name without one takes none.
+/// A platform given once with an own file is the single form; anything more is a list, own files first, in the order given.
+/// A name given twice is refused.
 fn artifact_map(
     own: &[String],
     upstream: &[String],
+    upstream_pin: &[String],
     name: Option<&str>,
 ) -> Result<BTreeMap<String, BTreeMap<String, Artifact>>> {
+    // (program, platform) -> pin path, named keyed by the upstream spec it belongs to.
+    let mut pins: BTreeMap<(String, String), String> = BTreeMap::new();
+    for spec in upstream_pin {
+        let usage = || {
+            failure(format!(
+                "--upstream-pin {spec:?}: expected [<program>/]<platform>=<path>"
+            ))
+        };
+        let (lhs, pin) = spec.split_once('=').ok_or_else(usage)?;
+        let (program, platform) = match lhs.split_once('/') {
+            Some((program, platform)) => (program.to_owned(), platform.to_owned()),
+            None => {
+                let program = name.ok_or_else(|| {
+                    failure(format!(
+                        "--upstream-pin {spec:?} names no program and --name is not given"
+                    ))
+                })?;
+                (program.to_owned(), lhs.to_owned())
+            }
+        };
+        if program.is_empty() || platform.is_empty() || pin.is_empty() {
+            return Err(usage());
+        }
+        let pin_path = std::path::Path::new(pin);
+        if pin_path.is_absolute()
+            || pin_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(failure(format!(
+                "--upstream-pin {spec:?}: pin {pin:?} must be a relative path inside the repository (no absolute path, no ..)"
+            )));
+        }
+        if pins
+            .insert((program.clone(), platform.clone()), pin.to_owned())
+            .is_some()
+        {
+            return Err(failure(format!(
+                "--upstream-pin {spec:?}: {program}/{platform} is given a pin twice"
+            )));
+        }
+    }
     let mut entries: BTreeMap<String, BTreeMap<String, Vec<Entry>>> = BTreeMap::new();
     let specs = own
         .iter()
@@ -654,9 +705,34 @@ fn artifact_map(
         if program.is_empty() || platform.is_empty() || file.is_empty() {
             return Err(usage());
         }
-        if is_upstream && file.contains('{') {
+        // An upstream entry carries its pin when one is named for its program and platform (at most one bundle of a
+        // platform carries a pin); an own-file spec never takes it, and a second placeholder name of the platform is
+        // refused by the one-pin rule before the missing-pin one.
+        let pinned = is_upstream
+            && entries.get(&program).is_some_and(|platforms| {
+                platforms.get(&platform).is_some_and(|list| {
+                    list.iter()
+                        .any(|e| matches!(e, Entry::Upstream { pin: Some(_), .. }))
+                })
+            });
+        if pinned && file.contains('{') {
             return Err(failure(format!(
-                "--upstream {spec:?}: an upstream bundle is named by its upstream version and holds no placeholder"
+                "--upstream {spec:?}: {program}/{platform} already carries a pinned upstream bundle; one pin per platform"
+            )));
+        }
+        let pin = if is_upstream {
+            pins.remove(&(program.clone(), platform.clone()))
+        } else {
+            None
+        };
+        if is_upstream && file.contains('{') && pin.is_none() {
+            return Err(failure(format!(
+                "--upstream {spec:?}: an upstream name with placeholders needs --upstream-pin <platform>=<path> (each {{key}} is resolved from the pin file)"
+            )));
+        }
+        if is_upstream && !file.contains('{') && pin.is_some() {
+            return Err(failure(format!(
+                "--upstream {spec:?}: no placeholder in the name for the pin {pin:?} to fill; the pin is written only for a name that holds one"
             )));
         }
         if !is_upstream && !file.contains("{version}") {
@@ -674,6 +750,7 @@ fn artifact_map(
         let entry = if is_upstream {
             Entry::Upstream {
                 upstream: file.to_owned(),
+                pin,
             }
         } else {
             Entry::Own(file.to_owned())
@@ -684,6 +761,11 @@ fn artifact_map(
             .entry(platform)
             .or_default()
             .push(entry);
+    }
+    if let Some(((program, platform), pin)) = pins.into_iter().next() {
+        return Err(failure(format!(
+            "--upstream-pin {program}/{platform}={pin:?}: no --upstream names a bundle for {platform} (the pin belongs to an upstream spec)"
+        )));
     }
     Ok(entries
         .into_iter()
@@ -710,6 +792,7 @@ pub fn run(
     name: Option<&str>,
     artifact_specs: &[String],
     upstream_specs: &[String],
+    upstream_pin_specs: &[String],
     write: bool,
 ) -> Result<ExitCode> {
     let (manifest, _) = crate::load_manifest(repo, Path::new(".ci/ccid.toml"))?;
@@ -717,7 +800,7 @@ pub fn run(
         .release
         .as_ref()
         .ok_or_else(|| failure(".ci/ccid.toml declares no [release] to convert"))?;
-    let artifacts = artifact_map(artifact_specs, upstream_specs, name)?;
+    let artifacts = artifact_map(artifact_specs, upstream_specs, upstream_pin_specs, name)?;
     let text = convert_in(repo, releases, name, &artifacts, &manifest.checks)?;
     if write {
         let path: PathBuf = repo.join(".ci/release.toml");
@@ -1276,46 +1359,60 @@ mod tests {
             "linux-x86_64=immich-mount-v{version}-musl".to_owned(),
         ];
         let upstream = ["linux-x86_64=seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz".to_owned()];
-        let map = artifact_map(&own, &upstream, Some("prog")).unwrap();
+        let map = artifact_map(&own, &upstream, &[], Some("prog")).unwrap();
         assert_eq!(
             map["prog"]["linux-x86_64"],
             Artifact::Several(vec![
                 Entry::Own("cimx-v{version}-musl".to_owned()),
                 Entry::Own("immich-mount-v{version}-musl".to_owned()),
                 Entry::Upstream {
-                    upstream: "seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz".to_owned()
+                    upstream: "seaweedfs-cw-4.51-cw2-linux-amd64.tar.gz".to_owned(),
+                    pin: None,
                 },
             ])
         );
         // One own file stays the single form.
-        let map = artifact_map(&own[..1], &[], Some("prog")).unwrap();
+        let map = artifact_map(&own[..1], &[], &[], Some("prog")).unwrap();
         assert_eq!(
             map["prog"]["linux-x86_64"],
             Artifact::One("cimx-v{version}-musl".to_owned())
         );
-        // A name given twice, an own file without {version}, an upstream name with a placeholder: refused.
+        // A name given twice, an own file without {version}, an upstream name with a placeholder and no pin: refused.
         let twice = [own[0].clone(), own[0].clone()];
-        let error = artifact_map(&twice, &[], Some("prog"))
+        let error = artifact_map(&twice, &[], &[], Some("prog"))
             .unwrap_err()
             .to_string();
         assert!(error.contains("given twice"), "{error}");
-        let error = artifact_map(&["linux-x86_64=cv-linux".to_owned()], &[], Some("prog"))
-            .unwrap_err()
-            .to_string();
+        let error = artifact_map(
+            &["linux-x86_64=cv-linux".to_owned()],
+            &[],
+            &[],
+            Some("prog"),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains("{version}") && error.contains("--upstream"),
             "{error}"
         );
-        let error = artifact_map(&[], &["linux-x86_64=x-{version}".to_owned()], Some("prog"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("no placeholder"), "{error}");
+        let error = artifact_map(
+            &[],
+            &["linux-x86_64=x-{version}".to_owned()],
+            &[],
+            Some("prog"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("--upstream-pin") && error.contains("needs"),
+            "{error}"
+        );
         // Two programs may share a platform name.
         let specs = [
             "cli/linux-x86_64=a-v{version}".to_owned(),
             "tui/linux-x86_64=b-v{version}".to_owned(),
         ];
-        assert_eq!(artifact_map(&specs, &[], None).unwrap().len(), 2);
+        assert_eq!(artifact_map(&specs, &[], &[], None).unwrap().len(), 2);
     }
 
     #[test]
@@ -1329,7 +1426,7 @@ mod tests {
             version = \"Cargo.toml\"\n\
             platforms = [\"linux-x86_64\"]\n\
             build = [\"b\"]\n";
-        let map = artifact_map(&own, &upstream, Some("prog")).unwrap();
+        let map = artifact_map(&own, &upstream, &[], Some("prog")).unwrap();
         let converted = convert(&releases(text), Some("prog"), &map).unwrap();
         let parsed: toml::Table = toml::from_str(&converted).unwrap();
         let list = parsed["program"][0]["artifacts"]["linux-x86_64"]
@@ -1341,6 +1438,91 @@ mod tests {
             Some("bundle-1.0.tar.gz"),
             "{converted}"
         );
+        assert!(
+            list[2].get("pin").is_none(),
+            "no pin was named: {converted}"
+        );
+    }
+
+    #[test]
+    fn an_upstream_pin_is_written_with_its_upstream_name() {
+        let upstream =
+            ["linux-x86_64=seaweedfs-cw-{version}-{patch_level}-linux-amd64.tar.gz".to_owned()];
+        let pins = ["linux-x86_64=patches/seaweedfs.pin".to_owned()];
+        let map = artifact_map(&[], &upstream, &pins, Some("prog")).unwrap();
+        assert_eq!(
+            map["prog"]["linux-x86_64"],
+            Artifact::Several(vec![Entry::Upstream {
+                upstream: "seaweedfs-cw-{version}-{patch_level}-linux-amd64.tar.gz".to_owned(),
+                pin: Some("patches/seaweedfs.pin".to_owned()),
+            }])
+        );
+        let text = "kind = \"binary\"\n\
+            version = \"Cargo.toml\"\n\
+            platforms = [\"linux-x86_64\"]\n\
+            build = [\"b\"]\n";
+        let converted = convert(&releases(text), Some("prog"), &map).unwrap();
+        let parsed: toml::Table = toml::from_str(&converted).unwrap();
+        let item = &parsed["program"][0]["artifacts"]["linux-x86_64"]
+            .as_array()
+            .unwrap()[0];
+        assert_eq!(
+            item["upstream"].as_str(),
+            Some("seaweedfs-cw-{version}-{patch_level}-linux-amd64.tar.gz"),
+            "{converted}"
+        );
+        assert_eq!(
+            item["pin"].as_str(),
+            Some("patches/seaweedfs.pin"),
+            "{converted}"
+        );
+        // A pin for a name without placeholders, a pin with no upstream, a pin given twice, a pin twice for the
+        // same platform, an absolute pin and a pin with .. : refused, naming the flag and the spec.
+        let error = artifact_map(
+            &[],
+            &["linux-x86_64=bundle-1.0.tgz".to_owned()],
+            &pins,
+            Some("prog"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no placeholder"), "{error}");
+        let error = artifact_map(&[], &[], &pins, Some("prog"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("--upstream-pin") && error.contains("no --upstream"),
+            "{error}"
+        );
+        let error = artifact_map(
+            &[],
+            &upstream,
+            &[pins[0].clone(), pins[0].clone()],
+            Some("prog"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("given a pin twice"), "{error}");
+        for bad in ["/etc/x.pin", "../x.pin", "patches/../x.pin"] {
+            let error = artifact_map(
+                &[],
+                &upstream,
+                &[format!("linux-x86_64={bad}")],
+                Some("prog"),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(bad), "{bad}: {error}");
+        }
+        // Two pinned bundles of one platform would need two pins: the second is refused.
+        let two = [
+            "linux-x86_64=a-{version}.tgz".to_owned(),
+            "linux-x86_64=b-{version}.tgz".to_owned(),
+        ];
+        let error = artifact_map(&[], &two, &pins, Some("prog"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("one pin per platform"), "{error}");
     }
 
     /// cbkp, cnfr and csec released as `[release.<product>]` alone, tagged `<product>-v<version>`: the converted program
@@ -1391,14 +1573,14 @@ mod tests {
             "tui/linux-x64=tui-v{version}-linux-x64".to_owned(),
         ]
         .to_vec();
-        let map = artifact_map(&specs, &[], Some("prog")).unwrap();
+        let map = artifact_map(&specs, &[], &[], Some("prog")).unwrap();
         let one = |file: &str| Artifact::One(file.to_owned());
         assert_eq!(
             map["prog"]["linux-x86_64"],
             one("prog-v{version}-linux-x86_64")
         );
         assert_eq!(map["tui"]["linux-x64"], one("tui-v{version}-linux-x64"));
-        assert!(artifact_map(&specs, &[], None).is_err());
-        assert!(artifact_map(&["linux-x86_64".to_owned()], &[], Some("prog")).is_err());
+        assert!(artifact_map(&specs, &[], &[], None).is_err());
+        assert!(artifact_map(&["linux-x86_64".to_owned()], &[], &[], Some("prog")).is_err());
     }
 }

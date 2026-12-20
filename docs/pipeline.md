@@ -152,6 +152,8 @@ goes into a command line. The table accepts `jsr` in `[release] registries` now;
 `platforms` and `supported` of a program are the tool's to validate, with one exception: an Intel macOS platform is refused (the
 `macos` label is an Apple-silicon machine, and an Intel build is never made on it).
 
+An upstream bundle entry of `artifacts` (`{ upstream = "<name>" }`) may name a pin file (`pin = "<path>"`): each `{key}` of the name is then replaced by that key's value from the pin file (the shell-style file the build script sources: `#` comment lines and `key=value` lines, values optionally in double quotes), so a pin bump changes one file and the asset name follows. `ccid render` (and every verify's `render --check`) resolves the name the same way and refuses, naming the file and the key: a `{key}` the pin file lacks; a `pin` that is absolute, holds `..` or is missing; a `{` in an upstream name without a `pin` (an upstream name holds no placeholder otherwise), and a `pin` whose name holds no placeholder. An upstream entry without `pin` and without placeholders is unchanged.
+
 ## What the job token can and cannot do
 
 Tested on the forge these workflows run on (Forgejo 17.0.2, throwaway repositories, deleted):

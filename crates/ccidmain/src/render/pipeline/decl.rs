@@ -4,10 +4,16 @@
 //! file in full (and `check`s it in the repository's ordinary CI). ccid reads only what shapes a workflow: which programs
 //! exist and of which kind, which platform legs and whether a seal a binary has, which targets are delivered. Unknown keys are the tools' business
 //! and are not refused here; a key ccid reads is validated here, because it ends up in a job name, an artifact name or a command.
+//! An artifacts upstream entry is one such key: its `pin` file is read and each `{key}` of the name resolved from it here,
+//! so a pin bump that breaks the name fails the render, not the release.
 
 use crate::{failure, Result};
 use serde::Deserialize;
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Component, Path},
+};
 
 pub(crate) const RELEASE_FILE: &str = ".ci/release.toml";
 pub(crate) const DELIVERY_FILE: &str = ".ci/delivery.toml";
@@ -279,6 +285,7 @@ pub(crate) fn release(repo: &Path) -> Result<Option<Vec<Program>>> {
                 program.name
             )));
         }
+        upstream_pins(repo, &program.name, &program.artifacts)?;
         let mut channels: Vec<Channel> = Vec::new();
         for name in &program.channels {
             if name == "forge" {
@@ -354,6 +361,125 @@ pub(crate) fn release(repo: &Path) -> Result<Option<Vec<Program>>> {
         });
     }
     Ok(Some(programs))
+}
+
+/// The templates of an artifacts upstream entry (`{ upstream = "<name>", pin = "<file>" }`).
+///
+/// `pin` is optional, as is any placeholder in `upstream`: without a pin the name is taken as it stands, and a `{` in it is refused (it holds no placeholder, as cidr refuses it). With a pin, each `{key}` is replaced by that key's value from the pin file (the shell-style file the build script sources: `#` comment lines and `key=value` lines, values optionally in double quotes); a key the pin file lacks, and a pin that is absolute, holds `..` or is missing, refuse the render naming the file and the key. A pin with no placeholder is refused too: it does nothing, and the file it names is never read.
+fn upstream_pins(
+    repo: &Path,
+    program: &str,
+    artifacts: &BTreeMap<String, toml::Value>,
+) -> Result<()> {
+    for (platform, artifact) in artifacts {
+        let mut entries: Vec<&toml::Value> = Vec::new();
+        if let Some(list) = artifact.as_array() {
+            entries.extend(list);
+        } else {
+            entries.push(artifact);
+        }
+        for entry in entries {
+            let Some(table) = entry.as_table() else {
+                continue;
+            };
+            let Some(raw) = table.get("upstream") else {
+                continue;
+            };
+            let Some(name) = raw.as_str() else {
+                return Err(failure(format!(
+                    "{RELEASE_FILE}: program {program} platform {platform}: upstream must be a name (a string); placeholders come from its pin file"
+                )));
+            };
+            let pin = match table.get("pin") {
+                None => None,
+                Some(raw) => Some(raw.as_str().ok_or_else(|| {
+                    failure(format!(
+                        "{RELEASE_FILE}: program {program} platform {platform}: pin must name a pin file (a string)"
+                    ))
+                })?),
+            };
+            let Some(pin) = pin else {
+                if name.contains('{') {
+                    return Err(failure(format!(
+                        "{RELEASE_FILE}: program {program} platform {platform}: upstream {name:?} holds a placeholder but no pin file names its values; add pin = \"<file>\" (each {{key}} is replaced from the pin file)"
+                    )));
+                }
+                continue;
+            };
+            // The pin stays inside the repository: relative, never above it.
+            let pin_path = Path::new(pin);
+            if pin_path.is_absolute()
+                || pin_path
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(failure(format!(
+                    "{RELEASE_FILE}: program {program} platform {platform}: pin {pin:?} must be a relative path inside the repository (no absolute path, no ..)"
+                )));
+            }
+            if !name.contains('{') {
+                return Err(failure(format!(
+                    "{RELEASE_FILE}: program {program} platform {platform}: pin {pin:?} is declared but upstream {name:?} holds no placeholder for it to fill"
+                )));
+            }
+            let Some(text) = read(repo, pin)? else {
+                return Err(failure(format!(
+                    "{RELEASE_FILE}: program {program} platform {platform}: pin {pin:?} is missing (the upstream name {name:?} is resolved from it)"
+                )));
+            };
+            let values = pin_values(&text);
+            for key in placeholders(name) {
+                if !values.contains_key(&key) {
+                    return Err(failure(format!(
+                        "{pin}: program {program} platform {platform}: upstream {name:?} needs {{{key}}} but {pin} holds no {key} key"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The `{key}` placeholders of an upstream name, in order. An unterminated `{` names the rest of the name.
+fn placeholders(name: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut rest = name;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        match after.find('}') {
+            Some(close) => {
+                keys.push(after[..close].to_owned());
+                rest = &after[close + 1..];
+            }
+            None => {
+                keys.push(after.to_owned());
+                break;
+            }
+        }
+    }
+    keys
+}
+
+/// The values of a pin file: its `key=value` lines, `#` comment lines skipped, a value's double quotes dropped.
+/// A duplicate key keeps its last value, as sourcing the file twice would.
+fn pin_values(text: &str) -> BTreeMap<String, String> {
+    let mut values = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(value);
+        values.insert(key.trim().to_owned(), value.to_owned());
+    }
+    values
 }
 
 /// Whether a command (argv) starts `ccid`: its first word is `ccid` or a path ending in `/ccid`.
@@ -584,5 +710,90 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("twice"));
+    }
+
+    #[test]
+    fn an_upstream_pin_resolves_and_a_broken_one_is_refused_naming_file_and_key() {
+        // The declared form: the name is resolved from the pin file (quoted and unquoted values, a comment line).
+        let repo = repo_with(&[
+            (
+                RELEASE_FILE,
+                "[[program]]\nname = \"cswd\"\nkind = \"binary\"\n\
+                 artifacts = { linux-x86_64 = [\"cswd-v{version}\", { upstream = \"seaweedfs-cw-{version}-{patch_level}-linux-amd64.tar.gz\", pin = \"patches/seaweedfs.pin\" }] }\n",
+            ),
+            (
+                "patches/seaweedfs.pin",
+                "# seaweedfs build pin\nversion=4.51\npatch_level=\"cw2\"\n",
+            ),
+        ]);
+        assert!(release(repo.path()).is_ok());
+        // A placeholder without a pin is today's rule: refused.
+        let repo = repo_with(&[(
+            RELEASE_FILE,
+            "[[program]]\nname = \"cswd\"\nkind = \"binary\"\n\
+             artifacts = { linux-x86_64 = [{ upstream = \"seaweedfs-cw-{version}-linux-amd64.tar.gz\" }] }\n",
+        )]);
+        let error = release(repo.path()).unwrap_err().to_string();
+        assert!(
+            error.contains("no pin") && error.contains("{version}"),
+            "{error}"
+        );
+        // A pin the file lacks: refused, naming the pin file and the key.
+        let repo = repo_with(&[
+            (
+                RELEASE_FILE,
+                "[[program]]\nname = \"cswd\"\nkind = \"binary\"\n\
+                 artifacts = { linux-x86_64 = [{ upstream = \"seaweedfs-cw-{version}-{patch_level}-linux-amd64.tar.gz\", pin = \"patches/seaweedfs.pin\" }] }\n",
+            ),
+            ("patches/seaweedfs.pin", "version=4.51\n"),
+        ]);
+        let error = release(repo.path()).unwrap_err().to_string();
+        assert!(
+            error.contains("patches/seaweedfs.pin") && error.contains("patch_level"),
+            "{error}"
+        );
+        // A pin that is absolute, holds .. or is missing: refused, naming it.
+        for pin in [
+            "/etc/seaweedfs.pin",
+            "../seaweedfs.pin",
+            "patches/../seaweedfs.pin",
+        ] {
+            let repo = repo_with(&[(
+                RELEASE_FILE,
+                &format!(
+                    "[[program]]\nname = \"cswd\"\nkind = \"binary\"\n\
+                     artifacts = {{ linux-x86_64 = [{{ upstream = \"x-{{version}}.tgz\", pin = \"{pin}\" }}] }}\n"
+                ),
+            )]);
+            let error = release(repo.path()).unwrap_err().to_string();
+            assert!(error.contains(pin), "{pin}: {error}");
+        }
+        let repo = repo_with(&[(
+            RELEASE_FILE,
+            "[[program]]\nname = \"cswd\"\nkind = \"binary\"\n\
+             artifacts = { linux-x86_64 = [{ upstream = \"x-{version}.tgz\", pin = \"patches/nope.pin\" }] }\n",
+        )]);
+        let error = release(repo.path()).unwrap_err().to_string();
+        assert!(
+            error.contains("patches/nope.pin") && error.contains("missing"),
+            "{error}"
+        );
+        // A pin with no placeholder to fill is refused: it does nothing.
+        let repo = repo_with(&[
+            (
+                RELEASE_FILE,
+                "[[program]]\nname = \"cswd\"\nkind = \"binary\"\n\
+                 artifacts = { linux-x86_64 = [{ upstream = \"x-4.51.tgz\", pin = \"patches/seaweedfs.pin\" }] }\n",
+            ),
+            ("patches/seaweedfs.pin", "version=4.51\n"),
+        ]);
+        assert!(release(repo.path()).is_err());
+        // Without a pin and without a placeholder, an upstream entry is unchanged.
+        let repo = repo_with(&[(
+            RELEASE_FILE,
+            "[[program]]\nname = \"cswd\"\nkind = \"binary\"\n\
+             artifacts = { linux-x86_64 = [{ upstream = \"x-4.51.tgz\" }] }\n",
+        )]);
+        assert!(release(repo.path()).is_ok());
     }
 }

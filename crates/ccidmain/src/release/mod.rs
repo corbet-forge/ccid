@@ -740,9 +740,13 @@ pub enum Command {
         #[arg(long)]
         artifact: Vec<String>,
         /// `[<program>/]<platform>=<name>`: a pinned upstream bundle the build ships for that platform, named by its upstream
-        /// version, so without `{version}` (repeatable).
+        /// version, so without `{version}` unless `--upstream-pin` names the file its `{key}`s resolve from (repeatable).
         #[arg(long)]
         upstream: Vec<String>,
+        /// `[<program>/]<platform>=<path>`: the pin file of the upstream bundle of that platform; each `{key}` of the
+        /// `--upstream` name is resolved from it (at most one per platform).
+        #[arg(long)]
+        upstream_pin: Vec<String>,
         /// Write `<repo>/.ci/release.toml` instead of printing it (refuses an existing file).
         #[arg(long)]
         write: bool,
@@ -792,8 +796,16 @@ pub fn run(command: &Command) -> Result<std::process::ExitCode> {
             name,
             artifact,
             upstream,
+            upstream_pin,
             write,
-        } => convert::run(repo, name.as_deref(), artifact, upstream, *write),
+        } => convert::run(
+            repo,
+            name.as_deref(),
+            artifact,
+            upstream,
+            upstream_pin,
+            *write,
+        ),
     }
 }
 
