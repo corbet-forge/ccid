@@ -9,8 +9,7 @@
 /// The tools a pipeline step may ask for.
 pub(super) const KNOWN: [&str; 3] = ["ccid", "cidr", "cidd"];
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) const SCRIPT: &str = include_str!("tools.sh");
+const SCRIPT: &str = include_str!("tools.sh");
 
 /// The revision of the release tool (`cidr`) whose command line [`CIDR_FLAGS`] describes. The channel file pins the tool; when its
 /// `tools.cidr` names another revision, this table is read again against that tool's `--help` and moved with it (a test holds the two
@@ -94,13 +93,14 @@ pub(super) fn undeclared(text: &str, table: &[(&str, &[&str])]) -> Vec<String> {
     found
 }
 
-/// The script of the step for `names` from `body`, as run on a runner of `class`.
-pub(super) fn script_with(names: &[&str], class: &str, body: &str) -> String {
+/// The script of the step for `names`, as run on a runner of `class`.
+pub(super) fn script(names: &[&str], class: &str) -> String {
     debug_assert!(names.iter().all(|name| KNOWN.contains(name)));
     debug_assert!(class
         .bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
-    body.replace("CCID_CLASS", class)
+    SCRIPT
+        .replace("CCID_CLASS", class)
         .replace("CCID_TOOLS", &names.join(" "))
 }
 
@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn the_script_names_the_tools_and_the_class_once() {
-        let text = script_with(&["ccid", "cidd"], "linux", SCRIPT);
+        let text = script(&["ccid", "cidd"], "linux");
         assert!(text.contains("class='linux'"));
         assert!(text.contains("for tool_name in ccid cidd; do fetch_tool \"$tool_name\"; done"));
         assert!(!text.contains("CCID_CLASS") && !text.contains("CCID_TOOLS"));

@@ -215,14 +215,10 @@ pub(crate) fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
-/// The step that finds our tools by digest, from the tools-step body `body` (a declared previous body during a transition check).
-pub(crate) fn tools_step_with(names: &[&str], class: &str, body: &str) -> Step {
-    Step::run(
-        "Fetch our tools",
-        Role::Fetch,
-        tools::script_with(names, class, body),
-    )
-    .env("CCID_FORGE_TOKEN", "${{ github.token }}")
+/// The step that finds our tools by digest (see `tools`).
+pub(crate) fn tools_step(names: &[&str], class: &str) -> Step {
+    Step::run("Fetch our tools", Role::Fetch, tools::script(names, class))
+        .env("CCID_FORGE_TOKEN", "${{ github.token }}")
 }
 
 /// The Actions secrets of `workflow` whose names look like a registry, provider or signing credential, one message each.
@@ -246,12 +242,11 @@ pub(crate) fn is_pipeline_workflow(rendered: &str) -> bool {
     rendered.contains("\n      # ccid-role: ")
 }
 
-/// The files the pipeline renders with the tools-step body `tools_body` (a declared previous body during a transition check); nothing for a repository without `[deliver]` and `[publish]`.
-pub(crate) fn outputs_with_tools_body(
+/// The files the pipeline renders: nothing for a repository without `[deliver]` and `[publish]`.
+pub(crate) fn outputs(
     repo: &Path,
     parsed: &crate::Manifest,
     marker: &str,
-    tools_body: &str,
 ) -> Result<BTreeMap<PathBuf, String>> {
     let mut outputs = BTreeMap::new();
     let programs = decl::release(repo)?;
@@ -279,7 +274,7 @@ pub(crate) fn outputs_with_tools_body(
             })?;
             outputs.insert(
                 PathBuf::from(deliver::WORKFLOW),
-                deliver::render_with_tools_body(marker, config, &targets, programs, tools_body)?,
+                deliver::render(marker, config, &targets, programs)?,
             );
         }
     }
@@ -304,12 +299,7 @@ pub(crate) fn outputs_with_tools_body(
                     "[publish] and [release] both render the release workflow: move the repository's releases to .ci/release.toml and remove [release]",
                 ));
             }
-            outputs.extend(release::render_with_tools_body(
-                marker,
-                config,
-                programs,
-                tools_body,
-            )?);
+            outputs.extend(release::render(marker, config, programs)?);
         }
     }
     // What this renderer writes obeys the rule it enforces on the committed file; a violation here is a defect of ccid.

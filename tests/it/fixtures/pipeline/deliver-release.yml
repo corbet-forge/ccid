@@ -74,14 +74,12 @@ jobs:
             { [ -n "$revision" ] && [ "$revision" != null ]; } || { echo "no $name release is selected (channel unreachable or without a $name entry, and no pinned revision)" >&2; exit 2; }
             { [ -n "$sha256" ] && [ "$sha256" != null ]; } || { echo "the channel names no sha256 for $name $revision: refusing to run an unverified binary" >&2; exit 2; }
             tool="$root/$name/$revision/$triple/$name"
-            # A cached copy whose digest has moved on (the release re-published under the same revision) is fetched again, not fatal: the download is verified as usual and renamed over it atomically below, so a fresh mismatch still refuses. Without a package base the check further down refuses it as before.
-            if [ ! -x "$tool" ] || { [ "$(sha256_of "$tool")" != "$sha256" ] && [ -n "$base" ]; }; then
+            if [ ! -x "$tool" ]; then
               # Not provisioned: fetch by hash into the tool root, or into the runner's own cache when the root is read-only.
               mkdir -p "$root/$name/$revision/$triple" 2>/dev/null && [ -w "$root/$name/$revision/$triple" ] || tool="$state/tools/$name/$revision/$triple/$name"
               tool_dir=$(dirname "$tool"); mkdir -p "$tool_dir"
-              if [ ! -x "$tool" ] || { [ "$(sha256_of "$tool")" != "$sha256" ] && [ -n "$base" ]; }; then
+              if [ ! -x "$tool" ]; then
                 [ -n "$base" ] || { echo "$name $revision is not provisioned and the runner names no package base to fetch it from" >&2; exit 2; }
-                # mv -f below replaces even a 0555 stale copy atomically; removing it first would open a window where a concurrent job fails its digest check.
                 part=$(mktemp "$tool.XXXXXX")
                 curl -q --fail --silent --show-error --location "$base/$revision/$name-$triple" --output "$part"
                 [ "$(sha256_of "$part")" = "$sha256" ] || { rm -f "$part"; echo "$name $revision from $base does not match sha256 $sha256" >&2; exit 2; }
@@ -208,14 +206,12 @@ jobs:
             { [ -n "$revision" ] && [ "$revision" != null ]; } || { echo "no $name release is selected (channel unreachable or without a $name entry, and no pinned revision)" >&2; exit 2; }
             { [ -n "$sha256" ] && [ "$sha256" != null ]; } || { echo "the channel names no sha256 for $name $revision: refusing to run an unverified binary" >&2; exit 2; }
             tool="$root/$name/$revision/$triple/$name"
-            # A cached copy whose digest has moved on (the release re-published under the same revision) is fetched again, not fatal: the download is verified as usual and renamed over it atomically below, so a fresh mismatch still refuses. Without a package base the check further down refuses it as before.
-            if [ ! -x "$tool" ] || { [ "$(sha256_of "$tool")" != "$sha256" ] && [ -n "$base" ]; }; then
+            if [ ! -x "$tool" ]; then
               # Not provisioned: fetch by hash into the tool root, or into the runner's own cache when the root is read-only.
               mkdir -p "$root/$name/$revision/$triple" 2>/dev/null && [ -w "$root/$name/$revision/$triple" ] || tool="$state/tools/$name/$revision/$triple/$name"
               tool_dir=$(dirname "$tool"); mkdir -p "$tool_dir"
-              if [ ! -x "$tool" ] || { [ "$(sha256_of "$tool")" != "$sha256" ] && [ -n "$base" ]; }; then
+              if [ ! -x "$tool" ]; then
                 [ -n "$base" ] || { echo "$name $revision is not provisioned and the runner names no package base to fetch it from" >&2; exit 2; }
-                # mv -f below replaces even a 0555 stale copy atomically; removing it first would open a window where a concurrent job fails its digest check.
                 part=$(mktemp "$tool.XXXXXX")
                 curl -q --fail --silent --show-error --location "$base/$revision/$name-$triple" --output "$part"
                 [ "$(sha256_of "$part")" = "$sha256" ] || { rm -f "$part"; echo "$name $revision from $base does not match sha256 $sha256" >&2; exit 2; }

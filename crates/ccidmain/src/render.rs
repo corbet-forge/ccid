@@ -38,12 +38,11 @@ enum Template {
     UpstreamSyncMerge,
     UpstreamSyncPublish,
     ReleaseWorkflow,
-    PipelineTools,
 }
 
 impl Template {
     #[cfg(test)]
-    const ALL: [Template; 9] = [
+    const ALL: [Template; 8] = [
         Template::ForgejoSteps,
         Template::ForgejoShim,
         Template::ForgejoArchive,
@@ -52,7 +51,6 @@ impl Template {
         Template::UpstreamSyncMerge,
         Template::UpstreamSyncPublish,
         Template::ReleaseWorkflow,
-        Template::PipelineTools,
     ];
 
     /// The template's file under `crates/ccidmain/src/render/`.
@@ -66,7 +64,6 @@ impl Template {
             Template::UpstreamSyncMerge => "upstream-sync-merge.sh",
             Template::UpstreamSyncPublish => "upstream-sync-publish.sh",
             Template::ReleaseWorkflow => "release-workflow.yml",
-            Template::PipelineTools => "pipeline/tools.sh",
         }
     }
 }
@@ -83,7 +80,6 @@ struct Templates {
     upstream_sync_merge: &'static str,
     upstream_sync_publish: &'static str,
     release_workflow: &'static str,
-    pipeline_tools: &'static str,
     /// The inventory as releases before the retirement of `scheduler = "remote"` wrote it: remote jobs recorded.
     /// Only a check at schemas 1 and 2 renders it, to recognise a committed inventory of that kind.
     remote_inventory: bool,
@@ -99,7 +95,6 @@ impl Templates {
         upstream_sync_merge: include_str!("render/upstream-sync-merge.sh"),
         upstream_sync_publish: include_str!("render/upstream-sync-publish.sh"),
         release_workflow: include_str!("render/release-workflow.yml"),
-        pipeline_tools: include_str!("render/pipeline/tools.sh"),
         remote_inventory: false,
     };
 
@@ -120,7 +115,6 @@ impl Templates {
             Template::UpstreamSyncMerge => self.upstream_sync_merge,
             Template::UpstreamSyncPublish => self.upstream_sync_publish,
             Template::ReleaseWorkflow => self.release_workflow,
-            Template::PipelineTools => self.pipeline_tools,
         }
     }
 
@@ -134,7 +128,6 @@ impl Templates {
             Template::UpstreamSyncMerge => &mut self.upstream_sync_merge,
             Template::UpstreamSyncPublish => &mut self.upstream_sync_publish,
             Template::ReleaseWorkflow => &mut self.release_workflow,
-            Template::PipelineTools => &mut self.pipeline_tools,
         };
         *slot = body;
         self
@@ -168,17 +161,11 @@ const TRANSITIONS: &[Transition] = &[
         since: "662542f5b4d1533ce432e8089235388410ecc659",
         previous: include_str!("render/previous/check-shell.nix"),
     },
-    // A cached ccid whose sha256 differs from the channel entry is fetched again, not fatal.
+    // The shim checks the binary's sha256 against the channel entry before every execution.
     Transition {
         template: Template::ForgejoShim,
-        since: "064471ebaa4f2d9fe878621e264a7e107bab7014",
+        since: "376f6066ac2e3e071cf110d39b43a6a75f425090",
         previous: include_str!("render/previous/forgejo-shim.yml"),
-    },
-    // The pipeline tools step carries the same re-fetch: a cached tool whose digest has moved on is fetched again, not fatal. The previous body is the one the channel's releases (064471e and d489e3b; cf7fc47) render.
-    Transition {
-        template: Template::PipelineTools,
-        since: "064471ebaa4f2d9fe878621e264a7e107bab7014",
-        previous: include_str!("render/previous/tools.sh"),
     },
     // R54: the merge commit of an upstream sync carries the `Upstream-Sync:` trailer.
     Transition {
@@ -525,12 +512,7 @@ fn render_outputs(
             "[publish] needs render_schema = 2 or 3: the release workflow finds its tools through the central channel",
         ));
     }
-    outputs.extend(pipeline::outputs_with_tools_body(
-        repo,
-        parsed,
-        GENERATED_MARKER,
-        templates.pipeline_tools,
-    )?);
+    outputs.extend(pipeline::outputs(repo, parsed, GENERATED_MARKER)?);
     // No workflow ccid writes maps a registry, provider or signing credential as an Actions secret (a fetch key named like one is refused
     // here too): those live in a host unit that a job only starts.
     for (path, text) in &outputs {
@@ -1379,18 +1361,10 @@ mod tests {
             "{central}[checks.downstream-check]\nkind='commands'\ncommands=[['true']]\n\
             [jobs.downstream-check]\nscheduler='forgejo'\nruns_on='linux'\nchecks=['downstream-check']\nworkflow='downstream-check'\ncommand=['ccid:run-declared-checks']\nevents=['manual']\n"
         );
-        // A pipeline repository ([deliver] + [publish]): renders the deliver and release workflows, whose tools step carries the pipeline tools body.
-        let pipeline = "schema=1\nproject='fixture'\nknown_hosts=[\"[git.example.test]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"]\n\
-            [render]\nrender_schema=2\n\
-            [checks.test]\nkind='commands'\ncommands=[['true']]\n\
-            [jobs.verify]\nscheduler='forgejo'\nruns_on='linux'\nchecks=['test']\nworkflow='ci'\ncommand=['ccid:run-declared-checks']\n\
-            [deliver]\n[publish]\n"
-            .to_owned();
         [
             ("central", central),
             ("pinned", pinned),
             ("downstream", downstream),
-            ("pipeline", pipeline),
         ]
         .into_iter()
         .map(|(name, manifest)| {
@@ -1401,18 +1375,6 @@ mod tests {
                 fs::write(
                     root.path().join("ccvl-downstream.json"),
                     "{\"schema_version\":1,\"upstream\":{\"remote\":\"upstream\",\"branch\":\"main\",\"url\":\"https://forge.example/team/up.git\"}}\n",
-                )
-                .unwrap();
-            }
-            if name == "pipeline" {
-                fs::write(
-                    root.path().join(".ci/release.toml"),
-                    "schema=1\n[[program]]\nname='site'\nkind='worker'\ndir='apps/site'\n[[program]]\nname='tool'\nkind='binary'\n",
-                )
-                .unwrap();
-                fs::write(
-                    root.path().join(".ci/delivery.toml"),
-                    "schema=1\n[[target]]\nname='site'\ndriver='cloudflare-worker'\nprogram='site'\n[[target.check]]\nurl='https://site.example.test/'\nexpect=200\n",
                 )
                 .unwrap();
             }

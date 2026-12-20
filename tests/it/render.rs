@@ -911,8 +911,7 @@ mod shim_runs {
         assert!(ran(&runner.in_root())
             .unwrap()
             .contains("job-run --job verify"));
-        // The same channel with a digest of other bytes, and no package base to fetch from:
-        // the file at the path is refused and does not run again.
+        // The same channel with a digest of other bytes: the file at the path is refused.
         fs::write(&channel, channel_naming(REVISION, &fake_ccid("other"))).unwrap();
         let before = ran(&runner.in_root()).unwrap().lines().count();
         let output = runner.run_with_channel(&channel);
@@ -1005,95 +1004,15 @@ mod shim_runs {
         assert!(runner.in_cache().is_file());
         let calls = ran(&runner.in_cache()).unwrap().lines().count();
         // The cache keeps it read-only; a rewrite makes it writable first, as an attacker would.
-        // With a package base to fetch from, the stale copy is fetched again (and runs); the
-        // rewritten bytes themselves never run.
         fs::set_permissions(runner.in_cache(), fs::Permissions::from_mode(0o755)).unwrap();
         crate::write_program(&runner.in_cache(), fake_ccid("rewritten"));
         let output = runner.run(Some(&wanted), Some(&url));
-        assert!(output.status.success(), "{}", text(&output));
-        assert_eq!(
-            ran(&runner.in_cache()).unwrap().lines().count(),
-            calls + 2,
-            "the re-fetched release did not run"
-        );
-        assert_eq!(
-            fs::read(runner.in_cache()).unwrap(),
-            bytes,
-            "the stale copy was not replaced by the fetched release"
-        );
-        // Without a package base, a copy whose digest differs is still refused, as before.
-        fs::set_permissions(runner.in_cache(), fs::Permissions::from_mode(0o755)).unwrap();
-        crate::write_program(&runner.in_cache(), fake_ccid("rewritten"));
-        let before = ran(&runner.in_cache()).unwrap().lines().count();
-        let output = runner.run(Some(&wanted), None);
         assert_eq!(output.status.code(), Some(2), "{}", text(&output));
-        assert!(
-            text(&output).contains("does not match sha256"),
-            "{}",
-            text(&output)
-        );
         assert_eq!(
             ran(&runner.in_cache()).unwrap().lines().count(),
-            before,
+            calls,
             "the rewritten binary ran"
         );
-    }
-
-    /// The four fetch cases of the rendered shim against a `file://` package base: no cached
-    /// file fetches and runs, a cached file with the channel digest is not fetched, a cached
-    /// file with another digest is fetched again and runs, and a fresh download that still
-    /// mismatches is refused (exit 2).
-    #[test]
-    fn a_cached_tool_with_another_digest_is_fetched_again() {
-        let runner = Runner::new();
-        let bytes = fake_ccid("good");
-        let wanted = digest(&bytes);
-        let served = runner.dir.path().join("served");
-        fs::create_dir_all(served.join(REVISION)).unwrap();
-        let url = format!("file://{}", served.display());
-        let plant = |body: &[u8]| {
-            fs::write(served.join(format!("{REVISION}/ccid-{TRIPLE}")), body).unwrap();
-        };
-        // No cached file: the release is fetched, installed at the tool path and runs.
-        plant(&bytes);
-        assert!(!runner.in_root().exists());
-        let output = runner.run(Some(&wanted), Some(&url));
-        assert!(output.status.success(), "{}", text(&output));
-        assert_eq!(fs::read(runner.in_root()).unwrap(), bytes);
-        let calls = ran(&runner.in_root()).unwrap().lines().count();
-        assert_eq!(calls, 2, "source-revision and job-run");
-        // Cached file with the right digest: no fetch (even a now-wrong served copy is not
-        // read), and it runs.
-        plant(&fake_ccid("other"));
-        let output = runner.run(Some(&wanted), Some(&url));
-        assert!(output.status.success(), "{}", text(&output));
-        assert_eq!(fs::read(runner.in_root()).unwrap(), bytes);
-        assert_eq!(ran(&runner.in_root()).unwrap().lines().count(), calls + 2);
-        // Cached file with a wrong digest (a release re-published under the same revision):
-        // it is fetched again, replaced by the atomic rename over the 0555 file, and runs.
-        plant(&bytes);
-        fs::set_permissions(runner.in_root(), fs::Permissions::from_mode(0o755)).unwrap();
-        crate::write_program(&runner.in_root(), fake_ccid("stale"));
-        fs::set_permissions(runner.in_root(), fs::Permissions::from_mode(0o555)).unwrap();
-        let before = ran(&runner.in_root()).unwrap().lines().count();
-        let output = runner.run(Some(&wanted), Some(&url));
-        assert!(output.status.success(), "{}", text(&output));
-        assert_eq!(fs::read(runner.in_root()).unwrap(), bytes);
-        assert_eq!(ran(&runner.in_root()).unwrap().lines().count(), before + 2);
-        // The fresh download itself mismatches: refused, exit 2, and the stale bytes at the
-        // path never run.
-        plant(&fake_ccid("other"));
-        fs::set_permissions(runner.in_root(), fs::Permissions::from_mode(0o755)).unwrap();
-        crate::write_program(&runner.in_root(), fake_ccid("stale"));
-        let before = ran(&runner.in_root()).unwrap().lines().count();
-        let output = runner.run(Some(&wanted), Some(&url));
-        assert_eq!(output.status.code(), Some(2), "{}", text(&output));
-        assert!(
-            text(&output).contains("does not match sha256"),
-            "{}",
-            text(&output)
-        );
-        assert_eq!(ran(&runner.in_root()).unwrap().lines().count(), before);
     }
 }
 
