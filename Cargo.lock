@@ -241,6 +241,7 @@ dependencies = [
  "clap",
  "cmnp",
  "ctrlc",
+ "pinfile",
  "regex",
  "rustix",
  "serde",
@@ -1095,6 +1096,11 @@ name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
+name = "pinfile"
+version = "0.1.0"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?rev=62d265fa90668009700210efd3bd5f34da8f7f52#62d265fa90668009700210efd3bd5f34da8f7f52"
 
 [[package]]
 name = "potential_utf"

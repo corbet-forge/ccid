@@ -365,7 +365,7 @@ pub(crate) fn release(repo: &Path) -> Result<Option<Vec<Program>>> {
 
 /// The templates of an artifacts upstream entry (`{ upstream = "<name>", pin = "<file>" }`).
 ///
-/// `pin` is optional, as is any placeholder in `upstream`: without a pin the name is taken as it stands, and a `{` in it is refused (it holds no placeholder, as cidr refuses it). With a pin, each `{key}` is replaced by that key's value from the pin file (the shell-style file the build script sources: `#` comment lines and `key=value` lines, values optionally in double quotes); a key the pin file lacks, and a pin that is absolute, holds `..` or is missing, refuse the render naming the file and the key. A pin with no placeholder is refused too: it does nothing, and the file it names is never read.
+/// `pin` is optional, as is any placeholder in `upstream`: without a pin the name is taken as it stands, and a `{` in it is refused (it holds no placeholder, as cidr refuses it). With a pin, each `{key}` is replaced by that key's value from the pin file. The parse and the resolution are cidl's `pinfile` (see that crate for the rules); a pin that is absolute, holds `..` or is missing, refuses the render naming the file.
 fn upstream_pins(
     repo: &Path,
     program: &str,
@@ -417,69 +417,19 @@ fn upstream_pins(
                     "{RELEASE_FILE}: program {program} platform {platform}: pin {pin:?} must be a relative path inside the repository (no absolute path, no ..)"
                 )));
             }
-            if !name.contains('{') {
-                return Err(failure(format!(
-                    "{RELEASE_FILE}: program {program} platform {platform}: pin {pin:?} is declared but upstream {name:?} holds no placeholder for it to fill"
-                )));
-            }
             let Some(text) = read(repo, pin)? else {
                 return Err(failure(format!(
                     "{RELEASE_FILE}: program {program} platform {platform}: pin {pin:?} is missing (the upstream name {name:?} is resolved from it)"
                 )));
             };
-            let values = pin_values(&text);
-            for key in placeholders(name) {
-                if !values.contains_key(&key) {
-                    return Err(failure(format!(
-                        "{pin}: program {program} platform {platform}: upstream {name:?} needs {{{key}}} but {pin} holds no {key} key"
-                    )));
-                }
-            }
+            let pin_values =
+                pinfile::parse(pin, &text).map_err(|error| failure(error.to_string()))?;
+            pin_values
+                .resolve(name)
+                .map_err(|error| failure(error.to_string()))?;
         }
     }
     Ok(())
-}
-
-/// The `{key}` placeholders of an upstream name, in order. An unterminated `{` names the rest of the name.
-fn placeholders(name: &str) -> Vec<String> {
-    let mut keys = Vec::new();
-    let mut rest = name;
-    while let Some(open) = rest.find('{') {
-        let after = &rest[open + 1..];
-        match after.find('}') {
-            Some(close) => {
-                keys.push(after[..close].to_owned());
-                rest = &after[close + 1..];
-            }
-            None => {
-                keys.push(after.to_owned());
-                break;
-            }
-        }
-    }
-    keys
-}
-
-/// The values of a pin file: its `key=value` lines, `#` comment lines skipped, a value's double quotes dropped.
-/// A duplicate key keeps its last value, as sourcing the file twice would.
-fn pin_values(text: &str) -> BTreeMap<String, String> {
-    let mut values = BTreeMap::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let value = value.trim();
-        let value = value
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .unwrap_or(value);
-        values.insert(key.trim().to_owned(), value.to_owned());
-    }
-    values
 }
 
 /// Whether a command (argv) starts `ccid`: its first word is `ccid` or a path ending in `/ccid`.
@@ -794,6 +744,45 @@ mod tests {
             "[[program]]\nname = \"cswd\"\nkind = \"binary\"\n\
              artifacts = { linux-x86_64 = [{ upstream = \"x-4.51.tgz\" }] }\n",
         )]);
+        assert!(release(repo.path()).is_ok());
+    }
+
+    #[test]
+    fn every_pinfile_bad_example_is_refused_through_render_with_the_parsers_message() {
+        for (case, text, upstream) in pinfile::BAD_EXAMPLES {
+            let parser_message = pinfile::parse("patches/seaweedfs.pin", text)
+                .and_then(|pin| pin.resolve(upstream).map(|_| ()))
+                .unwrap_err()
+                .to_string();
+            let repo = repo_with(&[
+                (
+                    RELEASE_FILE,
+                    &format!(
+                        "[[program]]\nname = \"cswd\"\nkind = \"binary\"\n\
+                         artifacts = {{ linux-x86_64 = [{{ upstream = {:?}, pin = \"patches/seaweedfs.pin\" }}] }}\n",
+                        upstream
+                    ),
+                ),
+                ("patches/seaweedfs.pin", text),
+            ]);
+            let error = release(repo.path()).unwrap_err().to_string();
+            assert!(
+                error.contains(&parser_message),
+                "{case}: render said {error:?}, the parser said {parser_message:?}"
+            );
+        }
+        let (text, upstream) = pinfile::GOOD_EXAMPLE;
+        let repo = repo_with(&[
+            (
+                RELEASE_FILE,
+                &format!(
+                    "[[program]]\nname = \"cswd\"\nkind = \"binary\"\n\
+                     artifacts = {{ linux-x86_64 = [{{ upstream = {:?}, pin = \"patches/seaweedfs.pin\" }}] }}\n",
+                    upstream
+                ),
+            ),
+            ("patches/seaweedfs.pin", text),
+        ]);
         assert!(release(repo.path()).is_ok());
     }
 }
