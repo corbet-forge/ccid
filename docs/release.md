@@ -217,7 +217,7 @@ tool runs:
   a cache the runner shares with other jobs. uv fetches no Python interpreter (`UV_PYTHON_DOWNLOADS=never`) and uses none
   of its own managed ones (`UV_PYTHON_PREFERENCE=only-system`): the Python is one the runner provides. The cargo home
   and the tools' configuration files (`~/.npmrc`, a global bunfig) are not made private: they stay the runner's own.
-- A packer a runner has no `uv` on the job `PATH` by default: it comes from the repository's
+- A runner has no `uv` on the job `PATH` by default, so a package that packs with uv declares it under
   `[runtime] tools` (`tools = ["uv"]`, see [job-runtime.md](job-runtime.md)), which provisions the pinned uv
   for the release build. `--require-hashes` is the flag both that uv and later versions read; the build
   constraints must still carry hashes. A packer that cannot be started because it is not on `PATH` fails
