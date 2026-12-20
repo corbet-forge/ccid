@@ -542,11 +542,9 @@ fn main() -> ExitCode {
             Ok(())
         }
         Action::Capabilities => {
-            for name in ccid::runtime::CAPABILITIES {
+            for name in capabilities() {
                 println!("{name}");
             }
-            println!("{}", ccid::render::STAMP_CAPABILITY);
-            println!("{}", ccid::job_run::LOCAL_SIBLING_CREDENTIAL_CAPABILITY);
             Ok(())
         }
         Action::DevProfile => {
@@ -981,5 +979,28 @@ fn main() -> ExitCode {
             eprintln!("ccid: {error}");
             ExitCode::from(2)
         }
+    }
+}
+
+fn capabilities() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = ccid::runtime::CAPABILITIES.to_vec();
+    names.push(ccid::render::STAMP_CAPABILITY);
+    #[cfg(unix)]
+    names.push(ccid::job_run::LOCAL_SIBLING_CREDENTIAL_CAPABILITY);
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::capabilities;
+
+    #[test]
+    fn capabilities_match_platform_job_run_support() {
+        let names = capabilities();
+        assert!(names.contains(&ccid::render::STAMP_CAPABILITY));
+        #[cfg(unix)]
+        assert!(names.contains(&ccid::job_run::LOCAL_SIBLING_CREDENTIAL_CAPABILITY));
+        #[cfg(not(unix))]
+        assert!(!names.contains(&"local-sibling-credential-helper"));
     }
 }

@@ -102,13 +102,20 @@ fn capabilities_name_the_runtime_modes_one_per_line() {
     let names: Vec<&str> = stdout.lines().collect();
     let mut expected: Vec<&str> = ccid::runtime::CAPABILITIES.to_vec();
     expected.push(ccid::render::STAMP_CAPABILITY);
+    #[cfg(unix)]
     expected.push(ccid::job_run::LOCAL_SIBLING_CREDENTIAL_CAPABILITY);
     assert_eq!(names, expected);
     // a fleet re-render refuses a channel ccid that does not print this line (it could render a repository down).
     assert!(names.contains(&"render-stamp"), "{stdout}");
     // runner-suite withholds the forge credential from a sibling-staging job when the ccid lacks this line.
+    #[cfg(unix)]
     assert!(
         names.contains(&"local-sibling-credential-helper"),
+        "{stdout}"
+    );
+    #[cfg(not(unix))]
+    assert!(
+        !names.contains(&"local-sibling-credential-helper"),
         "{stdout}"
     );
     // cidr's provisioned spool refuses a ccid that does not print this line.
