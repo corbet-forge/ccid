@@ -54,25 +54,11 @@ fn check_deadline(current: Option<&str>) -> String {
         .to_string()
 }
 
-/// The last 20 non-empty lines of a failed check run's output (stdout, then stderr), formatted for
-/// the failure message; empty when there is nothing to show.
-fn last_lines(stdout: &[u8], stderr: &[u8]) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for bytes in [stdout, stderr] {
-        for line in String::from_utf8_lossy(bytes).lines() {
-            if !line.is_empty() {
-                if lines.len() >= 20 {
-                    lines.remove(0);
-                }
-                lines.push(line.to_owned());
-            }
-        }
-    }
-    if lines.is_empty() {
-        String::new()
-    } else {
-        format!("\n{}", lines.join("\n"))
-    }
+/// The last 20 non-empty lines of a failed check run's streamed output (stdout, then stderr),
+/// formatted for the failure message; empty when there is nothing to show. The run's output
+/// itself streamed to the job log as it was written (see [`crate::tee`]); this repeats its tail.
+fn last_lines(tails: &[ccidl::tee::Tail]) -> String {
+    ccidl::tee::Tail::combined(tails).prefixed()
 }
 
 /// One release of one repository at one commit.
@@ -259,15 +245,21 @@ impl Job {
                 command.env_remove(name);
             }
         }
-        let output = command
-            .output()
-            .map_err(|error| failure(format!("cannot run the checks {checks:?}: {error}")))?;
+        // The checks' output streams to the job log as it is written (a hung build must leave
+        // its output there); a reader thread per stream also keeps its last lines for below.
+        let output = ccidl::tee::run_streamed(
+            &mut command,
+            ccidl::tee::StreamDest::ParentStdout,
+            ccidl::tee::StreamDest::ParentStderr,
+        )
+        .map_err(|error| failure(format!("cannot run the checks {checks:?}: {error}")))?;
         if !output.status.success() {
             // The child already printed its own reason (e.g. `check seal failed: ...`) to
-            // stderr, which `.output()` captured; the run's exit code is this flow's 1 by
-            // convention (see callers), so the reason is printed here rather than returned
-            // as an error (which main would turn into exit 2).
-            let tail = last_lines(&output.stdout, &output.stderr);
+            // stderr, streamed above; the run's exit code is this flow's 1 by convention (see
+            // callers), so the reason is printed here — naming the checks and this exit code,
+            // with the streamed output's tail — rather than returned as an error (which main
+            // would turn into exit 2).
+            let tail = last_lines(&[output.stdout_tail, output.stderr_tail]);
             eprint!(
                 "ccid release: the checks {} failed: {}{}",
                 checks.join(", "),
@@ -815,15 +807,24 @@ mod tests {
 
     #[test]
     fn the_last_twenty_lines_of_a_failed_check_are_shown() {
-        let tail = last_lines(b"out1\nout2\n", b"err-final\n");
+        // The tails a tee of the streamed stdout and stderr kept, combined stdout-then-stderr.
+        let tail_of = |lines: &[&str]| {
+            let mut tail = ccidl::tee::Tail::new();
+            for line in lines {
+                tail.push_line(line);
+            }
+            tail
+        };
+        let tail = last_lines(&[tail_of(&["out1", "out2"]), tail_of(&["err-final"])]);
         assert_eq!(tail, "\nout1\nout2\nerr-final");
-        let many: String = (0..30).map(|n| format!("line{n}\n")).collect::<String>();
-        let tail = last_lines(many.as_bytes(), b"");
+        let many: Vec<String> = (0..30).map(|n| format!("line{n}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let tail = last_lines(&[tail_of(&many)]);
         assert!(!tail.contains("line0"), "{tail}");
         assert!(tail.contains("line29"), "{tail}");
         assert!(tail.ends_with("line29"), "{tail}");
-        assert_eq!(last_lines(b"", b""), "");
-        assert_eq!(last_lines(b"ok\n", b""), "\nok");
+        assert_eq!(last_lines(&[ccidl::tee::Tail::new()]), "");
+        assert_eq!(last_lines(&[tail_of(&["ok"])]), "\nok");
     }
 
     #[test]

@@ -373,25 +373,22 @@ mod setup {
         {
             command.arg(format!("{source}#{tool}"));
         }
-        let output = command
-            .output()
-            .map_err(|error| failure(format!("[runtime] cannot run nix build: {error}")))?;
+        // nix's progress (stderr) streams to the job log as it is written — a hung build must
+        // leave its output there — while stdout, the store paths ccid parses, is captured.
+        let output = ccidl::tee::run_streamed(
+            &mut command,
+            ccidl::tee::StreamDest::Capture,
+            ccidl::tee::StreamDest::ParentStderr,
+        )
+        .map_err(|error| failure(format!("[runtime] cannot run nix build: {error}")))?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            let mut tail: Vec<&str> = stderr
-                .lines()
-                .filter(|line| !line.is_empty())
-                .rev()
-                .take(20)
-                .collect();
-            tail.reverse();
             return Err(failure(format!(
                 "[runtime] nix build of the job's tools failed ({}){}",
                 output.status,
-                if tail.is_empty() {
+                if output.stderr_tail.is_empty() {
                     String::new()
                 } else {
-                    format!("; last output lines:\n{}", tail.join("\n"))
+                    format!("; last output lines:\n{}", output.stderr_tail.joined())
                 }
             )));
         }
