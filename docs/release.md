@@ -177,7 +177,7 @@ build = ["pack"]
 |---|---|---|
 | `crates` | `<name>-<version>.crate` | `cargo fetch --locked`, then `cargo package --locked --offline` from the clean checkout (never `--allow-dirty`) |
 | `npm` | `<name>-<version>.tgz` (`@scope/name` as `scope-name-<version>.tgz`) | the commit's files (`git archive`), `bun install --frozen-lockfile` or `npm ci`, then `npm pack` (so `prepack` builds) |
-| `pypi` | `<norm>-<version>.tar.gz` and `<norm>-<version>-py3-none-any.whl` | the same files, `uv build --no-config --build-constraints build-constraints.txt --require-build-hashes` |
+| `pypi` | `<norm>-<version>.tar.gz` and `<norm>-<version>-py3-none-any.whl` | the same files, `uv build --no-config --build-constraints build-constraints.txt --require-hashes` |
 
 The rules, all refused when the manifest is read (`render --check`, `release version`, `preflight`) or before any
 tool runs:
@@ -198,6 +198,11 @@ tool runs:
   a cache the runner shares with other jobs. uv fetches no Python interpreter (`UV_PYTHON_DOWNLOADS=never`) and uses none
   of its own managed ones (`UV_PYTHON_PREFERENCE=only-system`): the Python is one the runner provides. The cargo home
   and the tools' configuration files (`~/.npmrc`, a global bunfig) are not made private: they stay the runner's own.
+- A packer a runner has no `uv` on the job `PATH` by default: it comes from the repository's
+  `[runtime] tools` (`tools = ["uv"]`, see [job-runtime.md](job-runtime.md)), which provisions the pinned uv
+  for the release build. `--require-hashes` is the flag both that uv and later versions read; the build
+  constraints must still carry hashes. A packer that cannot be started because it is not on `PATH` fails
+  naming the program and this remedy.
 
 A pack that fails stops the release run before the draft exists, so nothing becomes public. The publisher on the
 datacenter side downloads the public release `v<version>` and uploads exactly these files, after checking them against

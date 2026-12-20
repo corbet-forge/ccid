@@ -1060,6 +1060,7 @@ mod pack_release {
         script(
             "uv",
             "printf '%s %s %s\\n' \"$UV_CACHE_DIR\" \"$UV_PYTHON_DOWNLOADS\" \"$UV_PYTHON_PREFERENCE\" >> \"$0.env\"\n\
+             printf '%s\\n' \"$@\" > \"$0.argv\"\n\
              out=; while [ $# -gt 0 ]; do [ \"$1\" = --out-dir ] && out=$2; shift; done\n\
              printf '*' > \"$out/.gitignore\"; printf sdist > \"$out/demo-1.2.0.tar.gz\"; printf wheel > \"$out/${FAKE_WHEEL:-demo-1.2.0-py3-none-any.whl}\"\n",
         );
@@ -1124,6 +1125,11 @@ mod pack_release {
                 && uv[2] == "only-system",
             "{uv:?}"
         );
+        // The flag the uv a runner provisions (0.12) and later versions both read.
+        let uv_argv = fs::read_to_string(tools.path().join("uv.argv")).unwrap();
+        let uv_argv: Vec<&str> = uv_argv.lines().collect();
+        assert!(uv_argv.contains(&"--require-hashes"), "{uv_argv:?}");
+        assert!(!uv_argv.contains(&"--require-build-hashes"), "{uv_argv:?}");
         let mut names = fixture.forge.names(&fixture.draft_tag());
         names.sort();
         assert_eq!(
@@ -1188,6 +1194,55 @@ mod pack_release {
                 "{named}: a draft was created"
             );
         }
+    }
+
+    #[test]
+    fn a_pack_without_its_packer_on_path_names_the_program_and_the_remedy() {
+        // A PyPI-only pack: every step before `uv build` needs only `git` (the committer
+        // time, the archive), `tar` and `curl` (the forge the release talks to), all
+        // provided by symlinks, so the run reaches `uv build` with no `uv` anywhere on
+        // PATH (the fake tools put none there).
+        let tools = tempfile::tempdir().unwrap();
+        for program in ["git", "tar", "curl"] {
+            let target = std::env::var("PATH")
+                .unwrap_or_default()
+                .split(':')
+                .map(std::path::PathBuf::from)
+                .find_map(|dir| {
+                    let candidate = dir.join(program);
+                    candidate.is_file().then_some(candidate)
+                })
+                .unwrap_or_else(|| panic!("{program} is not on this test's PATH"));
+            std::os::unix::fs::symlink(&target, tools.path().join(program)).unwrap();
+        }
+        let pypi_only = PACKED
+            .replace("crates = \".\"\n", "")
+            .replace("npm = \"js\"\n", "")
+            .replace(
+                "registries = [\"crates\", \"npm\", \"pypi\"]",
+                "registries = [\"pypi\"]",
+            );
+        let files = package_files("1.2.0");
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .filter(|(path, _)| path.starts_with("py/"))
+            .map(|(path, text)| (*path, text.as_str()))
+            .collect();
+        let fixture = Fixture::with_files(&pypi_only, "1.2.0", &files);
+        fixture
+            .forge
+            .finished_verify(&fixture.sha.clone(), 1, "success");
+        let built = fixture.ccid(
+            &["release", "build"],
+            &[("PATH", tools.path().to_str().unwrap())],
+        );
+        assert!(!built.status.success(), "{}", text(&built));
+        let failure = text(&built);
+        assert!(
+            failure.contains("`uv` is not on PATH; on a runner it comes from the repository's [runtime] tools (add \"uv\")"),
+            "{failure}"
+        );
+        assert!(fixture.forge.release(&fixture.draft_tag()).is_none());
     }
 
     #[test]

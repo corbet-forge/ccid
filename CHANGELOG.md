@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A library's PyPI package now packs with the uv a runner provisions: the pack runs `uv build` with
+  `--require-hashes` (the flag uv 0.12, the runtime's pin, and later versions read), and a packer that
+  cannot be started because it is not on `PATH` fails naming the program and the `[runtime] tools`
+  remedy instead of a bare "No such file or directory". See `docs/release.md`.
 - `ccid release` preflight refuses a commit whose gating jobs (`[verdict] jobs`, else `verify`) are not all green in the newest finished run of the exact commit, and one with none at all (a commit CI never saw); a still-running newest run does not decide, an older finished one does, and a missing gating job refuses by name. `--first-release-without-ci` (on `preflight` and `build`) is the one override, for a program's first release whose Actions came on after the commit: it says plainly that the release went out without a finished gating run, and is refused once the program has an earlier published release. See `docs/release.md`.
 - Every non-zero exit of `ccid job-run` names its reason on stderr: a job command that is not the folded portable-paths path now runs supervised instead of replacing the process, so its failure prints `ccid job-run: the command of job <job> exited with code <n>` (or the signal that killed it) after the command's own output, instead of ending the log silently; a job command that cannot be started is named once, not twice. The command runs in the supervisor's process group (a runner's group kill reaches it, as with the old `exec`) and is forwarded `SIGINT`/`SIGTERM`/`SIGHUP` by pid only; descendants of the job command no longer inherit the lock file descriptors. See `docs/job-runtime.md`.
 - New subcommand `ccid capabilities`: the optional abilities of this ccid, one name per line (`runtime-run`, `runtime-provision`, `runtime-provisioned` on unix), so a caller such as cidr's provisioned spool can refuse a ccid without the offline mode before it builds.

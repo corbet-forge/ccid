@@ -30,7 +30,9 @@ pub(super) fn run(runner: &Runner, argv: &[String], capture: bool) -> Result<Str
         // process-wrap creates the child suspended, assigns it to this job and
         // only then resumes it. KillOnDrop also enables KILL_ON_JOB_CLOSE.
         command.wrap(KillOnDrop).wrap(JobObject);
-        let mut child = OwnedJob(command.spawn()?);
+        let mut child = OwnedJob(command.spawn().map_err(|error| {
+            super::runner::spawn_error(&argv[0], &runner.environment, &runner.root, error)
+        })?);
         let reader = if capture {
             let stdout = child.0.stdout().take().ok_or_else(|| failure("Missing captured stdout"))?;
             Some(tokio::spawn(async move {

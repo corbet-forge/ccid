@@ -3,19 +3,87 @@ use crate::{event, failure, validate_command, Environment, Result, INTERRUPTED};
 #[cfg(unix)]
 use process_wrap::std::{ChildWrapper, CommandWrap};
 use serde_json::json;
+use std::{
+    error::Error,
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 #[cfg(unix)]
 use std::{
     io::Read,
-    path::Path,
     process::{Command, Stdio},
     sync::mpsc,
     thread,
 };
-use std::{
-    path::PathBuf,
-    sync::atomic::Ordering,
-    time::{Duration, Instant},
-};
+
+/// A program given with a path separator is not looked up on `PATH`.
+fn has_path_separator(program: &str) -> bool {
+    program.contains('/') || (cfg!(windows) && program.contains('\\'))
+}
+
+/// Whether a bare program name resolves to a file in some `PATH` entry of the
+/// job environment. A name that resolves but still cannot start (for example a
+/// script whose `#!` interpreter is missing) is not absent from `PATH`.
+fn resolves_on_path(program: &str, environment: &Environment) -> bool {
+    let Some(path) = crate::value(environment, "PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        #[allow(unused_mut)]
+        let mut found = dir.join(program).is_file();
+        #[cfg(windows)]
+        if !found {
+            let pathext = crate::value(environment, "PATHEXT")
+                .unwrap_or_else(|| "COM;EXE;BAT;CMD".to_owned());
+            found = pathext
+                .split(';')
+                .any(|extension| dir.join(format!("{program}.{extension}")).is_file());
+        }
+        found
+    })
+}
+
+/// Map only a spawn's own `NotFound` error: a bare name missing from the job
+/// `PATH` names its `[runtime] tools` remedy, a program given with a path says
+/// it does not exist or cannot be executed, and a program that does resolve
+/// but cannot start is not reported as absent. Errors from before or after
+/// the spawn (a missing working directory, an input file) keep their own
+/// wording and never reach this mapping.
+pub(crate) fn spawn_error(
+    program: &str,
+    environment: &Environment,
+    root: &Path,
+    error: std::io::Error,
+) -> Box<dyn Error + Send + Sync> {
+    if error.kind() != std::io::ErrorKind::NotFound {
+        return Box::new(error);
+    }
+    // A spawn also reports NotFound when the working directory is missing:
+    // which of the two failed is not observable from the error, so neither
+    // claim is made and the original error stands.
+    if !root.is_dir() {
+        return Box::new(error);
+    }
+    if has_path_separator(program) {
+        let candidate = Path::new(program);
+        let candidate = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            root.join(candidate)
+        };
+        if candidate.is_file() {
+            return failure(format!("`{program}` cannot be executed"));
+        }
+        return failure(format!("`{program}` does not exist or cannot be executed"));
+    }
+    if resolves_on_path(program, environment) {
+        return failure(format!("`{program}` is on PATH but cannot be executed"));
+    }
+    failure(format!(
+        "`{program}` is not on PATH; on a runner it comes from the repository's [runtime] tools (add \"{program}\")"
+    ))
+}
 
 pub struct Runner {
     pub root: PathBuf,
@@ -98,6 +166,10 @@ impl Runner {
         if INTERRUPTED.load(Ordering::SeqCst) || Instant::now() >= self.deadline {
             return Err(failure("Check interrupted or total deadline exceeded"));
         }
+        self.run_command(argv, capture)
+    }
+
+    fn run_command(&self, argv: &[String], capture: bool) -> Result<String> {
         #[cfg(all(windows, feature = "windows-experimental"))]
         {
             crate::windows::run(self, argv, capture)
@@ -184,7 +256,11 @@ impl Runner {
         let mut command = CommandWrap::from(command);
         #[cfg(unix)]
         command.wrap(process_wrap::std::ProcessGroup::leader());
-        let mut child = OwnedChild(command.spawn()?);
+        let mut child = OwnedChild(
+            command
+                .spawn()
+                .map_err(|error| spawn_error(&argv[0], &self.environment, &self.root, error))?,
+        );
         let reader = if capture {
             let stdout = child
                 .0
@@ -312,5 +388,100 @@ mod tests {
                 .unwrap(),
             "probe-line"
         );
+    }
+
+    #[cfg(unix)]
+    fn runner_with_path(root: &Path, path: &Path) -> Runner {
+        let mut environment = Environment::new();
+        crate::set(&mut environment, "PATH", path.as_os_str());
+        Runner::new(root.to_owned(), environment, Duration::from_secs(5)).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_bare_program_names_the_path_remedy() {
+        let directory = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let runner = runner_with_path(directory.path(), empty.path());
+        let error = runner
+            .run(&["ccid-no-such-program".to_owned()], false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "`ccid-no-such-program` is not on PATH; on a runner it comes from the repository's [runtime] tools (add \"ccid-no-such-program\")"
+            ),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_path_program_names_the_path_not_the_remedy() {
+        let directory = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let runner = runner_with_path(directory.path(), empty.path());
+        let missing = directory.path().join("no-such-program");
+        let error = runner
+            .run(&[missing.to_string_lossy().into_owned()], false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("does not exist or cannot be executed"),
+            "{error}"
+        );
+        assert!(!error.contains("is not on PATH"), "{error}");
+        assert!(!error.contains("[runtime]"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_found_but_unstartable_is_not_reported_absent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let script = tools.path().join("ccid-broken-interpreter");
+        std::fs::write(&script, "#!/ccid/no/such/interpreter\necho hi\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runner = runner_with_path(directory.path(), tools.path());
+        let error = runner
+            .run(&["ccid-broken-interpreter".to_owned()], false)
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("is not on PATH"), "{error}");
+        assert!(error.contains("cannot be executed"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_working_directory_is_not_reported_as_a_missing_program() {
+        let directory = tempfile::tempdir().unwrap();
+        let runner = Runner::new(
+            directory.path().join("no-such-root"),
+            Environment::new(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let error = runner
+            .run(&["true".to_owned()], false)
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("is not on PATH"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_input_file_is_not_reported_as_a_missing_program() {
+        let directory = tempfile::tempdir().unwrap();
+        let runner = runner_with_path(directory.path(), directory.path());
+        let error = runner
+            .run_bytes_with_input_file(
+                &["true".to_owned()],
+                &directory.path().join("no-such-input"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("is not on PATH"), "{error}");
     }
 }

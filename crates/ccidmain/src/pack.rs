@@ -277,6 +277,22 @@ fn argv(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| (*w).to_owned()).collect()
 }
 
+/// The `uv build` of a PyPI package. `--require-hashes` (not `--require-build-hashes`) is the flag both the
+/// uv a runner provisions (0.12) and later versions read; the build constraints must still carry hashes.
+fn uv_build_argv(out_dir: &str) -> Vec<String> {
+    argv(&[
+        "uv",
+        "build",
+        "--no-config",
+        "--build-constraints",
+        BUILD_CONSTRAINTS,
+        "--require-hashes",
+        "--out-dir",
+        out_dir,
+        ".",
+    ])
+}
+
 /// The environment's value for `<prefix>_RELEASE_<suffix>`: `CIDR_RELEASE_DIR` wins over
 /// `CCID_RELEASE_DIR` (cidr sets the first, the old flow the second).
 fn release_value(environment: &crate::Environment, suffix: &str) -> Option<String> {
@@ -466,20 +482,7 @@ pub(crate) fn run(check: &Check, runner: &Runner) -> Result<()> {
                     environment.clone(),
                     runner.deadline,
                 )?;
-                pypi.run(
-                    &argv(&[
-                        "uv",
-                        "build",
-                        "--no-config",
-                        "--build-constraints",
-                        BUILD_CONSTRAINTS,
-                        "--require-build-hashes",
-                        "--out-dir",
-                        &made_arg,
-                        ".",
-                    ]),
-                    false,
-                )?;
+                pypi.run(&uv_build_argv(&made_arg), false)?;
                 exact_files(&made, &expected(package), "uv build")?;
             }
         }
@@ -667,6 +670,30 @@ mod tests {
         );
         let short = tree(&[("d-1.0.0.tar.gz", "")]);
         assert!(exact_files(short.path(), &wanted, "uv build").is_err());
+    }
+
+    #[test]
+    fn the_uv_build_requires_hashes_with_the_flag_both_uv_versions_read() {
+        let built = uv_build_argv("/made");
+        assert!(built.contains(&"--require-hashes".to_owned()), "{built:?}");
+        assert!(
+            !built.contains(&"--require-build-hashes".to_owned()),
+            "{built:?}"
+        );
+        assert_eq!(
+            built,
+            argv(&[
+                "uv",
+                "build",
+                "--no-config",
+                "--build-constraints",
+                BUILD_CONSTRAINTS,
+                "--require-hashes",
+                "--out-dir",
+                "/made",
+                ".",
+            ])
+        );
     }
 
     #[test]
