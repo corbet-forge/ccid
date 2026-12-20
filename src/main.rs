@@ -546,6 +546,7 @@ fn main() -> ExitCode {
                 println!("{name}");
             }
             println!("{}", ccid::render::STAMP_CAPABILITY);
+            println!("{}", ccid::job_run::LOCAL_SIBLING_CREDENTIAL_CAPABILITY);
             Ok(())
         }
         Action::DevProfile => {

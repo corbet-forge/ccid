@@ -507,15 +507,49 @@ pub fn fetch_push_range(
     fetch_depth(dir, want, token, pace, "2147483647")
 }
 
+/// The line `ccid capabilities` prints when a `--local` run stages siblings through git's credential helper and never puts the
+/// secret on a command line: a caller that hands a `--local` run a read credential (runner-suite) asks first.
+pub const LOCAL_SIBLING_CREDENTIAL_CAPABILITY: &str = "local-sibling-credential-helper";
+
+/// The `-c` arguments that authenticate one fetch. A job token goes in as a request header (the runner's way). An EMPTY token (a
+/// `--local` run, see [`local_read_credential`]) puts no secret into the command line or into the `GIT_CONFIG_PARAMETERS` that git
+/// hands to its own child processes: git asks its configured credential helper, or, when `CCID_FORGE_TOKEN` is set, a helper that
+/// reads that variable from the environment (the argument holds the variable's name, never its value).
+fn fetch_auth_args(token: &str) -> Vec<String> {
+    let env_token = std::env::var("CCID_FORGE_TOKEN").unwrap_or_default();
+    fetch_auth_args_for(token, !env_token.is_empty())
+}
+
+fn fetch_auth_args_for(token: &str, env_token_set: bool) -> Vec<String> {
+    if !token.is_empty() {
+        return vec![
+            "-c".into(),
+            format!("http.extraHeader=Authorization: token {token}"),
+        ];
+    }
+    if env_token_set {
+        return vec![
+            "-c".into(),
+            "credential.helper=".into(),
+            "-c".into(),
+            "credential.helper=!f() { echo username=x-access-token; echo \"password=$CCID_FORGE_TOKEN\"; }; f".into(),
+        ];
+    }
+    Vec::new()
+}
+
 /// `fetch` with a chosen depth: `1` for the checkout, `2147483647` (git's "everything", it also converts a shallow copy
 /// into a complete one) for a check that declares `history = true`. Same routing: the near copy once, then the forge once.
 pub fn fetch_depth(dir: &Path, want: &str, token: &str, pace: &Pace, depth: &str) -> Result<()> {
-    let header = format!("http.extraHeader=Authorization: token {token}");
+    let auth = fetch_auth_args(token);
     let attempt = |forge_itself: bool| {
         let mut command = git(pace, dir);
-        command.args([
-            "-c", &header, "fetch", "--quiet", "--depth", depth, "origin", want,
-        ]);
+        command.args(&auth);
+        command.args(["fetch", "--quiet", "--depth", depth, "origin", want]);
+        if token.is_empty() {
+            // A `--local` fetch never prompts: the credential comes from the configured helper or it fails.
+            command.env("GIT_TERMINAL_PROMPT", "0");
+        }
         if forge_itself {
             command
                 .env("GIT_CONFIG_SYSTEM", "/dev/null")
@@ -1475,16 +1509,14 @@ fn prepare_job_fetch_keys(plan: &jobs::Plan) -> Result<Option<String>> {
     })
 }
 
-/// The read credential for staging siblings in a `--local` run: `CCID_FORGE_TOKEN` when set, else what `git credential fill`
-/// answers for the forge host without prompting (the helper the workstation already uses for it).
+/// Whether a `--local` run holds a read credential for staging siblings: `CCID_FORGE_TOKEN` when set, else what `git credential fill`
+/// answers for the forge host without prompting (the helper the workstation already uses for it). Only the fact is returned: the
+/// secret is dropped here and never copied into a command line (see [`fetch_auth_args`]); the sibling fetches ask the same helper.
 #[cfg(unix)]
-fn local_read_token(server_url: &str, pace: &Pace) -> Result<String> {
+fn local_read_credential(server_url: &str, pace: &Pace) -> Result<()> {
     use std::io::Write;
-    if let Some(token) = std::env::var("CCID_FORGE_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty())
-    {
-        return Ok(token);
+    if std::env::var("CCID_FORGE_TOKEN").is_ok_and(|t| !t.is_empty()) {
+        return Ok(());
     }
     let (scheme, rest) = server_url
         .split_once("://")
@@ -1504,13 +1536,15 @@ fn local_read_token(server_url: &str, pace: &Pace) -> Result<String> {
     let output = child
         .wait_with_output()
         .map_err(|error| failure(format!("git credential fill: {error}")))?;
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .find_map(|line| line.strip_prefix("password=").map(str::to_owned))
-        .filter(|token| !token.is_empty())
-        .ok_or_else(|| {
-            failure("--local cannot stage sibling repositories: no read credential (set CCID_FORGE_TOKEN, or let the git credential helper answer for the forge host)")
-        })
+    let answered = String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        line.strip_prefix("password=")
+            .is_some_and(|p| !p.is_empty())
+    });
+    if answered {
+        Ok(())
+    } else {
+        Err(failure("--local cannot stage sibling repositories: no read credential (set CCID_FORGE_TOKEN, or let the git credential helper answer for the forge host)"))
+    }
 }
 
 /// Run the whole job: claim, fetch, check the adapters, exec the declared command. Does not return on success of the exec.
@@ -1740,7 +1774,9 @@ pub fn run(options: &Options, pace: &Pace) -> Result<ExitCode> {
         let staged = if plan.siblings.is_empty() {
             None
         } else {
-            Some((local_read_token(&options.server_url, pace)?, source.clone()))
+            local_read_credential(&options.server_url, pace)?;
+            // The empty token: the sibling fetches authenticate through git's credential helper, not a header with the secret.
+            Some((String::new(), source.clone()))
         };
         let fetch_command = prepare_job_fetch_keys(&plan)?;
         return execute_job(
@@ -2546,6 +2582,62 @@ mod tests {
         );
         assert!(!fetches[0].starts_with("/dev/null|"), "{fetches:?}");
         assert!(fetches[1].starts_with("/dev/null|0|"), "{fetches:?}");
+    }
+
+    /// A `--local` run stages siblings with an empty token: no argument of any git process carries a secret or an Authorization header,
+    /// with or without `CCID_FORGE_TOKEN` (the helper it then names reads the variable; the argument holds the name only).
+    #[test]
+    fn an_empty_token_puts_no_secret_into_the_fetch_arguments() {
+        assert!(fetch_auth_args_for("", false).is_empty());
+        let with_env = fetch_auth_args_for("", true).join(" ");
+        assert!(with_env.contains("$CCID_FORGE_TOKEN"), "{with_env}");
+        assert!(!with_env.contains("extraHeader"), "{with_env}");
+        // a job token on a runner stays the header it always was
+        assert_eq!(
+            fetch_auth_args_for("tok", false),
+            ["-c", "http.extraHeader=Authorization: token tok"]
+        );
+    }
+
+    /// The whole sibling staging with an empty token, a recording git: every process it starts has no `extraHeader`, no `Authorization`
+    /// and no `-c` secret in its arguments, and the fetch never prompts.
+    #[cfg(unix)]
+    #[test]
+    fn staging_siblings_with_an_empty_token_starts_no_git_with_a_secret_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let log = dir.path().join("log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s|%s\\n' \"$GIT_TERMINAL_PROMPT\" \"$*\" >> {}\n\
+             case \"$*\" in *rev-parse*) echo 0123456789012345678901234567890123456789;; esac\nexit 0\n",
+            log.display()
+        );
+        write_stub(&bin.join("git"), &script);
+        let work = dir.path().join("checkout");
+        fs::create_dir_all(&work).unwrap();
+        let mut pace = quick();
+        pace.git = bin.join("git").into();
+        let options = Options {
+            job: "verify".into(),
+            repository: "o/r".into(),
+            sha: "0".repeat(40),
+            server_url: "https://forge.example".into(),
+            owner: "o".into(),
+            local: Some(work.clone()),
+        };
+        let siblings = BTreeMap::from([("other".to_owned(), "main".to_owned())]);
+        let (root, _) = stage_siblings(&work, &siblings, &options, "", &pace).unwrap();
+        assert!(root.ends_with("checkout.siblings"));
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("fetch"), "{calls}");
+        for line in calls.lines() {
+            assert!(!line.contains("extraHeader"), "{line}");
+            assert!(!line.contains("Authorization"), "{line}");
+            if line.contains("fetch") {
+                assert!(line.starts_with("0|"), "a fetch must not prompt: {line}");
+            }
+        }
     }
 
     /// A copy that has the commit is the only place asked.
