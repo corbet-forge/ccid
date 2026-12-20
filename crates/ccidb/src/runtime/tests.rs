@@ -365,6 +365,42 @@ fn a_toolchain_file_yields_its_release_records_provision_or_itself() {
     assert!(toolchain_provision(&serde_json::json!({"cargo": 1})).is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_recorded_tool_name_must_be_a_plain_name() {
+    use super::setup::{plain_tool_name, provision_toolchain};
+    // Accepted: a plain name.
+    assert!(plain_tool_name("rustc"));
+    assert!(plain_tool_name("cargo-llvm-cov"));
+    assert!(plain_tool_name("python3.12"));
+    // Refused: empty, dots alone, and anything outside [A-Za-z0-9._-].
+    for bad in ["../x", "..", ".", "", "a/b", "a b", "a:b", "/abs", "a\\b"] {
+        assert!(!plain_tool_name(bad), "{bad:?}");
+    }
+    // "../x" from a release record is refused by name before anything is created.
+    let into = tempfile::tempdir().unwrap();
+    let mut entries = std::collections::BTreeMap::new();
+    entries.insert("../x".to_owned(), "nix:/nix/store/abc-python3".to_owned());
+    let error = provision_toolchain(
+        &entries,
+        &crate::Environment::new(),
+        "https://forge.example/o/r",
+        into.path(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("../x"), "{error}");
+    assert!(
+        !into.path().join("toolchain").exists(),
+        "nothing may be created for a refused tool name"
+    );
+    // "rustc" is accepted as a name (its source still parses).
+    assert_eq!(
+        parse_tool_source("rustc", "rustup:1.98.0").unwrap(),
+        ToolSource::Rustup("1.98.0".into())
+    );
+}
+
 #[test]
 fn the_tools_a_wasm_and_browser_job_needs_are_declarable_attributes() {
     // python3, node, a browser and its driver are plain nixpkgs attributes of the pin (python3 3.14, nodejs_24, chromium and

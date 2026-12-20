@@ -710,6 +710,31 @@ mod setup {
         Ok(record.paths)
     }
 
+    /// Whether a recorded tool name is a plain name: non-empty, `[A-Za-z0-9._-]+` only, and
+    /// neither `"."` nor `".."`. A tool name goes into the garbage-collector root file name
+    /// (`roots.join(format!("{tool}-{..}"))`), so anything else (a slash, a parent reference,
+    /// whitespace) would name a file outside the roots directory or no plain file at all.
+    pub fn plain_tool_name(tool: &str) -> bool {
+        !tool.is_empty()
+            && tool != "."
+            && tool != ".."
+            && tool
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    }
+
+    /// Refuse a recorded tool name that is not a plain name, naming the tool, before anything
+    /// is created from it.
+    fn checked_tool_name(tool: &str) -> Result<()> {
+        if plain_tool_name(tool) {
+            Ok(())
+        } else {
+            Err(failure(format!(
+                "[toolchain provision] {tool:?} is not a plain tool name (non-empty [A-Za-z0-9._-]+, not \".\" or \"..\")"
+            )))
+        }
+    }
+
     /// Provide one `--toolchain` entry's nix store path: realise it with `nix-store --realise`
     /// (the way the `[runtime]` tools are realised) and leave a garbage-collector root below
     /// `<into>/toolchain/` so the path outlives the prep step. A path outside the store
@@ -721,6 +746,7 @@ mod setup {
         into: &Path,
         store: &Path,
     ) -> Result<PathBuf> {
+        checked_tool_name(tool)?;
         if path.parent() != Some(store)
             || !matches!(
                 path.components().next_back(),
@@ -803,6 +829,7 @@ mod setup {
         // Parse and check every entry before anything is installed or realised.
         let mut parsed: Vec<(String, ToolSource)> = Vec::new();
         for (tool, source) in entries {
+            checked_tool_name(tool)?;
             parsed.push((tool.clone(), parse_tool_source(tool, source)?));
         }
         let store = get(environment, "NIX_STORE_DIR")
