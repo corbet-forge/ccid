@@ -28,8 +28,9 @@
 //! - it prints no tool versions (a check keys its tools through `cache_tools`; a missing tool
 //!   fails its check) and guards no check selection (the job's declared checks are the selection).
 //!
-//! The locks outlive `exec`: their descriptors are inherited by the job command and everything it
-//! starts, as with the script, and the kernel drops them when the last holder exits.
+//! The locks are close-on-exec and are held by this process, which supervises the job command
+//! until it exits; the job command and everything it starts do not inherit the lock descriptors,
+//! and the kernel drops the locks when this process exits.
 //!
 //! Concurrent jobs of one repository share its state. The script held the state lock exclusive for
 //! the whole job because it linked the checkout's `.moon/cache` into `<state>/moon-cache` (moon has
@@ -263,23 +264,15 @@ mod setup {
     const POLL: Duration = Duration::from_millis(100);
 
     /// The job's runtime, set up: the variables to add to the job command and the locks it
-    /// must hold until it exits.
+    /// must hold until it exits. The lock fields are never read: holding them open is the
+    /// lock, and dropping them releases it.
     #[derive(Debug)]
     pub struct Prepared {
         pub environment: BTreeMap<String, String>,
+        #[allow(dead_code)]
         state_lock: File,
+        #[allow(dead_code)]
         toolchain_lock: Option<toolchain::Held>,
-    }
-
-    impl Prepared {
-        /// Let both locks outlive `exec` (close-on-exec cleared, no descriptor adoption).
-        pub fn keep_across_exec(&self) -> Result<()> {
-            rustix::io::fcntl_setfd(&self.state_lock, rustix::io::FdFlags::empty())?;
-            if let Some(held) = &self.toolchain_lock {
-                held.keep_across_exec()?;
-            }
-            Ok(())
-        }
     }
 
     /// The outcome of [`prepare`]: ready, or an operational refusal the job reports with exit 1

@@ -138,8 +138,15 @@ After the source is staged and `render --check` passed, before the job command s
    the scripts exported for their receipts. A plain source export gets none.
 9. **The command.** `ccid check --repo . --check <each declared check>`, inside the rendered
    check-shell when the repository has one, with the job's stderr joined to its stdout (the scripts'
-   `exec 2>&1`). The process is replaced (`exec`); both locks stay held by the job command and
-   whatever it starts, until the last of them exits, exactly as with the script.
+   `exec 2>&1`). The command runs in the supervisor's process group, not its own: a runner that
+   cancels a job step kills the step's process group, and the command must die with that kill —
+   as it did when `job-run` `exec`'d it — rather than survive as an orphan after `job-run` is
+   gone and its (close-on-exec) lock descriptors are closed. `job-run` stays as the command's
+   supervisor, forwards `SIGINT`/`SIGTERM`/`SIGHUP` to the command's pid only (and `SIGKILL`
+   after the 10 s grace), and does not itself exit on those signals before the command is gone:
+   both locks stay held by `job-run` until the command exits, exactly as with the script, and a
+   non-zero exit is named on stderr (`ccid job-run: the command of job <job> exited with code <n>`)
+   instead of ending the log silently.
 
 ## One command outside a job: `ccid runtime-run`
 

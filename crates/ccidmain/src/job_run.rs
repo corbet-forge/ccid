@@ -5,8 +5,8 @@
 //! ccid release, not one push per repository:
 //!
 //! 1. optionally claim a stable source directory (`CCID_SOURCE_ROOT`, slots per repository and job, claimed by a lock
-//!    directory that holds the pid and start time of this process; the process becomes the check by `exec`, so the pid
-//!    lives as long as the job and no file descriptor is inherited by daemons),
+//!    directory that holds the pid and start time of this process; this process supervises the job command and
+//!    exits with its status, so the pid lives as long as the job),
 //! 2. fetch the exact commit (once through the runner's own routing, which may send it to a local copy; if that does not have it,
 //!    once from the forge itself), Git LFS
 //!    content through a credential helper, sibling repositories read-only,
@@ -1278,7 +1278,7 @@ fn run_runtime_command(
     let prepared = match prepare_runtime(&runtime, &provisioned, &repository_url, exe, git)? {
         crate::runtime::Setup::Ready(prepared) => prepared,
         crate::runtime::Setup::Refused(message) => {
-            eprintln!("ccid runtime-run: {message}");
+            eprintln!("ccid runtime-run: [runtime] setup refused with exit code 1: {message}");
             return Ok(ExitCode::from(1));
         }
     };
@@ -1566,6 +1566,81 @@ fn exit_byte(code: i32) -> u8 {
     u8::try_from(code).unwrap_or(1)
 }
 
+/// How a supervised job command ended, as [`folded_exit`] names it: the exit code, or the signal that killed it.
+fn command_end(status: &std::process::ExitStatus) -> CommandEnd {
+    match status.code() {
+        Some(code) => CommandEnd::Code(code),
+        #[cfg(unix)]
+        None => std::os::unix::process::ExitStatusExt::signal(status)
+            .map_or(CommandEnd::Code(1), CommandEnd::Signal),
+        #[cfg(not(unix))]
+        None => CommandEnd::Code(1),
+    }
+}
+
+/// The naming line for a supervised job command that failed: the job, and the code (or signal) it ended with.
+/// `None` on success, so a passing command prints nothing extra.
+fn command_failure_line(job: &str, end: CommandEnd) -> Option<String> {
+    match end {
+        CommandEnd::Code(0) => None,
+        CommandEnd::Code(code) => Some(format!(
+            "ccid job-run: the command of job {job} exited with code {code}"
+        )),
+        CommandEnd::Signal(signal) => Some(format!(
+            "ccid job-run: the command of job {job} was killed by signal {signal}"
+        )),
+    }
+}
+
+/// Run `command` in this process's own process group and wait for it, forwarding `SIGINT`,
+/// `SIGTERM` and `SIGHUP` to the command's pid only: a runner that kills the job step's
+/// process group reaches the command and this supervisor alike, as it reached the `exec`'d
+/// process before, so the command is never orphaned holding nothing. The handler keeps this
+/// process alive on those signals until the command is gone, so the locks the caller holds
+/// stay held until it exits. Returns the command's end. A spawn failure is the caller's to name.
+#[cfg(unix)]
+fn supervise(command: &mut Command) -> std::io::Result<CommandEnd> {
+    use std::sync::atomic::Ordering;
+    // A handler this process does not already have: `ccid check`'s cancellation handler sets
+    // `INTERRUPTED`; registering again would only replace it, and replacing it with the same
+    // store keeps the meaning. A failure to register must not fail the job before it starts.
+    let _ = ctrlc::set_handler(|| {
+        crate::INTERRUPTED.store(true, Ordering::SeqCst);
+    });
+    let mut child = command.spawn()?;
+    let pid = rustix::process::Pid::from_raw(child.id() as i32);
+    loop {
+        if crate::INTERRUPTED.load(Ordering::SeqCst) {
+            if let Some(pid) = pid {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+            }
+            // One forward is enough: the command ends, and this loop reaps it below.
+            crate::INTERRUPTED.store(false, Ordering::SeqCst);
+            // Give the command a moment, then force it: a command that ignores SIGTERM must not
+            // hold the locks until the runner's own timeout.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match child.try_wait()? {
+                    Some(status) => return Ok(command_end(&status)),
+                    None if Instant::now() < deadline => sleep(Duration::from_millis(20)),
+                    None => {
+                        if let Some(pid) = pid {
+                            let _ =
+                                rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                        }
+                        let status = child.wait()?;
+                        return Ok(command_end(&status));
+                    }
+                }
+            }
+        }
+        match child.try_wait()? {
+            Some(status) => return Ok(command_end(&status)),
+            None => sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
 pub fn run(options: &Options, pace: &Pace) -> Result<ExitCode> {
     // R10/R11: the CI of a contributed project never runs on our compute, from a forge event or from a source export.
     crate::contributed::refuse_repository("job-run", &options.server_url, &options.repository)?;
@@ -1732,7 +1807,6 @@ fn execute_job(
     fetch_command: Option<String>,
     pace: &Pace,
 ) -> Result<ExitCode> {
-    use std::os::unix::process::CommandExt;
     let manifest = Path::new(".ci/ccid.toml");
     let mut extra = command_environment(&plan, options, exe);
     // Fleet data rides on the release channel the shim fetched; only `fleet = true` checks need
@@ -1862,13 +1936,12 @@ fn execute_job(
     for key in stripped_profile_variables(&plan.environment) {
         command.env_remove(key);
     }
-    if let Some(prepared) = &runtime {
+    if runtime.is_some() {
         // One ordered log, as the job scripts' `exec 2>&1` gave.
         use std::os::fd::AsFd;
         command.stderr(std::process::Stdio::from(
             io::stdout().as_fd().try_clone_to_owned()?,
         ));
-        prepared.keep_across_exec()?;
     }
     if let Some(mode) = plan.fold_portable_paths.as_deref() {
         // The standard `portable-paths` check runs INSIDE this job, after its own command (one checkout, one slot): the command is not exec'd but run to its end, then the check, in this binary.
@@ -1884,10 +1957,6 @@ fn execute_job(
                 None => CommandEnd::Code(1),
             },
             Err(error) => {
-                eprintln!(
-                    "ccid job-run: cannot start the command of job {}: {error}",
-                    options.job
-                );
                 drop(runtime);
                 return Err(failure(format!(
                     "ccid job-run: cannot start the command of job {}: {error}",
@@ -1910,13 +1979,42 @@ fn execute_job(
         }
         return Ok(ExitCode::from(exit_byte(code)));
     }
-    let error = command.exec();
-    // Still here: the locks go with this process.
-    drop(runtime);
-    Err(failure(format!(
-        "ccid job-run: cannot start the command of job {}: {error}",
-        options.job
-    )))
+    // The command runs supervised, not exec'd: `exec` would replace this process, and its
+    // non-zero exit would then be the last line of the log with nothing naming the job — the
+    // folded path above names it, and so does this one. The locks (`runtime`) are held by this
+    // process until the command exits, and released when it drops.
+    #[cfg(unix)]
+    {
+        match supervise(&mut command) {
+            Ok(end) => {
+                if let Some(line) = command_failure_line(&options.job, end) {
+                    eprintln!("{line}");
+                }
+                let code = match end {
+                    CommandEnd::Code(code) => code,
+                    CommandEnd::Signal(signal) => 128 + signal,
+                };
+                drop(runtime);
+                Ok(ExitCode::from(exit_byte(code)))
+            }
+            Err(error) => {
+                drop(runtime);
+                Err(failure(format!(
+                    "ccid job-run: cannot start the command of job {}: {error}",
+                    options.job
+                )))
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let error = command.exec();
+        drop(runtime);
+        Err(failure(format!(
+            "ccid job-run: cannot start the command of job {}: {error}",
+            options.job
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -2926,6 +3024,19 @@ mod tests {
                 "every non-zero code comes with a reason: {command:?} in {mode} mode"
             );
         }
+    }
+
+    #[test]
+    fn a_supervised_command_failure_line_names_the_job_and_its_end() {
+        assert_eq!(command_failure_line("verify", CommandEnd::Code(0)), None);
+        assert_eq!(
+            command_failure_line("verify", CommandEnd::Code(7)).as_deref(),
+            Some("ccid job-run: the command of job verify exited with code 7")
+        );
+        assert_eq!(
+            command_failure_line("verify", CommandEnd::Signal(15)).as_deref(),
+            Some("ccid job-run: the command of job verify was killed by signal 15")
+        );
     }
 
     #[test]

@@ -34,10 +34,13 @@ base64 = "0.23"
 url = "2"
 tempfile = "3"
 
+# The tests set a handler on every target (the Windows cross-compile gate builds them too); the job supervisor uses
+# it on unix only.
 [dev-dependencies]
 ctrlc = { version = "3.5", features = ["termination"] }
 
 [target.'cfg(unix)'.dependencies]
+ctrlc = { version = "3.5", features = ["termination"] }
 rustix = { version = "1.1.4", features = ["fs", "process"] }
 
 [lints.rust]

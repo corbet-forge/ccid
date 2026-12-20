@@ -1,7 +1,10 @@
 #![cfg(unix)]
 use crate::Command;
 use serde_json::json;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn git(repo: &Path, args: &[&str]) -> String {
     let result = Command::new("git")
@@ -661,5 +664,448 @@ fn job_run_without_a_startable_command_names_the_job() {
     assert!(
         stderr.contains("cannot start the command of job verify"),
         "the job and step are named: {stderr}"
+    );
+    // Named once, by main's `ccid: {error}` line alone: the job also printed it before
+    // returning the error, which doubled the line (the folded spawn failure did the same).
+    assert_eq!(
+        stderr
+            .matches("cannot start the command of job verify")
+            .count(),
+        1,
+        "the cannot-start line is printed once: {stderr}"
+    );
+}
+
+/// A job with a command of its own (not the declared checks, and no folded check in play)
+/// that fails: `job-run` names the job and the command's exit code on stderr, and the exit
+/// code is the command's. Before the supervision fix this path `exec`'d the command, so the
+/// command's own output was the last thing in the log and nothing named the job — the twin
+/// of the folded path, which has named it since the fold fix.
+#[test]
+fn a_failing_job_command_is_named_with_its_exit_code() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".ci")).unwrap();
+    fs::write(
+        repo.join(".ci/ccid.toml"),
+        "schema = 1\nproject = 'fixture'\n[render]\nrender_schema = 2\n\
+         [checks.test]\nkind = 'commands'\ncommands = [['true']]\n\
+         [checks.portable-paths]\nkind = 'commands'\ncommands = [['true']]\n\
+         [jobs.verify]\nscheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\n\
+         command = ['sh', '-c', 'echo own-tail-line; echo own-detail >&2; exit 7']\n",
+    )
+    .unwrap();
+    crate::render_with_fixture(&repo, Path::new(".ci/ccid.toml"), false).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ccid"))
+        .current_dir(&repo)
+        .args(["job-run", "--local", "--source"])
+        .arg(&repo)
+        .args([
+            "--sha",
+            &"0".repeat(40),
+            "--job",
+            "verify",
+            "--repository",
+            "fixtures/repo",
+            "--server-url",
+            "https://forge.example",
+            "--owner",
+            "fixtures",
+        ])
+        .env("CCID_FORGE_TOKEN", "unused")
+        .env_remove("CCID_SANDBOX")
+        .env_remove("CCID_RESULT_CACHE")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("own-tail-line"), "stdout: {stdout}");
+    assert!(stderr.contains("own-detail"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("ccid job-run: the command of job verify exited with code 7"),
+        "the job and its exit code are named after the command's own output: {stderr}"
+    );
+}
+
+/// A job whose declared checks fail in enforce-mode portable-paths: the report is followed by
+/// the naming line, `ccid: check portable-paths failed: ... exit status: 1`, and the exit is
+/// non-zero. This is the reported ending (a report, then `exit status 1`, with no word in
+/// between) as the declared-checks route runs it today.
+#[test]
+fn a_failing_enforce_portable_paths_check_is_named_after_its_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".ci")).unwrap();
+    fs::write(
+        repo.join(".ci/ccid.toml"),
+        "schema = 1\nproject = 'fixture'\n[render]\nrender_schema = 2\n\
+         [checks.probe]\nkind = 'commands'\ncommands = [['true']]\n\
+         [jobs.verify]\nscheduler = 'forgejo'\nchecks = ['probe']\nworkflow = 'ci'\n\
+         command = ['ccid:run-declared-checks']\n\
+         [portable_paths]\nmode = 'enforce'\n",
+    )
+    .unwrap();
+    fs::write(repo.join("bad name.txt"), "hello\n").unwrap();
+    crate::render_with_fixture(&repo, Path::new(".ci/ccid.toml"), false).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["add", "-A"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    );
+    let sha = git(&repo, &["rev-parse", "HEAD"]);
+    let output = Command::new(env!("CARGO_BIN_EXE_ccid"))
+        .current_dir(&repo)
+        .args(["job-run", "--local", "--source"])
+        .arg(&repo)
+        .args([
+            "--sha",
+            &sha,
+            "--job",
+            "verify",
+            "--repository",
+            "fixtures/repo",
+            "--server-url",
+            "https://forge.example",
+            "--owner",
+            "fixtures",
+        ])
+        .env("CCID_FORGE_TOKEN", "unused")
+        .env_remove("CCID_SANDBOX")
+        .env_remove("CCID_RESULT_CACHE")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("portable-paths:") && stdout.contains("violation(s)"),
+        "the report stands: {stdout}"
+    );
+    assert!(
+        stderr.contains("check portable-paths failed") && stderr.contains("exit status: 1"),
+        "the failing check and its exit code follow the report: {stderr}"
+    );
+}
+
+/// The directory holding `name` on this process's `PATH`, as an absolute path to the program:
+/// the tests below set `PATH` explicitly to the directories of the tools they need instead of
+/// assuming coreutils live in `/usr/bin` or `/bin`.
+fn supervised_tool(name: &str) -> PathBuf {
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("{name} is not on PATH; the supervised-job tests need it");
+}
+
+/// `PATH` made of exactly the directories of `sh`, `sleep`, `kill` and `git` as found on
+/// this process's `PATH`, deduplicated. `git` is for `job-run` itself: on a runner every package
+/// has its own directory, so the first three alone leave it out (the job then never starts).
+/// No external process-group program is needed any more: the supervisor child is put in its
+/// own process group with `process_group(0)` at spawn (see [`spawn_supervised_job`]), which
+/// exists on every unix, unlike a `setsid` program macOS does not ship.
+fn supervised_tool_path() -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for name in ["sh", "sleep", "kill", "git"] {
+        let dir = supervised_tool(name)
+            .parent()
+            .expect("a tool on PATH has a parent directory")
+            .to_path_buf();
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    std::env::join_paths(dirs).unwrap()
+}
+
+/// A repository whose `verify` job runs `sh -c <body>` as its own command.
+fn supervised_job_repo(root: &Path, body: &str) -> PathBuf {
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".ci")).unwrap();
+    fs::write(
+        repo.join(".ci/ccid.toml"),
+        format!(
+            "schema = 1\nproject = 'fixture'\n[render]\nrender_schema = 2\n\
+         [checks.test]\nkind = 'commands'\ncommands = [['true']]\n\
+         [checks.portable-paths]\nkind = 'commands'\ncommands = [['true']]\n\
+         [jobs.verify]\nscheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\n\
+         command = ['sh', '-c', \"{body}\"]\n"
+        ),
+    )
+    .unwrap();
+    crate::render_with_fixture(&repo, Path::new(".ci/ccid.toml"), false).unwrap();
+    repo
+}
+
+/// `ccid job-run --local` for the repository, started on its own — in its own process group,
+/// so its pid is its process-group leader's, as a runner's job step is — with `PATH` set
+/// explicitly to the directories of the tools the job command needs. The process group comes
+/// from std (`process_group(0)`), not from a `setsid` program: macOS has none.
+fn spawn_supervised_job(repo: &Path) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+    command
+        .process_group(0)
+        .current_dir(repo)
+        .args(["job-run", "--local", "--source"])
+        .arg(repo)
+        .args([
+            "--sha",
+            &"0".repeat(40),
+            "--job",
+            "verify",
+            "--repository",
+            "fixtures/repo",
+            "--server-url",
+            "https://forge.example",
+            "--owner",
+            "fixtures",
+        ])
+        .env("CCID_FORGE_TOKEN", "unused")
+        .env("PATH", supervised_tool_path())
+        .env_remove("CCID_SANDBOX")
+        .env_remove("CCID_RESULT_CACHE")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// The bound every wait in the supervised-job tests runs against: above the supervisor's
+/// 10 s grace, so a correct run finishes well inside it, while a broken one fails at the
+/// bound instead of hanging a runner slot until the job timeout.
+const SUPERVISED_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Kill what a supervised-job test started — the `ccid` child, and by pid the job command if
+/// its pid is known — so a timeout leaves nothing running. Best effort: both may already be
+/// gone, and `supervised_kill` is only called for a pid just observed running.
+fn kill_supervised_job(ccid: &mut std::process::Child, command_pid: Option<i32>) {
+    if let Some(pid) = command_pid {
+        if pid_is_running(pid) {
+            supervised_kill("-KILL", &pid.to_string());
+        }
+    }
+    let _ = ccid.kill();
+    let _ = ccid.wait();
+}
+
+/// Wait for `ccid` to exit, polling `try_wait` against [`SUPERVISED_TEST_TIMEOUT`]. On the
+/// deadline, kill what the test started and fail naming what did not happen, instead of
+/// hanging: a mutation that drops the post-grace SIGKILL must fail here, not stall.
+fn wait_supervised_child(
+    ccid: &mut std::process::Child,
+    command_pid: Option<i32>,
+    what: &str,
+) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + SUPERVISED_TEST_TIMEOUT;
+    loop {
+        match ccid.try_wait().unwrap() {
+            Some(status) => return status,
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            None => {
+                kill_supervised_job(ccid, command_pid);
+                panic!(
+                    "timed out after {SUPERVISED_TEST_TIMEOUT:?} waiting for {what}: \
+                     the supervisor did not exit"
+                );
+            }
+        }
+    }
+}
+
+/// The pid a job command wrote to `file`, waiting for it to appear (bounded; on the deadline,
+/// kill the supervisor and any job command whose pid is known, then fail naming the file).
+fn wait_for_pid_file(ccid: &mut std::process::Child, file: &Path, command_pid: Option<i32>) -> i32 {
+    let deadline = std::time::Instant::now() + SUPERVISED_TEST_TIMEOUT;
+    loop {
+        if let Ok(text) = fs::read_to_string(file) {
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                return pid;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            kill_supervised_job(ccid, command_pid);
+            panic!(
+                "timed out after {SUPERVISED_TEST_TIMEOUT:?} waiting for the job command \
+                 to write its pid file {}",
+                file.display()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Wait until `pid` is gone (bounded), polling [`pid_is_running`]. On the deadline, kill the
+/// supervisor and the pid, then fail naming the process that did not disappear.
+fn wait_for_pid_gone(ccid: &mut std::process::Child, pid: i32, what: &str) {
+    let deadline = std::time::Instant::now() + SUPERVISED_TEST_TIMEOUT;
+    loop {
+        if !pid_is_running(pid) {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            kill_supervised_job(ccid, Some(pid));
+            panic!(
+                "timed out after {SUPERVISED_TEST_TIMEOUT:?} waiting for {what} \
+                 (pid {pid}) to disappear"
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Whether `pid` is still running (a zombie is dead: its parent has not reaped it yet).
+fn pid_is_running(pid: i32) -> bool {
+    let stat = format!("/proc/{pid}/stat");
+    match fs::read_to_string(&stat) {
+        Ok(text) => !text.contains(") Z "),
+        Err(_) => {
+            Path::new(&stat).exists()
+                || Command::new(supervised_tool("kill"))
+                    .args(["-0", &pid.to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success())
+        }
+    }
+}
+
+/// Send `signal` (e.g. `-TERM`, or `-KILL` for a process group) to `target` with the `kill`
+/// program found on this process's `PATH`.
+fn supervised_kill(signal: &str, target: &str) {
+    let status = Command::new(supervised_tool("kill"))
+        .args([signal, target])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "kill {signal} {target} failed");
+}
+
+/// A runner cancels a job step by killing its whole process group
+/// (`kill -KILL -<job-run pid>`): the job command, which runs in the supervisor's process
+/// group, must die with the group instead of surviving as an orphan no longer holding the
+/// runtime locks.
+#[test]
+fn killing_the_runners_process_group_kills_the_job_command() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let pidfile = root.join("cmd.pid");
+    let repo = supervised_job_repo(
+        &root,
+        &format!("echo $$ > {}; exec sleep 300", pidfile.display()),
+    );
+    let mut ccid = spawn_supervised_job(&repo);
+    let command_pid = wait_for_pid_file(&mut ccid, &pidfile, None);
+    let leader = ccid.id() as i32;
+    supervised_kill("-KILL", &format!("-{leader}"));
+    let _ = wait_supervised_child(
+        &mut ccid,
+        Some(command_pid),
+        "the supervisor to die with its process group",
+    );
+    wait_for_pid_gone(
+        &mut ccid,
+        command_pid,
+        "the job command after the kill of the runner's process group",
+    );
+}
+
+/// `SIGTERM` aimed at the supervisor alone is forwarded to the job command's pid (it dies by
+/// the signal), and the supervisor stays alive until the command is gone, exiting with the
+/// command's `128 + signal` status.
+#[test]
+fn sigterm_to_the_supervisor_is_forwarded_to_the_job_command() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let pidfile = root.join("cmd.pid");
+    let repo = supervised_job_repo(
+        &root,
+        &format!("echo $$ > {}; exec sleep 300", pidfile.display()),
+    );
+    let mut ccid = spawn_supervised_job(&repo);
+    let command_pid = wait_for_pid_file(&mut ccid, &pidfile, None);
+    let started = std::time::Instant::now();
+    supervised_kill("-TERM", &ccid.id().to_string());
+    let status = wait_supervised_child(
+        &mut ccid,
+        Some(command_pid),
+        "the supervisor to exit after forwarding SIGTERM",
+    );
+    assert_eq!(
+        status.code(),
+        Some(143),
+        "the supervisor exits with 128 + SIGTERM after forwarding it: {status:?} after {:?}",
+        started.elapsed()
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(9),
+        "the forwarded SIGTERM ends the command well inside the grace: {:?}",
+        started.elapsed()
+    );
+    wait_for_pid_gone(
+        &mut ccid,
+        command_pid,
+        "the job command after the forwarded SIGTERM",
+    );
+}
+
+/// A job command that ignores `SIGTERM` is given the grace period and then killed with
+/// `SIGKILL` to its pid, so it cannot hold the locks until the runner's own timeout.
+#[test]
+fn a_job_command_ignoring_sigterm_is_killed_after_the_grace() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let pidfile = root.join("cmd.pid");
+    let repo = supervised_job_repo(
+        &root,
+        &format!(
+            "trap '' TERM; echo $$ > {}; while true; do sleep 1; done",
+            pidfile.display()
+        ),
+    );
+    let mut ccid = spawn_supervised_job(&repo);
+    let command_pid = wait_for_pid_file(&mut ccid, &pidfile, None);
+    let started = std::time::Instant::now();
+    supervised_kill("-TERM", &ccid.id().to_string());
+    let status = wait_supervised_child(
+        &mut ccid,
+        Some(command_pid),
+        "the supervisor to kill the SIGTERM-ignoring command after the grace",
+    );
+    assert_eq!(
+        status.code(),
+        Some(137),
+        "the supervisor exits with 128 + SIGKILL after the grace kill: {status:?} after {:?}",
+        started.elapsed()
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(9),
+        "the command gets its grace before the kill: {:?}",
+        started.elapsed()
+    );
+    wait_for_pid_gone(
+        &mut ccid,
+        command_pid,
+        "the job command after the SIGKILL past the grace",
     );
 }
