@@ -104,13 +104,22 @@ pub(crate) const NIXPKGS_NAR_HASH: &str = "sha256-IItrdb7Puk05RqOBWZYFC5X6Wl1sJm
 /// runtime never runs nix and installs nothing: it uses what is provisioned there and refuses, naming what is
 /// missing, otherwise (a host without the nix daemon, such as the release publish host's build unit).
 pub const PROVISIONED_ENV: &str = "CCID_RUNTIME_PROVISIONED";
+/// What `ccid runtime-provision --toolchain FILE` provides when given: the exact tools a release record
+/// names for the build that produced it, so a later provisioned `runtime-run` hands the command exactly
+/// those tools (a rustup toolchain through `RUSTUP_TOOLCHAIN`, a nix store path through its `bin`).
+pub const TOOLCHAIN_CAPABILITY: &str = "runtime-toolchain";
 /// The nix store directory when `NIX_STORE_DIR` does not name another (as for nix itself).
 const NIX_STORE: &str = "/nix/store";
 /// What `ccid capabilities` prints about the runtime, one name per line, so a caller can refuse to rely on a mode this
 /// ccid lacks instead of failing halfway: `runtime-run` (a command with the `[runtime]` provisioned), `runtime-provision`
 /// (the prep command) and `runtime-provisioned` (runtime-run without nix from a directory named by [`PROVISIONED_ENV`]).
 #[cfg(unix)]
-pub const CAPABILITIES: &[&str] = &["runtime-run", "runtime-provision", "runtime-provisioned"];
+pub const CAPABILITIES: &[&str] = &[
+    "runtime-run",
+    "runtime-provision",
+    "runtime-provisioned",
+    TOOLCHAIN_CAPABILITY,
+];
 /// Off unix there is no runtime: no capability.
 #[cfg(not(unix))]
 pub const CAPABILITIES: &[&str] = &[];
@@ -240,7 +249,10 @@ pub(crate) fn namespace(repository_url: &str) -> String {
 }
 
 #[cfg(unix)]
-pub use setup::{prepare, provision, Prepared, Setup};
+pub use setup::{
+    parse_tool_source, prepare, provision, provision_with_toolchain, toolchain_provision, Prepared,
+    Setup, ToolSource,
+};
 
 #[cfg(unix)]
 mod setup {
@@ -273,6 +285,148 @@ mod setup {
         state_lock: File,
         #[allow(dead_code)]
         toolchain_lock: Option<toolchain::Held>,
+    }
+
+    /// One tool an earlier step provided under `--toolchain`: the source it was given
+    /// (`rustup:<toolchain>` or `nix:<store path>`), and for a rustup tool the directory of the
+    /// installed exact toolchain. Written to `<dir>/toolchain.json` by `runtime-provision` and
+    /// read by a provisioned runtime, which trusts it only as far as it checks it (the store
+    /// entry must still be in the store and there, a rustup directory must still be there).
+    #[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ProvidedTool {
+        pub(crate) source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub(crate) directory: Option<PathBuf>,
+    }
+
+    /// `<dir>/toolchain.json`: what `runtime-provision --toolchain` provided, by tool name.
+    #[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ProvidedToolchain {
+        pub(crate) schema: u32,
+        pub(crate) tools: BTreeMap<String, ProvidedTool>,
+    }
+
+    /// Whether `name` is an exact installable rustup toolchain: `X.Y.Z`, or
+    /// `nightly-YYYY-MM-DD` / `beta-YYYY-MM-DD` with a real calendar date. Channel names
+    /// (`stable`, `nightly`, `1.98`) are refused: they do not pin a build.
+    pub fn exact_rustup_toolchain(name: &str) -> bool {
+        let plain_number = |part: &str| {
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part.len() == 1 || !part.starts_with('0'))
+        };
+        if let Some((channel, date)) = name.split_once('-') {
+            if channel != "nightly" && channel != "beta" {
+                return false;
+            }
+            let mut fields = date.split('-');
+            let (Some(year), Some(month), Some(day), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return false;
+            };
+            if year.len() != 4 || month.len() != 2 || day.len() != 2 {
+                return false;
+            }
+            let (Ok(year), Ok(month), Ok(day)) = (
+                year.parse::<u32>(),
+                month.parse::<u32>(),
+                day.parse::<u32>(),
+            ) else {
+                return false;
+            };
+            if !(1..=12).contains(&month) {
+                return false;
+            }
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let days = [
+                31,
+                if leap { 29 } else { 28 },
+                31,
+                30,
+                31,
+                30,
+                31,
+                31,
+                30,
+                31,
+                30,
+                31,
+            ];
+            return (1..=days[(month - 1) as usize]).contains(&day);
+        }
+        let mut fields = name.split('.');
+        matches!(
+            (fields.next(), fields.next(), fields.next(), fields.next()),
+            (Some(major), Some(minor), Some(patch), None)
+                if plain_number(major) && plain_number(minor) && plain_number(patch)
+        )
+    }
+
+    /// One entry of a toolchain provision file, parsed: a rustup toolchain name, or a nix store path.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ToolSource {
+        Rustup(String),
+        Nix(PathBuf),
+    }
+
+    /// Parse one `tool -> source` entry of a toolchain provision file. The tool name is used as
+    /// given; the source must be `rustup:<exact toolchain>` or `nix:<store path>`, either refused
+    /// by name otherwise.
+    pub fn parse_tool_source(tool: &str, source: &str) -> Result<ToolSource> {
+        match source.split_once(':') {
+            Some(("rustup", name)) if exact_rustup_toolchain(name) => {
+                Ok(ToolSource::Rustup(name.to_owned()))
+            }
+            Some(("rustup", name)) => Err(failure(format!(
+                "[toolchain provision] {tool}: {name:?} is not an exact rustup toolchain (X.Y.Z, nightly-YYYY-MM-DD or beta-YYYY-MM-DD); channel names such as \"stable\" do not pin a build"
+            ))),
+            Some(("nix", path)) => Ok(ToolSource::Nix(PathBuf::from(path))),
+            Some((kind, _)) => Err(failure(format!(
+                "[toolchain provision] {tool}: unknown provision source {kind:?} in {source:?}; expected rustup:<toolchain> or nix:<store path>"
+            ))),
+            None => Err(failure(format!(
+                "[toolchain provision] {tool}: {source:?} is not a provision source; expected rustup:<toolchain> or nix:<store path>"
+            ))),
+        }
+    }
+
+    /// The provision object of a toolchain file: a release record's `.toolchain.provision`, or the
+    /// provision object itself (a bare `{tool: source}` document). Anything else is refused.
+    pub fn toolchain_provision(document: &serde_json::Value) -> Result<BTreeMap<String, String>> {
+        let object = document.as_object().ok_or_else(|| {
+            failure("[toolchain provision] the file is not a JSON object naming tools to provide")
+        })?;
+        let provision = match object.get("toolchain") {
+            Some(toolchain) => {
+                let provision = toolchain
+                    .as_object()
+                    .and_then(|toolchain| toolchain.get("provision"))
+                    .ok_or_else(|| {
+                        failure("[toolchain provision] the release record has no .toolchain.provision object")
+                    })?;
+                provision.as_object().ok_or_else(|| {
+                    failure("[toolchain provision] the release record's .toolchain.provision is not an object")
+                })?
+            }
+            None => object,
+        };
+        let mut entries = BTreeMap::new();
+        for (tool, source) in provision {
+            let source = source.as_str().ok_or_else(|| {
+                failure(format!(
+                    "[toolchain provision] {tool}: the source {source} is not a string"
+                ))
+            })?;
+            if entries.insert(tool.clone(), source.to_owned()).is_some() {
+                return Err(failure(format!(
+                    "[toolchain provision] {tool} is listed twice"
+                )));
+            }
+        }
+        Ok(entries)
     }
 
     /// The outcome of [`prepare`]: ready, or an operational refusal the job reports with exit 1
@@ -556,16 +710,277 @@ mod setup {
         Ok(record.paths)
     }
 
+    /// Provide one `--toolchain` entry's nix store path: realise it with `nix-store --realise`
+    /// (the way the `[runtime]` tools are realised) and leave a garbage-collector root below
+    /// `<into>/toolchain/` so the path outlives the prep step. A path outside the store
+    /// directory (`NIX_STORE_DIR`, else `/nix/store`) is refused by name.
+    fn realise_tool_path(
+        tool: &str,
+        path: &Path,
+        environment: &Environment,
+        into: &Path,
+        store: &Path,
+    ) -> Result<PathBuf> {
+        if path.parent() != Some(store)
+            || !matches!(
+                path.components().next_back(),
+                Some(std::path::Component::Normal(_))
+            )
+            || !path.is_absolute()
+        {
+            return Err(failure(format!(
+                "[toolchain provision] {tool}: {} is not an entry of the nix store {}",
+                path.display(),
+                store.display()
+            )));
+        }
+        let roots = into.join("toolchain");
+        fs::create_dir_all(&roots)?;
+        let root = roots.join(format!(
+            "{}-{}",
+            tool,
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ));
+        let mut command = Command::new("nix-store");
+        command
+            .env_clear()
+            .envs(environment)
+            .stdin(Stdio::null())
+            .arg("--realise")
+            .arg("--add-root")
+            .arg(&root)
+            .arg(path);
+        let output = command.output().map_err(|error| {
+            failure(format!(
+                "[toolchain provision] {tool}: cannot run nix-store --realise {}: {error}",
+                path.display()
+            ))
+        })?;
+        if !output.status.success() {
+            return Err(failure(format!(
+                "[toolchain provision] {tool}: nix-store --realise {} failed ({}): {}",
+                path.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        let realised = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .map(PathBuf::from)
+            .filter(|realised| realised == path);
+        if realised.is_none() || !path.exists() {
+            return Err(failure(format!(
+                "[toolchain provision] {tool}: nix-store --realise did not realise {}",
+                path.display()
+            )));
+        }
+        if fs::symlink_metadata(&root).is_err() {
+            return Err(failure(format!(
+                "[toolchain provision] {tool}: no garbage-collector root was left for {} below {}",
+                path.display(),
+                roots.display()
+            )));
+        }
+        Ok(path.to_owned())
+    }
+
+    /// Provide the exact tools named by `--toolchain`: every entry of the provision object, in
+    /// name order. A rustup entry installs that exact toolchain into this environment's Rust
+    /// homes under the shared-first toolchain lock (the lock file the `[toolchain]` install
+    /// uses); a nix entry is realised with a garbage-collector root below `<into>/toolchain/`.
+    /// Everything provided is recorded in `<into>/toolchain.json` (tool -> source, plus for
+    /// rustup the toolchain's directory). One rustup toolchain for several tools (cargo and
+    /// rustc) is installed once.
+    pub(crate) fn provision_toolchain(
+        entries: &BTreeMap<String, String>,
+        environment: &Environment,
+        repository_url: &str,
+        into: &Path,
+    ) -> Result<PathBuf> {
+        // Parse and check every entry before anything is installed or realised.
+        let mut parsed: Vec<(String, ToolSource)> = Vec::new();
+        for (tool, source) in entries {
+            parsed.push((tool.clone(), parse_tool_source(tool, source)?));
+        }
+        let store = get(environment, "NIX_STORE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(NIX_STORE));
+        let mut rustup_names: Vec<String> = Vec::new();
+        for (_, source) in &parsed {
+            if let ToolSource::Rustup(name) = source {
+                if !rustup_names.contains(name) {
+                    rustup_names.push(name.clone());
+                }
+            }
+        }
+        let mut directories: BTreeMap<String, PathBuf> = BTreeMap::new();
+        if !rustup_names.is_empty() {
+            let (_, toolchains) = layout(environment, repository_url)?;
+            fs::create_dir_all(&toolchains)?;
+            let mut probe = environment.clone();
+            crate::cache::apply_canonical_rust_homes(&mut probe);
+            for name in &rustup_names {
+                let directory = toolchain::ensure_exact_toolchain(
+                    &toolchains.join("install.lock"),
+                    name,
+                    timeout(environment)?,
+                    &probe,
+                )?;
+                directories.insert(name.clone(), directory);
+            }
+        }
+        let mut tools = BTreeMap::new();
+        for (tool, source) in &parsed {
+            match source {
+                ToolSource::Rustup(name) => {
+                    tools.insert(
+                        tool.clone(),
+                        ProvidedTool {
+                            source: format!("rustup:{name}"),
+                            directory: directories.get(name).cloned(),
+                        },
+                    );
+                }
+                ToolSource::Nix(path) => {
+                    let path = realise_tool_path(tool, path, environment, into, &store)?;
+                    tools.insert(
+                        tool.clone(),
+                        ProvidedTool {
+                            source: format!("nix:{}", path.display()),
+                            directory: None,
+                        },
+                    );
+                }
+            }
+        }
+        let record = ProvidedToolchain { schema: 1, tools };
+        let file = into.join("toolchain.json");
+        let partial = into.join(".toolchain.json.partial");
+        let mut text = serde_json::to_string_pretty(&record)?;
+        text.push('\n');
+        fs::write(&partial, text)?;
+        fs::rename(&partial, &file)?;
+        Ok(file)
+    }
+
+    /// What a provisioned runtime does with `<dir>/toolchain.json`, when the file is there: the
+    /// nix entries' `bin` directories (checked, below) and, for the rustup entries, the toolchain
+    /// name and the provision's Rust homes. `Ok(None)` when there is no such file: nothing changes.
+    pub(crate) struct Provided {
+        pub(crate) bins: Vec<PathBuf>,
+        pub(crate) toolchain: Option<String>,
+        pub(crate) directory: Option<PathBuf>,
+    }
+
+    pub(crate) fn provisioned_toolchain(
+        dir: &Path,
+        store: &Path,
+    ) -> std::result::Result<Option<Provided>, String> {
+        let file = dir.join("toolchain.json");
+        let text = match fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("[runtime] cannot read {}: {error}", file.display())),
+        };
+        let record: ProvidedToolchain = serde_json::from_str(&text).map_err(|error| {
+            format!(
+                "[runtime] {} is not a provisioned toolchain: {error}",
+                file.display()
+            )
+        })?;
+        if record.schema != 1 {
+            return Err(format!(
+                "[runtime] {} has schema {}, this runtime reads schema 1",
+                file.display(),
+                record.schema
+            ));
+        }
+        let mut bins: Vec<PathBuf> = Vec::new();
+        let mut toolchain_name: Option<String> = None;
+        let mut rustup_directory: Option<PathBuf> = None;
+        for (tool, provided) in &record.tools {
+            let parsed =
+                parse_tool_source(tool, &provided.source).map_err(|error| error.to_string())?;
+            match parsed {
+                ToolSource::Nix(path) => {
+                    if path.parent() != Some(store)
+                        || !matches!(
+                            path.components().next_back(),
+                            Some(std::path::Component::Normal(_))
+                        )
+                        || !path.is_absolute()
+                    {
+                        return Err(format!(
+                            "[runtime] the provisioned tool {tool} ({}) is not an entry of the nix store {}",
+                            path.display(),
+                            store.display()
+                        ));
+                    }
+                    if !path.exists() {
+                        return Err(format!(
+                            "[runtime] the provisioned tool {tool} store path {} is gone",
+                            path.display()
+                        ));
+                    }
+                    bins.push(path.join("bin"));
+                }
+                ToolSource::Rustup(name) => {
+                    match &toolchain_name {
+                        None => toolchain_name = Some(name.clone()),
+                        Some(existing) if *existing == name => {}
+                        Some(existing) => {
+                            return Err(format!(
+                                "[runtime] {} provisions two rustup toolchains ({existing} for another tool, {name} for {tool}); a provisioned runtime sets one RUSTUP_TOOLCHAIN",
+                                file.display()
+                            ));
+                        }
+                    }
+                    if let Some(directory) = &provided.directory {
+                        if !directory.is_dir() {
+                            return Err(format!(
+                                "[runtime] the provisioned rustup toolchain {name} for {tool} is not installed: its directory {} is not there",
+                                directory.display()
+                            ));
+                        }
+                        if rustup_directory.is_none() {
+                            rustup_directory = Some(directory.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(Provided {
+            bins,
+            toolchain: toolchain_name,
+            directory: rustup_directory,
+        }))
+    }
+
     /// `ccid runtime-provision`: build `runtime`'s tools at the check-shell's pin with garbage-collector roots
     /// below `<into>/tools/<key>/`, record the store paths in `<into>/tools/<key>.json` for a later runtime with
     /// `CCID_RUNTIME_PROVISIONED=<into>`, and install a declared `[toolchain]` into this environment's Rust homes
-    /// under the shared-first toolchain lock. Returns the record's path. This step may use nix and the network;
-    /// the provisioned runtime never does.
+    /// under the shared-first toolchain lock. With `toolchain` (the `--toolchain` provision object) every entry
+    /// is also provided and recorded in `<into>/toolchain.json`. Returns the record's path. This step may use
+    /// nix and the network; the provisioned runtime never does.
     pub fn provision(
         runtime: &Runtime,
         environment: &Environment,
         repository_url: &str,
         into: &Path,
+    ) -> Result<PathBuf> {
+        provision_with_toolchain(runtime, environment, repository_url, into, None)
+    }
+
+    /// [`provision`] with the `--toolchain` entries given (`None`: as before, no `toolchain.json`).
+    pub fn provision_with_toolchain(
+        runtime: &Runtime,
+        environment: &Environment,
+        repository_url: &str,
+        into: &Path,
+        toolchain: Option<&BTreeMap<String, String>>,
     ) -> Result<PathBuf> {
         let tools = declared_tools(runtime);
         let key = tool_key(&tools);
@@ -596,6 +1011,9 @@ mod setup {
                 &probe,
             )?;
             drop(held);
+        }
+        if let Some(entries) = toolchain {
+            provision_toolchain(entries, environment, repository_url, into)?;
         }
         Ok(file)
     }
@@ -707,16 +1125,26 @@ mod setup {
         let tools = declared_tools(runtime);
         // A provisioned runtime (CCID_RUNTIME_PROVISIONED) runs no nix and installs nothing.
         let provisioned = get(environment, PROVISIONED_ENV).map(PathBuf::from);
+        let store_dir =
+            Path::new(get(environment, "NIX_STORE_DIR").unwrap_or(OsStr::new(NIX_STORE)))
+                .to_owned();
         let tool_paths = match &provisioned {
-            Some(dir) => match provisioned_tools(
-                dir,
-                &tools,
-                Path::new(get(environment, "NIX_STORE_DIR").unwrap_or(OsStr::new(NIX_STORE))),
-            ) {
+            Some(dir) => match provisioned_tools(dir, &tools, &store_dir) {
                 Ok(paths) => paths,
                 Err(message) => return Ok(Setup::Refused(message)),
             },
             None => build_tools(&tools, environment, None)?,
+        };
+        // A provisioned exact toolchain, when the prep step recorded one: its nix entries' bins
+        // go in front of the [runtime] tools on PATH, and its rustup entry selects the toolchain
+        // and the provision's Rust homes. Nothing is installed; a recorded store path that is
+        // gone, or a toolchain whose directory is gone, refuses by name here (exit 1).
+        let provided = match &provisioned {
+            Some(dir) => match provisioned_toolchain(dir, &store_dir) {
+                Ok(provided) => provided,
+                Err(message) => return Ok(Setup::Refused(message)),
+            },
+            None => None,
         };
         let proto_home = toolchains.join("proto");
         let mut variables: BTreeMap<String, String> = BTreeMap::new();
@@ -769,7 +1197,15 @@ mod setup {
                 .unwrap_or_else(|| "2".into());
             for (name, value) in [
                 ("RUSTUP_INIT_SKIP_PATH_CHECK", "yes".to_owned()),
-                ("RUSTUP_TOOLCHAIN", "stable".to_owned()),
+                // A provisioned exact toolchain (recorded by the prep step) wins over stable:
+                // it is the toolchain the release was built with.
+                (
+                    "RUSTUP_TOOLCHAIN",
+                    provided
+                        .as_ref()
+                        .and_then(|provided| provided.toolchain.clone())
+                        .unwrap_or_else(|| "stable".to_owned()),
+                ),
                 ("CI_JOBS", jobs.clone()),
                 ("CARGO_BUILD_JOBS", jobs),
                 ("RUST_TEST_THREADS", test_threads),
@@ -777,6 +1213,58 @@ mod setup {
             ] {
                 variables.insert(name.into(), value);
             }
+        }
+        // The provisioned exact toolchain, when one was recorded: it overrides the declared
+        // [toolchain]'s stable above (RUSTUP_TOOLCHAIN), puts its nix bins in front of the
+        // [runtime] tools (before them, after ccid and proto as below), and names the Rust
+        // homes the toolchain was installed into. The [toolchain] lock below still runs in
+        // provisioned mode, which installs nothing and refuses a missing piece by name.
+        if let Some(provided) = &provided {
+            let toolchain_name = &provided.toolchain;
+            if let Some(name) = toolchain_name {
+                variables.insert("RUSTUP_TOOLCHAIN".into(), name.clone());
+            }
+            if let Some(directory) = &provided.directory {
+                // The provision's Rust homes: the caller names them the way `ccid check` does
+                // (the canonical `CCID_RUSTUP_HOME`/`CCID_CARGO_HOME`, else `RUSTUP_HOME`/
+                // `CARGO_HOME`), and the recorded directory must sit in the rustup home they
+                // name — a `[toolchain]` lock below probes that home, so a directory planted
+                // beside a different home cannot select it. Set both homes for the command.
+                let canonical = |name: &str| {
+                    get(environment, name)
+                        .map(PathBuf::from)
+                        .filter(|path| path.is_absolute())
+                };
+                let rustup_home = canonical("CCID_RUSTUP_HOME")
+                    .or_else(|| canonical("RUSTUP_HOME"))
+                    .unwrap_or_else(|| {
+                        directory
+                            .parent()
+                            .and_then(|p| p.parent())
+                            .map(Path::to_owned)
+                            .unwrap_or_default()
+                    });
+                if !rustup_home.as_os_str().is_empty()
+                    && directory.parent().and_then(|p| p.parent()) != Some(&rustup_home)
+                {
+                    return Ok(Setup::Refused(format!(
+                        "[runtime] the provisioned rustup toolchain directory {} is not under the rustup home {} this runtime was given",
+                        directory.display(),
+                        rustup_home.display()
+                    )));
+                }
+                if !rustup_home.as_os_str().is_empty() {
+                    variables.insert("RUSTUP_HOME".into(), text(&rustup_home)?);
+                }
+                if let Some(cargo_home) =
+                    canonical("CCID_CARGO_HOME").or_else(|| canonical("CARGO_HOME"))
+                {
+                    variables.insert("CARGO_HOME".into(), text(&cargo_home)?);
+                }
+            }
+            // The exact tools' directories go on PATH last (below, just before PATH is
+            // stored): the rustup toolchain's bin, then the nix entries' bins in front of
+            // it and of every [runtime] tool.
         }
         variables.extend(git_config(environment, fleet_pairs)?);
         let mut toolchain_lock = None;
@@ -834,6 +1322,14 @@ mod setup {
         }
         if let Some(digest) = source_sha256(git, environment)? {
             variables.insert("SOURCE_SHA256".into(), digest);
+        }
+        if let Some(provided) = &provided {
+            if let Some(directory) = &provided.directory {
+                path = prepend(&directory.join("bin"), &path)?.into();
+            }
+            for bin in provided.bins.iter().rev() {
+                path = prepend(bin, &path)?.into();
+            }
         }
         variables.insert(
             "PATH".into(),

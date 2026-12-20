@@ -68,6 +68,10 @@ enum Action {
         /// The directory to provision into.
         #[arg(long)]
         into: PathBuf,
+        /// A release record (or a bare provision object) naming the exact tools to provide:
+        /// `rustup:<toolchain>` installs that exact toolchain, `nix:<store path>` realises it.
+        #[arg(long)]
+        toolchain: Option<PathBuf>,
     },
     /// Run one command of a pipeline step with the read-only fetch keys prepared (no checkout, no manifest): the command gets `GIT_SSH_COMMAND` and none of the key material.
     #[cfg(unix)]
@@ -515,12 +519,14 @@ fn main() -> ExitCode {
             Err(error) => Err(error),
         },
         #[cfg(unix)]
-        Action::RuntimeProvision { repo, into } => {
-            match ccid::job_run::runtime_provision(&repo, &into) {
-                Ok(code) => return code,
-                Err(error) => Err(error),
-            }
-        }
+        Action::RuntimeProvision {
+            repo,
+            into,
+            toolchain,
+        } => match ccid::job_run::runtime_provision(&repo, &into, toolchain.as_deref()) {
+            Ok(code) => return code,
+            Err(error) => Err(error),
+        },
         #[cfg(unix)]
         Action::StepRun {
             fetch_keys,

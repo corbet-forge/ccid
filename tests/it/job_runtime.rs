@@ -1032,6 +1032,344 @@ fn a_provisioned_runtime_runs_without_nix_and_refuses_what_is_not_provisioned() 
     );
 }
 
+/// Install the fake `nix-store` and exact-rustup stub into a fixture, replacing its `rustup`
+/// stub: `toolchain install <name> --profile minimal --component cargo --component rustc`
+/// records its argv and makes the exact toolchain exist (`run`/`which`/`component list`
+/// answer for it; `stable` answers as before, so a declared `[toolchain]` still warms).
+/// `nix-store --realise --add-root <root> <path>` records its argv, leaves the root and prints
+/// the path.
+fn install_toolchain_fakes(fixture: &Fixture) {
+    let root = &fixture.root;
+    let log = root.join("log");
+    stub(
+        &root.join("bin/nix-store"),
+        &format!(
+            "echo \"$*\" >> {log}/nix-store\ncase \"$1\" in\n  --realise) root=\"\"; path=\"\"; prev=\"\"; for arg in \"$@\"; do if [ \"$prev\" = --add-root ]; then root=$arg; fi; prev=$arg; path=$arg; done; ln -sfn \"$path\" \"$root\"; echo \"$path\" ;;\n  *) exit 3 ;;\nesac",
+            log = log.display()
+        ),
+    );
+    let cargo = root.join("rust/bin/cargo");
+    stub(
+        &root.join("bin/rustup"),
+        &format!(
+            r#"echo "$RUSTUP_HOME $*" >> {log}/rustup
+case "$1 $2" in
+  "run stable") exit 0 ;;
+  "run nightly") exit 0 ;;
+  "run 1.98.0") test -x "$RUSTUP_HOME/toolchains/$2/bin/rustc" ;;
+  "component list")
+    case "$*" in
+      *"--toolchain stable"*) printf 'rustfmt-x86_64-unknown-linux-gnu\nclippy-x86_64-unknown-linux-gnu\n' ;;
+      *"--toolchain nightly"*) echo "llvm-tools-x86_64-unknown-linux-gnu" ;;
+      *) printf 'cargo-x86_64-unknown-linux-gnu\nrustc-x86_64-unknown-linux-gnu\n' ;;
+    esac ;;
+  "target list") echo wasm32-unknown-unknown ;;
+  "which --toolchain")
+    case "$*" in
+      *"--toolchain stable"*) echo {cargo} ;;
+      *) echo "$RUSTUP_HOME/toolchains/${{3}}/bin/cargo" ;;
+    esac ;;
+  "toolchain install")
+    name=$3
+    mkdir -p "$RUSTUP_HOME/toolchains/$name/bin"
+    touch "$RUSTUP_HOME/toolchains/$name/bin/cargo" "$RUSTUP_HOME/toolchains/$name/bin/rustc"
+    chmod 755 "$RUSTUP_HOME/toolchains/$name/bin/cargo" "$RUSTUP_HOME/toolchains/$name/bin/rustc" ;;
+  "component add"|"target add") exit 3 ;;
+  *) exit 3 ;;
+esac"#,
+            log = log.display(),
+            cargo = cargo.display()
+        ),
+    );
+}
+
+#[test]
+fn a_provisioned_exact_toolchain_installs_rustup_and_puts_nix_first_on_path() {
+    let fixture = Fixture::new("true", RUNTIME);
+    install_toolchain_fakes(&fixture);
+    // The nix tool the record names: present only in its store bin.
+    let nix_tool = fixture.root.join("store/node/bin");
+    fs::create_dir_all(&nix_tool).unwrap();
+    stub(
+        &nix_tool.join("node-probe"),
+        "printf '%s' \"$PATH\" > \"$OUT/path\"; printf '%s\\n%s\\n%s' \"$RUSTUP_TOOLCHAIN\" \"$RUSTUP_HOME\" \"$CARGO_HOME\" > \"$OUT/rust\"",
+    );
+    let store_path = fixture.root.join("store/node").display().to_string();
+    let provision = serde_json::json!({
+        "toolchain": {
+            "provision": {
+                "cargo": "rustup:1.98.0",
+                "rustc": "rustup:1.98.0",
+                "node": format!("nix:{store_path}"),
+            }
+        }
+    });
+    let record_file = fixture.root.join("record.json");
+    fs::write(&record_file, provision.to_string()).unwrap();
+    let provisioned = fixture.root.join("provisioned");
+    let provisioned_text = provisioned.display().to_string();
+    let record_text = record_file.display().to_string();
+    let store_text = fixture.root.join("store").display().to_string();
+    let run = |args: &[&str], extra: &[(&str, &str)]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+        command.env_clear();
+        command
+            .envs(fixture.environment(&[("CI_REPOSITORY_URL", REPOSITORY_URL)]))
+            .current_dir(&fixture.repo)
+            .args(args);
+        for (key, value) in extra {
+            if value.is_empty() {
+                command.env_remove(*key);
+            } else {
+                command.env(*key, *value);
+            }
+        }
+        command.output().unwrap()
+    };
+    // The prep step with the release record: the bare [runtime] tools and the exact toolchain.
+    let output = run(
+        &[
+            "runtime-provision",
+            "--repo",
+            ".",
+            "--into",
+            &provisioned_text,
+            "--toolchain",
+            &record_text,
+        ],
+        &[
+            ("NIX_STORE_DIR", store_text.as_str()),
+            (
+                "CCID_RUSTUP_HOME",
+                fixture.root.join("rustup").display().to_string().leak(),
+            ),
+        ],
+    );
+    assert!(output.status.success(), "{}", text(&output));
+    // The exact toolchain was installed once for both cargo and rustc, minimal with cargo+rustc.
+    let rustup = fs::read_to_string(fixture.root.join("log/rustup")).unwrap();
+    assert_eq!(
+        rustup
+            .lines()
+            .filter(|line| line.contains("toolchain install 1.98.0"))
+            .count(),
+        1,
+        "{rustup}"
+    );
+    assert!(
+        rustup.contains(
+            "toolchain install 1.98.0 --profile minimal --component cargo --component rustc"
+        ),
+        "{rustup}"
+    );
+    let directory = fixture.root.join("rustup/toolchains/1.98.0");
+    assert!(directory.join("bin/cargo").exists());
+    // The nix entry was realised with a garbage-collector root below <dir>/toolchain/.
+    let nix_store_log = fs::read_to_string(fixture.root.join("log/nix-store")).unwrap();
+    assert!(
+        nix_store_log.contains(&format!(
+            "--realise --add-root {provisioned_text}/toolchain/node-node"
+        )) && nix_store_log.contains(&store_path),
+        "{nix_store_log}"
+    );
+    let root_link = provisioned.join("toolchain/node-node");
+    assert!(fs::symlink_metadata(&root_link).unwrap().is_symlink());
+    assert_eq!(
+        fs::read_link(&root_link).unwrap(),
+        fixture.root.join("store/node")
+    );
+    // toolchain.json records the source per tool, plus the rustup directory.
+    let recorded: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(provisioned.join("toolchain.json")).unwrap())
+            .unwrap();
+    assert_eq!(recorded["tools"]["cargo"]["source"], "rustup:1.98.0");
+    assert_eq!(
+        recorded["tools"]["cargo"]["directory"],
+        serde_json::json!(directory.display().to_string())
+    );
+    assert_eq!(
+        recorded["tools"]["rustc"]["directory"],
+        recorded["tools"]["cargo"]["directory"]
+    );
+    assert_eq!(
+        recorded["tools"]["node"]["source"],
+        serde_json::json!(format!("nix:{store_path}"))
+    );
+    assert!(
+        !recorded["tools"]["node"]
+            .as_object()
+            .unwrap()
+            .contains_key("directory"),
+        "{recorded}"
+    );
+
+    // The build unit: no nix, nothing installed; the command sees the exact toolchain.
+    fs::remove_file(fixture.root.join("log/nix")).unwrap();
+    let out = fixture.root.join("out").display().to_string();
+    let offline = [
+        ("CCID_RUNTIME_PROVISIONED", provisioned_text.as_str()),
+        ("NIX_STORE_DIR", store_text.as_str()),
+        ("OUT", out.as_str()),
+        (
+            "CCID_RUSTUP_HOME",
+            &fixture.root.join("rustup").display().to_string(),
+        ),
+        (
+            "CCID_CARGO_HOME",
+            &fixture.root.join("cargo").display().to_string(),
+        ),
+    ];
+    let output = run(
+        &[
+            "runtime-run",
+            "--repo",
+            ".",
+            "--",
+            &fixture
+                .root
+                .join("store/node/bin/node-probe")
+                .display()
+                .to_string(),
+        ],
+        &offline,
+    );
+    assert!(output.status.success(), "{}", text(&output));
+    let path_seen = fs::read_to_string(fixture.out("path")).unwrap();
+    let node_bin = fixture.root.join("store/node/bin").display().to_string();
+    assert!(
+        path_seen.starts_with(&format!("{node_bin}:")),
+        "the nix entry's bin comes first on PATH: {path_seen}"
+    );
+    assert!(
+        path_seen.contains(&fixture.root.join("store/python3/bin").display().to_string()),
+        "[runtime] tools follow: {path_seen}"
+    );
+    let rust_text = fs::read_to_string(fixture.out("rust")).unwrap();
+    let rust_seen: Vec<&str> = rust_text.lines().collect();
+    assert_eq!(
+        rust_seen[0], "1.98.0",
+        "RUSTUP_TOOLCHAIN is the exact toolchain"
+    );
+    assert_eq!(
+        rust_seen[1],
+        fixture.root.join("rustup").display().to_string()
+    );
+    assert_eq!(
+        rust_seen[2],
+        fixture.root.join("cargo").display().to_string()
+    );
+    assert!(
+        !fixture.root.join("log/nix").exists(),
+        "a provisioned runtime never runs nix"
+    );
+
+    // A recorded store path that has gone away is refused by name (exit 1).
+    fs::remove_dir_all(fixture.root.join("store/node")).unwrap();
+    stub(&fixture.root.join("rust/bin/probe"), "exit 0");
+    let output = run(&["runtime-run", "--repo", ".", "--", "true"], &offline);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("node") && stderr.contains(&store_path),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_bare_provision_object_and_the_refusals_of_a_toolchain_file() {
+    let fixture = Fixture::new("true", RUNTIME);
+    install_toolchain_fakes(&fixture);
+    let provisioned = fixture.root.join("provisioned");
+    let provisioned_text = provisioned.display().to_string();
+    let store_text = fixture.root.join("store").display().to_string();
+    let run = |file: &Path, extra: &[(&str, &str)]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+        command.env_clear();
+        command
+            .envs(fixture.environment(&[
+                ("CI_REPOSITORY_URL", REPOSITORY_URL),
+                ("NIX_STORE_DIR", store_text.as_str()),
+            ]))
+            .current_dir(&fixture.repo)
+            .args([
+                "runtime-provision",
+                "--repo",
+                ".",
+                "--into",
+                &provisioned_text,
+                "--toolchain",
+                &file.display().to_string(),
+            ]);
+        for (key, value) in extra {
+            if value.is_empty() {
+                command.env_remove(*key);
+            } else {
+                command.env(*key, *value);
+            }
+        }
+        command.output().unwrap()
+    };
+    // rustup:stable is a channel name, not an exact toolchain: refused by name.
+    let bad = fixture.root.join("bad.json");
+    fs::write(&bad, r#"{"cargo":"rustup:stable"}"#).unwrap();
+    let output = run(&bad, &[]);
+    assert!(!output.status.success(), "{}", text(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cargo") && stderr.contains("stable"),
+        "{stderr}"
+    );
+    // An unknown source form is refused, naming the tool (and its source).
+    fs::write(&bad, r#"{"python":"host:/usr/bin/python3"}"#).unwrap();
+    let output = run(&bad, &[]);
+    assert!(!output.status.success(), "{}", text(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("python") && stderr.contains("host"),
+        "{stderr}"
+    );
+    // A nix path outside the store is refused by name.
+    let outside = fixture.root.join("outside/node");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(&bad, format!(r#"{{"node":"nix:{}"}}"#, outside.display())).unwrap();
+    let output = run(&bad, &[]);
+    assert!(!output.status.success(), "{}", text(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("node") && stderr.contains(&format!("nix store {store_text}")),
+        "{stderr}"
+    );
+    // A bare provision object (no release record around it) provides its entries.
+    fs::write(&bad, r#"{"cargo":"rustup:1.98.0"}"#).unwrap();
+    let output = run(&bad, &[]);
+    assert!(output.status.success(), "{}", text(&output));
+    let recorded: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(provisioned.join("toolchain.json")).unwrap())
+            .unwrap();
+    assert_eq!(recorded["tools"]["cargo"]["source"], "rustup:1.98.0");
+    // Without --toolchain everything is as before: no toolchain.json.
+    let plain = fixture.root.join("plain");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+    command.env_clear();
+    let output = command
+        .envs(fixture.environment(&[
+            ("CI_REPOSITORY_URL", REPOSITORY_URL),
+            ("NIX_STORE_DIR", store_text.as_str()),
+        ]))
+        .current_dir(&fixture.repo)
+        .args([
+            "runtime-provision",
+            "--repo",
+            ".",
+            "--into",
+            plain.display().to_string().leak(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(!plain.join("toolchain.json").exists());
+}
+
 /// With `CCID_RUNTIME_PROVISIONED` a `[toolchain]` that is not installed is refused, never installed.
 #[test]
 fn a_provisioned_runtime_installs_no_toolchain() {

@@ -284,6 +284,87 @@ fn the_freebsd_cross_target_is_an_opt_in_through_the_toolchain_targets() {
     .unwrap();
 }
 
+#[cfg(unix)]
+use std::path::PathBuf;
+
+#[cfg(unix)]
+#[test]
+fn exact_rustup_toolchain_names_pin_a_build_and_channel_names_do_not() {
+    for good in [
+        "1.98.0",
+        "1.9.0",
+        "0.0.0",
+        "nightly-2026-01-15",
+        "nightly-2024-02-29",
+        "beta-2026-12-31",
+    ] {
+        assert!(setup::exact_rustup_toolchain(good), "{good}");
+    }
+    for bad in [
+        "stable",
+        "nightly",
+        "beta",
+        "1.98",
+        "1.98.0.0",
+        "01.98.0",
+        "nightly-2026-1-15",
+        "nightly-2026-13-01",
+        "nightly-2025-02-29",
+        "beta-2026-02-30",
+        "1.98.x",
+        "",
+    ] {
+        assert!(!setup::exact_rustup_toolchain(bad), "{bad}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tool_sources_parse_rustup_and_nix_and_refuse_the_rest_by_name() {
+    assert_eq!(
+        parse_tool_source("cargo", "rustup:1.98.0").unwrap(),
+        ToolSource::Rustup("1.98.0".into())
+    );
+    // A store path itself contains no colon before its name; the source splits at the first.
+    assert_eq!(
+        parse_tool_source("python", "nix:/nix/store/abc-python3").unwrap(),
+        ToolSource::Nix(PathBuf::from("/nix/store/abc-python3"))
+    );
+    for ((tool, source), needle) in [
+        (("cargo", "rustup:stable"), "stable"),
+        (("cargo", "rustup:nightly"), "nightly"),
+        (("npm", "npm:24"), "npm"),
+        (("python", "host:/usr/bin/python3"), "host"),
+        (("cargo", "1.98.0"), "cargo"),
+    ] {
+        let error = parse_tool_source(tool, source).unwrap_err().to_string();
+        assert!(error.contains(tool) && error.contains(needle), "{error}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_toolchain_file_yields_its_release_records_provision_or_itself() {
+    let record = serde_json::json!({
+        "toolchain": {
+            "cargo": "1.98.0",
+            "provision": {"cargo": "rustup:1.98.0", "npm": "nix:/nix/store/abc-nodejs"}
+        }
+    });
+    let entries = toolchain_provision(&record).unwrap();
+    assert_eq!(entries["cargo"], "rustup:1.98.0");
+    assert_eq!(entries["npm"], "nix:/nix/store/abc-nodejs");
+    let bare = serde_json::json!({"python": "nix:/nix/store/def-python3"});
+    assert_eq!(
+        toolchain_provision(&bare).unwrap()["python"],
+        "nix:/nix/store/def-python3"
+    );
+    // A release record without a provision object, and a non-object document, refuse.
+    assert!(toolchain_provision(&serde_json::json!({"toolchain": {"cargo": "1"}})).is_err());
+    assert!(toolchain_provision(&serde_json::json!(["cargo"])).is_err());
+    assert!(toolchain_provision(&serde_json::json!({"cargo": 1})).is_err());
+}
+
 #[test]
 fn the_tools_a_wasm_and_browser_job_needs_are_declarable_attributes() {
     // python3, node, a browser and its driver are plain nixpkgs attributes of the pin (python3 3.14, nodejs_24, chromium and

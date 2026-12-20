@@ -181,7 +181,7 @@ A host that must not reach the nix daemon (the release publish host's build unit
 credential and no daemon) runs `runtime-run` on a runtime an earlier step provisioned:
 
 ```sh
-ccid runtime-provision --repo <checkout> --into <dir>      # the prep step: may use nix, the daemon and the network
+ccid runtime-provision --repo <checkout> --into <dir> [--toolchain FILE]   # the prep step: may use nix, the daemon and the network
 CCID_RUNTIME_PROVISIONED=<dir> ccid runtime-run --repo . -- <argv...>   # the build: no nix, nothing installed
 ```
 
@@ -192,6 +192,22 @@ given (`CCID_FLEET_FILE`, `CCID_CHANNEL_FILE` / `CIDR_CHANNEL_FILE`, or the shim
 installs a declared `[toolchain]` into its environment's Rust homes under the shared-first toolchain lock. It refuses
 to run with `CCID_RUNTIME_PROVISIONED` set.
 
+With `--toolchain FILE` it also provides a release record's exact toolchain. FILE is either a release record
+(it uses `.toolchain.provision`) or the provision object itself (tool -> source). Each entry is provided:
+
+- `rustup:<toolchain>`: that exact toolchain is installed into the provision's Rust homes (the canonical
+  `CCID_RUSTUP_HOME` / `CCID_CARGO_HOME`, else `RUSTUP_HOME` / `CARGO_HOME`) under the shared-first toolchain
+  lock, with a minimal profile plus the cargo and rustc components. The name must be exact — `X.Y.Z`,
+  `nightly-YYYY-MM-DD` or `beta-YYYY-MM-DD`; a channel name such as `stable` is refused by name, since it
+  does not pin a build. One toolchain for several tools (cargo and rustc record the same name) is installed once.
+- `nix:<store path>`: the path is realised with `nix-store --realise` (as the `[runtime]` tools are built)
+  and left a garbage-collector root below `<dir>/toolchain/`. A path outside the store directory
+  (`NIX_STORE_DIR`, else `/nix/store`) is refused by name.
+- any other source form is refused, naming the tool.
+
+Everything provided is recorded in `<dir>/toolchain.json` (tool -> source, plus for rustup the toolchain's
+directory, `<RUSTUP_HOME>/toolchains/<toolchain>`).
+
 With `CCID_RUNTIME_PROVISIONED=<dir>` the runtime never runs nix and installs nothing: it reads the tool set's record,
 checks that each recorded path is an entry of the nix store (`NIX_STORE_DIR`, else `/nix/store`; any other
 directory is refused by name, since the record is written by a more privileged step for an isolated build) and is still there, takes the fleet data from `<dir>/fleet.json` when `CCID_FLEET_FILE` is not
@@ -199,9 +215,19 @@ set, and accepts a `[toolchain]` only when it is already installed. Anything mis
 it (the tool set and the record file with the prep command, a store path that is gone, a toolchain that is not
 installed). State, locks and scratch are as without it: `CI_CACHE_ROOT` (or `CARGO_HOME`) must be writable.
 
-`ccid capabilities` prints `runtime-run`, `runtime-provision` and `runtime-provisioned`, one per line (on unix;
-nothing elsewhere). A caller that relies on this mode asks first and refuses a ccid that lacks the line: cidr's
-provisioned spool (`CIDR_SPOOL_RUNTIME=provisioned`) refuses before it builds.
+When `<dir>/toolchain.json` is there, a provisioned `runtime-run` hands the command exactly those tools:
+the nix entries' `bin` directories come first on `PATH` (before the `[runtime]` tools), and the rustup
+entry sets `RUSTUP_TOOLCHAIN` to the exact toolchain with the provision's Rust homes (`RUSTUP_HOME` /
+`CARGO_HOME`, from the canonical `CCID_RUSTUP_HOME` / `CCID_CARGO_HOME` when the caller names them), its
+toolchain `bin` on `PATH` ahead of the `[runtime]` tools. Nothing is installed; a recorded store path that
+is gone, or a toolchain whose directory is gone, refuses with exit 1 naming it. Without `toolchain.json`
+nothing changes. A declared `[toolchain]` still takes its lock in provisioned mode (which installs nothing),
+and the exact toolchain above wins over its `stable` default for `RUSTUP_TOOLCHAIN`.
+
+`ccid capabilities` prints `runtime-run`, `runtime-provision`, `runtime-provisioned` and
+`runtime-toolchain`, one per line (on unix; nothing elsewhere). A caller that relies on this mode asks first
+and refuses a ccid that lacks the line: cidr's provisioned spool (`CIDR_SPOOL_RUNTIME=provisioned`) refuses
+before it builds, and a caller that provisions an exact toolchain refuses a ccid without `runtime-toolchain`.
 
 ## Concurrent jobs of one repository
 

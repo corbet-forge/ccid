@@ -1300,23 +1300,46 @@ fn run_runtime_command(
     })))
 }
 
-/// `ccid runtime-provision --repo <checkout> --into <dir>`: the step before a host that has no nix daemon runs
+/// `ccid runtime-provision --repo <checkout> --into <dir> [--toolchain FILE]`: the step before a host that has no nix daemon runs
 /// `runtime-run` with `CCID_RUNTIME_PROVISIONED=<dir>`. It builds the repository's `[runtime]` tools with
 /// garbage-collector roots in `<dir>`, records them, copies the fleet data the runtime will need to
-/// `<dir>/fleet.json`, and installs a declared `[toolchain]` into this environment's Rust homes. Fleet data and the
-/// repository URL come from the same sources `runtime-run` uses.
-pub fn runtime_provision(repo: &Path, into: &Path) -> Result<ExitCode> {
+/// `<dir>/fleet.json`, and installs a declared `[toolchain]` into this environment's Rust homes. With
+/// `--toolchain FILE` it also provides the exact tools FILE names (a release record's
+/// `.toolchain.provision`, or a bare provision object) and records them in `<dir>/toolchain.json`.
+/// Fleet data and the repository URL come from the same sources `runtime-run` uses.
+pub fn runtime_provision(repo: &Path, into: &Path, toolchain: Option<&Path>) -> Result<ExitCode> {
     provision_runtime(
         repo,
         into,
+        toolchain,
         &std::env::vars_os().collect(),
         &Pace::default().git,
     )
 }
 
+/// The `--toolchain` file, read: one entry per tool (name -> source string). A release record
+/// uses its `.toolchain.provision`; a bare provision object is used as it stands. Refusals name
+/// the tool or the file, never a bare serde error.
+fn read_toolchain_file(path: &Path) -> Result<BTreeMap<String, String>> {
+    let text = fs::read_to_string(path).map_err(|error| {
+        failure(format!(
+            "[toolchain provision] cannot read {}: {error}",
+            path.display()
+        ))
+    })?;
+    let document: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+        failure(format!(
+            "[toolchain provision] {} is not JSON: {error}",
+            path.display()
+        ))
+    })?;
+    crate::runtime::toolchain_provision(&document)
+}
+
 fn provision_runtime(
     repo: &Path,
     into: &Path,
+    toolchain_file: Option<&Path>,
     environment: &crate::Environment,
     git: &std::ffi::OsStr,
 ) -> Result<ExitCode> {
@@ -1369,17 +1392,44 @@ fn provision_runtime(
         config: runtime.clone(),
         toolchain: manifest.toolchain.clone(),
     };
-    let record = crate::runtime::provision(&runtime, &provisioned, &repository_url, &into)?;
+    // Read and check the --toolchain file before anything is built or installed, so a bad
+    // entry refuses by name without leaving a half-provisioned directory behind.
+    let toolchain_entries = match toolchain_file {
+        Some(file) => Some(read_toolchain_file(file)?),
+        None => None,
+    };
+    if let Some(entries) = &toolchain_entries {
+        for (tool, source) in entries {
+            crate::runtime::parse_tool_source(tool, source)?;
+        }
+    }
+    let record = crate::runtime::provision_with_toolchain(
+        &runtime,
+        &provisioned,
+        &repository_url,
+        &into,
+        toolchain_entries.as_ref(),
+    )?;
     let partial = into.join(".fleet.json.partial");
     fs::copy(&fleet_file, &partial)?;
     fs::rename(&partial, into.join("fleet.json"))?;
-    eprintln!(
-        "ccid runtime-provision: {} and {} written; a runtime with {}={} uses them without nix",
-        record.display(),
-        into.join("fleet.json").display(),
-        crate::runtime::PROVISIONED_ENV,
-        into.display()
-    );
+    if toolchain_entries.is_some() {
+        eprintln!(
+            "ccid runtime-provision: {} and {} written; a runtime with {}={} uses them without nix",
+            record.display(),
+            into.join("toolchain.json").display(),
+            crate::runtime::PROVISIONED_ENV,
+            into.display()
+        );
+    } else {
+        eprintln!(
+            "ccid runtime-provision: {} and {} written; a runtime with {}={} uses them without nix",
+            record.display(),
+            into.join("fleet.json").display(),
+            crate::runtime::PROVISIONED_ENV,
+            into.display()
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 

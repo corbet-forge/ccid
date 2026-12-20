@@ -368,14 +368,15 @@ impl Held {
     }
 }
 
-/// `toolchain_ensure`: returns holding the main lock SHARED, provisioning
-/// under the exclusive lock when needed. Every failure path drops both files
-/// (releasing their locks) and leaves the toolchains as they are.
-pub fn ensure(
+/// The shared-first lock protocol behind [`ensure`] and [`ensure_exact_toolchain`]: readiness
+/// probed under the admission gate and a shared main lock, provisioning only under the exclusive
+/// main lock (never by upgrading a shared hold), readiness checked again after installing.
+fn ensure_with(
     lock_file: &Path,
-    want: &Want,
     timeout: Duration,
     environment: &Environment,
+    ready: &dyn Fn(&Environment) -> Result<bool>,
+    install: &dyn Fn(&Environment) -> Result<()>,
 ) -> Result<Held> {
     let gate_path = {
         let mut name = lock_file.as_os_str().to_owned();
@@ -387,7 +388,7 @@ pub fn ensure(
     acquire(&gate, Mode::Exclusive, timeout, "admission gate")?;
     for _ in 0..MAX_ROUNDS {
         acquire(&main, Mode::Shared, timeout, "shared toolchain")?;
-        if ready(want, environment)? {
+        if ready(environment)? {
             // Warm: the gate goes, main stays shared for the job.
             gate.unlock()?;
             drop(gate);
@@ -397,9 +398,9 @@ pub fn ensure(
         // take main exclusive. New readers now queue at the gate.
         main.unlock()?;
         acquire(&main, Mode::Exclusive, timeout, "exclusive toolchain")?;
-        if !ready(want, environment)? {
-            install(want, environment)?;
-            if !ready(want, environment)? {
+        if !ready(environment)? {
+            install(environment)?;
+            if !ready(environment)? {
                 return Err(failure(
                     "toolchain-lock: toolchain still not ready after install",
                 ));
@@ -410,6 +411,131 @@ pub fn ensure(
     Err(failure(format!(
         "toolchain-lock: toolchain not ready after {MAX_ROUNDS} rounds"
     )))
+}
+
+/// `toolchain_ensure`: returns holding the main lock SHARED, provisioning
+/// under the exclusive lock when needed. Every failure path drops both files
+/// (releasing their locks) and leaves the toolchains as they are.
+pub fn ensure(
+    lock_file: &Path,
+    want: &Want,
+    timeout: Duration,
+    environment: &Environment,
+) -> Result<Held> {
+    ensure_with(
+        lock_file,
+        timeout,
+        environment,
+        &|environment| ready(want, environment),
+        &|environment| install(want, environment),
+    )
+}
+
+/// Read-only probe for one exact toolchain: it runs, and its installed components include cargo
+/// and rustc (the components a minimal install is given besides the compiler itself).
+fn exact_ready(name: &str, environment: &Environment) -> bool {
+    if !succeeds("rustup", &["run", name, "rustc", "--version"], environment) {
+        return false;
+    }
+    let Some(components) = listing(
+        "rustup",
+        &["component", "list", "--toolchain", name, "--installed"],
+        environment,
+    ) else {
+        return false;
+    };
+    ["cargo", "rustc"]
+        .iter()
+        .all(|component| components.lines().any(|line| line.starts_with(component)))
+}
+
+/// Install one exact toolchain (`1.98.0`, `nightly-2026-01-15`, ...) when it is missing: a minimal
+/// profile plus the cargo and rustc components; an installed toolchain missing one of them gets
+/// just that component added. Call under the exclusive lock only.
+fn install_exact_toolchain(name: &str, environment: &Environment) -> Result<()> {
+    fs::create_dir_all(absolute(environment, "CARGO_HOME")?)?;
+    if !succeeds("rustup", &["run", name, "rustc", "--version"], environment) {
+        mutate(
+            "rustup",
+            &[
+                "toolchain",
+                "install",
+                name,
+                "--profile",
+                "minimal",
+                "--component",
+                "cargo",
+                "--component",
+                "rustc",
+            ],
+            environment,
+        )?;
+        return Ok(());
+    }
+    let components = listing(
+        "rustup",
+        &["component", "list", "--toolchain", name, "--installed"],
+        environment,
+    )
+    .ok_or_else(|| failure(format!("toolchain-lock: cannot list {name} components")))?;
+    for component in ["cargo", "rustc"] {
+        if !components.lines().any(|line| line.starts_with(component)) {
+            mutate(
+                "rustup",
+                &["component", "add", component, "--toolchain", name],
+                environment,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The directory of an installed exact toolchain: the parent of the `bin` holding its cargo
+/// (`rustup which --toolchain <name> cargo`), else the standard `<RUSTUP_HOME>/toolchains/<name>`.
+fn exact_directory(name: &str, environment: &Environment) -> Result<PathBuf> {
+    if let Some(cargo) = listing(
+        "rustup",
+        &["which", "--toolchain", name, "cargo"],
+        environment,
+    ) {
+        let cargo = PathBuf::from(cargo.trim_end());
+        if let Some(directory) = cargo.parent().and_then(|bin| bin.parent()) {
+            if directory.is_dir() {
+                return Ok(directory.to_owned());
+            }
+        }
+    }
+    let directory = absolute(environment, "RUSTUP_HOME")?
+        .join("toolchains")
+        .join(name);
+    if directory.is_dir() {
+        Ok(directory)
+    } else {
+        Err(failure(format!(
+            "toolchain-lock: rustup reports toolchain {name} but its directory {} is not there",
+            directory.display()
+        )))
+    }
+}
+
+/// [`ensure`] for one exact toolchain: under the same shared-first lock, install it when it is
+/// missing (minimal profile, cargo and rustc) and return its directory, the lock held shared.
+pub fn ensure_exact_toolchain(
+    lock_file: &Path,
+    name: &str,
+    timeout: Duration,
+    environment: &Environment,
+) -> Result<PathBuf> {
+    let held = ensure_with(
+        lock_file,
+        timeout,
+        environment,
+        &|environment| Ok(exact_ready(name, environment)),
+        &|environment| install_exact_toolchain(name, environment),
+    )?;
+    let directory = exact_directory(name, environment);
+    drop(held);
+    directory
 }
 
 /// [`ensure`] for a host that must not install anything (a runtime provisioned by an earlier step,
