@@ -1168,11 +1168,11 @@ fn drifted_adapters_pass_when_the_previous_release_accepts_them_and_not_otherwis
     );
 }
 
-/// The channel lists up to three previous releases: a repository rendered two releases back passes (the second entry), one rendered three
-/// releases back is refused (the fourth entry is never asked).
+/// The channel lists up to four previous releases: a repository rendered four releases back passes (the fourth entry), one rendered five
+/// releases back is refused (the fifth entry is never asked).
 #[cfg(unix)]
 #[test]
-fn a_repository_two_releases_back_passes_and_three_back_is_refused() {
+fn a_repository_four_releases_back_passes_and_five_back_is_refused() {
     let root = forgejo_repository(&forgejo_manifest("runs_on='heavy'\npaths=['src/**']\n"));
     render(root.path(), false).unwrap();
     let workflow = root.path().join(".forgejo/workflows/ci.yml");
@@ -1181,7 +1181,7 @@ fn a_repository_two_releases_back_passes_and_three_back_is_refused() {
         fs::read_to_string(&workflow).unwrap()
     );
     fs::write(&workflow, drifted).unwrap();
-    let revisions: Vec<String> = (1..=4).map(|n| format!("{n}").repeat(40)).collect();
+    let revisions: Vec<String> = (1..=5).map(|n| format!("{n}").repeat(40)).collect();
     // each fake release accepts or refuses by its exit status; `accepting` names the one that renders this repository
     let run = |accepting: usize| {
         let tools = tempfile::tempdir().unwrap();
@@ -1217,7 +1217,8 @@ fn a_repository_two_releases_back_passes_and_three_back_is_refused() {
         Some(0),
         "three releases back is still the third entry"
     );
-    assert_eq!(run(3), Some(2), "the fourth entry is never asked");
+    assert_eq!(run(3), Some(0), "four releases back is the fourth entry");
+    assert_eq!(run(4), Some(2), "the fifth entry is never asked");
 }
 
 #[test]

@@ -3,7 +3,7 @@
 //! `job-run` refuses a repository whose generated adapters differ from what the running ccid renders. When a release changes the
 //! rendered bytes and the channel moves to it, every repository not yet re-rendered would fail at once (2026-11-17: infra's render
 //! job within seconds of the a37dbc7 bump, rolled back). The channel therefore also names the PREVIOUS releases, newest first, at most
-//! three (`MAX_PREVIOUS`); the single-object form of the first version is read as a list of one:
+//! four (`MAX_PREVIOUS`); the single-object form of the first version is read as a list of one:
 //!
 //! ```json
 //! "previous": [ { "default": {"revision": "...", "sha256": "..."}, "classes": { "linux": {...} } }, ... ]
@@ -24,7 +24,7 @@ use std::{
 
 const DRIFT: &str = "Generated job adapters have drifted";
 /// Older releases whose output is still accepted; further entries of the channel list are ignored.
-const MAX_PREVIOUS: usize = 3;
+const MAX_PREVIOUS: usize = 4;
 
 /// `render --check`, accepting the previous channel release's output as well.
 pub fn check(
@@ -260,9 +260,14 @@ mod tests {
             1,
             "the single-object form"
         );
-        // four copies of the same (valid) entry: only MAX_PREVIOUS are considered
-        channel["previous"] =
-            Value::Array(vec![single.clone(), single.clone(), single.clone(), single]);
+        // five copies of the same (valid) entry: only MAX_PREVIOUS are considered
+        channel["previous"] = Value::Array(vec![
+            single.clone(),
+            single.clone(),
+            single.clone(),
+            single.clone(),
+            single,
+        ]);
         fs::write(&file, channel.to_string()).unwrap();
         assert_eq!(previous_binaries(&environment, OWN).len(), MAX_PREVIOUS);
     }
