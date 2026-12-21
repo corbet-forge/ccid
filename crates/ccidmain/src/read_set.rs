@@ -29,7 +29,12 @@
 //! The result is printed as a `cache_inputs` line for the check; nothing is written to the
 //! repository. The key mechanism adds every lock and ecosystem manifest to a narrowed declaration
 //! by itself.
+pub mod flake_reads;
+pub mod script_reads;
+
+#[cfg(unix)]
 use crate::Result;
+#[cfg(unix)]
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -38,13 +43,17 @@ use std::{
 };
 
 /// The variable `ccid check` sets in the environment of every check command.
+#[cfg(unix)]
 const MARKER: &str = "CCID_TARGET_LOCK_HELD";
 /// Where `ccid check` stages a copy of the checkout below its target directory.
+#[cfg(unix)]
 const STAGE: &str = ".ccid/source-v1";
 /// Tool state inside a checkout, never a check input.
+#[cfg(unix)]
 const TOOL_STATE: [&str; 3] = [".git", ".ccid", ".moon"];
 
 /// How a path was observed.
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Seen {
     /// Opened, stat'ed, executed: it exists and was looked at.
@@ -105,8 +114,58 @@ pub(crate) fn unescape(text: &str) -> Vec<u8> {
     out
 }
 
+/// Normalize a POSIX path lexically, matching Python's `posixpath.normpath`.
+pub(super) fn posix_normpath(path: &str) -> String {
+    if path.is_empty() {
+        return ".".to_owned();
+    }
+    let initial_slashes = if path.starts_with("//") && !path.starts_with("///") {
+        2
+    } else if path.starts_with('/') {
+        1
+    } else {
+        0
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in path.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp != ".."
+            || (initial_slashes == 0 && parts.is_empty())
+            || matches!(parts.last(), Some(&".."))
+        {
+            parts.push(comp);
+        } else if !parts.is_empty() {
+            parts.pop();
+        }
+    }
+    let mut out = String::with_capacity(path.len());
+    for _ in 0..initial_slashes {
+        out.push('/');
+    }
+    out.push_str(&parts.join("/"));
+    if out.is_empty() {
+        ".".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Join two POSIX paths, matching Python's `posixpath.join(base, rel)`.
+pub(super) fn posix_join(base: &str, rel: &str) -> String {
+    if rel.starts_with('/') {
+        rel.to_owned()
+    } else if base.is_empty() || base.ends_with('/') {
+        format!("{base}{rel}")
+    } else {
+        format!("{base}/{rel}")
+    }
+}
+
 /// The end of a quoted string that starts at `start` (an opening `"`): the index after the
 /// closing quote.
+#[cfg(unix)]
 fn quoted_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut index = start + 1;
     while index < bytes.len() {
@@ -121,6 +180,7 @@ fn quoted_end(bytes: &[u8], start: usize) -> Option<usize> {
 
 /// The top-level arguments of a syscall line's argument list (the text between the first `(`
 /// and its matching `)`), split at commas outside quotes, brackets and braces.
+#[cfg(unix)]
 fn arguments(line: &str) -> Option<(Vec<&str>, &str)> {
     let open = line.find('(')?;
     let bytes = line.as_bytes();
@@ -152,6 +212,7 @@ fn arguments(line: &str) -> Option<(Vec<&str>, &str)> {
 }
 
 /// `"…"` as bytes.
+#[cfg(unix)]
 fn string_argument(argument: &str) -> Option<Vec<u8>> {
     let inner = argument.strip_prefix('"')?;
     // A truncated string (`"…"...`) is not a path.
@@ -161,6 +222,7 @@ fn string_argument(argument: &str) -> Option<Vec<u8>> {
 
 /// The path of a decorated descriptor (`AT_FDCWD</dir>`, `3</file>`). Descriptors that are not
 /// files (`pipe:[…]`, `socket:[…]`, `anon_inode:[…]`) have no path.
+#[cfg(unix)]
 fn decoration(argument: &str) -> Option<Vec<u8>> {
     let open = argument.find('<')?;
     let inner = argument[open + 1..].strip_suffix('>')?;
@@ -168,6 +230,7 @@ fn decoration(argument: &str) -> Option<Vec<u8>> {
 }
 
 /// `a` joined with `b` (absolute `b` wins) and `.`/`..` resolved lexically.
+#[cfg(unix)]
 fn join(base: &Path, relative: &[u8]) -> PathBuf {
     let relative = Path::new(OsStr::from_bytes(relative));
     let joined = if relative.is_absolute() {
@@ -190,12 +253,14 @@ fn join(base: &Path, relative: &[u8]) -> PathBuf {
 
 /// The result of a syscall line: `Some(false)` for a failed lookup (ENOENT, ENOTDIR), `Some(true)`
 /// otherwise; `None` when the line has no result (unfinished, a signal).
+#[cfg(unix)]
 fn outcome(rest: &str) -> Option<bool> {
     let result = rest.trim_start().strip_prefix('=')?.trim_start();
     Some(!(result.starts_with("-1 ENOENT") || result.starts_with("-1 ENOTDIR")))
 }
 
 /// The returned descriptor's decoration (`= 3</path>`).
+#[cfg(unix)]
 fn returned_path(rest: &str) -> Option<Vec<u8>> {
     let result = rest.trim_start().strip_prefix('=')?.trim_start();
     let digits = result.bytes().take_while(u8::is_ascii_digit).count();
@@ -206,6 +271,7 @@ fn returned_path(rest: &str) -> Option<Vec<u8>> {
 }
 
 /// One process's trace, as events in order.
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Event {
     /// A child process was created.
@@ -219,6 +285,7 @@ pub(crate) enum Event {
 }
 
 /// The events of one per-process trace file (`strace -ff -y -v`).
+#[cfg(unix)]
 pub(crate) fn events(text: &str) -> Vec<Event> {
     let mut out = Vec::new();
     let mut cwd: Option<PathBuf> = None;
@@ -349,6 +416,7 @@ pub(crate) fn events(text: &str) -> Vec<Event> {
 }
 
 /// The stage root named by the check marker in an `execve` environment array, if present.
+#[cfg(unix)]
 fn marker_stage(environment: &str) -> Option<PathBuf> {
     let prefix = format!("\"{MARKER}=");
     let start = environment.find(&prefix)?;
@@ -360,6 +428,7 @@ fn marker_stage(environment: &str) -> Option<PathBuf> {
 
 /// The observations of the check's own processes, from per-process traces keyed by pid. The
 /// initial process starts in `start_cwd`, outside the check.
+#[cfg(unix)]
 pub(crate) fn check_observations(
     traces: &BTreeMap<u32, Vec<Event>>,
     start_cwd: &Path,
@@ -410,6 +479,7 @@ pub(crate) fn check_observations(
 }
 
 /// What a check's inputs generalise to.
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Inputs {
     /// Git glob pathspecs, sorted.
@@ -419,6 +489,7 @@ pub(crate) struct Inputs {
 }
 
 /// A literal path component as a git glob (metacharacters escaped).
+#[cfg(unix)]
 fn glob_literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for character in text.chars() {
@@ -431,6 +502,7 @@ fn glob_literal(text: &str) -> String {
 }
 
 /// The repository-relative form of `path` under one of `roots`, `None` when outside all of them.
+#[cfg(unix)]
 fn relative_to<'a>(path: &'a Path, roots: &[PathBuf]) -> Option<&'a Path> {
     roots.iter().find_map(|root| path.strip_prefix(root).ok())
 }
@@ -444,6 +516,7 @@ fn relative_to<'a>(path: &'a Path, roots: &[PathBuf]) -> Option<&'a Path> {
 /// machine. Applied only to a lookup that missed: a repository may really hold a `lib*.so`
 /// file, and a missed configuration name such as `ccache.conf` can matter (its creation changes
 /// the build), so neither is dropped by this rule.
+#[cfg(unix)]
 fn missed_linker_probe(name: &str) -> bool {
     if name == "glibc-hwcaps" || name == "tmpfs" || name.starts_with("-l") {
         return true;
@@ -466,6 +539,7 @@ fn missed_linker_probe(name: &str) -> bool {
 }
 
 /// Generalise observations to git globs at `depth` path components.
+#[cfg(unix)]
 pub(crate) fn generalise(
     observations: &[(PathBuf, Seen)],
     roots: &[PathBuf],
@@ -908,5 +982,5 @@ mod run {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

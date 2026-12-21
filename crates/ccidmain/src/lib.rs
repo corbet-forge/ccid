@@ -32,7 +32,6 @@ pub mod job_run;
 pub mod jobs;
 mod narrowing;
 mod pack;
-#[cfg(unix)]
 pub mod read_set;
 pub mod release;
 pub mod render;

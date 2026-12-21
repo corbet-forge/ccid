@@ -320,6 +320,16 @@ enum Action {
         #[arg(long)]
         no_verify: bool,
     },
+    /// Parse flake evaluation strace logs, compute lock deltas, perturb lock metadata, and select touched checks.
+    FlakeReads {
+        #[command(subcommand)]
+        action: ccid::read_set::flake_reads::Action,
+    },
+    /// Parse script-test strace logs and enforce declared-input guards.
+    ScriptReads {
+        #[command(subcommand)]
+        action: ccid::read_set::script_reads::Action,
+    },
 }
 
 fn main() -> ExitCode {
@@ -968,6 +978,24 @@ fn main() -> ExitCode {
                 Ok(code) => ExitCode::from(code),
                 Err(error) => {
                     eprintln!("ccid measure-inputs: {error}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        Action::FlakeReads { action } => {
+            return match ccid::read_set::flake_reads::run(&action) {
+                Ok(code) => ExitCode::from(code),
+                Err(error) => {
+                    eprintln!("ccid flake-reads: {error}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        Action::ScriptReads { action } => {
+            return match ccid::read_set::script_reads::run(&action) {
+                Ok(code) => ExitCode::from(code),
+                Err(error) => {
+                    eprintln!("ccid script-reads: {error}");
                     ExitCode::from(2)
                 }
             };
