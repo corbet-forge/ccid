@@ -223,7 +223,14 @@ pub fn admit(env: &mut Environment) -> Result<()> {
         .transpose()?
         .unwrap_or(0);
     let deadline = Instant::now() + Duration::from_secs(wait);
-    if let Some(limit) = value(env, MEMORY_PSI_ENV) {
+    if cida_gate_requested(env)? {
+        #[cfg(target_os = "linux")]
+        cida_memory_gate(env, deadline)?;
+        #[cfg(not(target_os = "linux"))]
+        return Err(failure(
+            "Configured memory pressure admission requires Linux",
+        ));
+    } else if let Some(limit) = value(env, MEMORY_PSI_ENV) {
         let limit = pressure_limit_of(MEMORY_PSI_ENV, &limit)?;
         let gate = memory_gate_file(env);
         let outcome = memory_gate(limit, deadline, gate.as_deref(), &MEMORY_PACE, &mut || {
@@ -488,6 +495,381 @@ fn memory_gate(
             waited: started.elapsed(),
         });
     }
+}
+
+/// Whether the `cida` memory gate is asked for: `CI_MEMORY_GATE` accepts only
+/// `"cida"` (any other non-empty value is a configuration error that fails
+/// closed at once); `CI_MAX_MEMORY_PSI_AVG60` or either `CIDA_ADMIT_*` pressure
+/// gate variable in `env` also activates it. A lone `CI_MAX_MEMORY_PSI_AVG10`
+/// keeps the legacy single-threshold gate.
+fn cida_gate_requested(env: &Environment) -> Result<bool> {
+    if let Some(gate) = value(env, "CI_MEMORY_GATE") {
+        if gate == "cida" {
+            return Ok(true);
+        }
+        return Err(failure(format!(
+            "CI_MEMORY_GATE must be \"cida\", not {gate:?}"
+        )));
+    }
+    Ok(value(env, MEMORY_PSI_AVG60_ENV).is_some()
+        || value(env, "CIDA_ADMIT_PRESSURE_AVG60_GATE").is_some()
+        || value(env, "CIDA_ADMIT_PRESSURE_AVG10_GATE").is_some())
+}
+
+const MEMORY_PSI_AVG60_ENV: &str = "CI_MAX_MEMORY_PSI_AVG60";
+
+/// The outcome of the `cida` memory gate: the passage plus the first and last
+/// readings and the last decision's reasons, for the completion event.
+#[cfg(target_os = "linux")]
+struct CidaGate {
+    passage: Passage,
+    first: cida::admit::probe::Snapshot,
+    last: cida::admit::probe::Snapshot,
+    reasons: Vec<String>,
+    waited: Duration,
+}
+
+#[cfg(target_os = "linux")]
+impl CidaGate {
+    fn event(&self, settings: &cida::admit::Settings, paced: bool) -> serde_json::Value {
+        let passage = match self.passage {
+            Passage::Clear => "clear",
+            Passage::Released => "released",
+            Passage::Expired => "expired",
+        };
+        json!({"event":"memory-pressure","gate":"cida",
+            "avg10_limit":settings.pressure_avg10_gate,"avg60_limit":settings.pressure_avg60_gate,
+            "some_avg10":self.first.psi_some_avg10,"last_some_avg10":self.last.psi_some_avg10,
+            "some_avg60":self.first.psi_some_avg60,"last_some_avg60":self.last.psi_some_avg60,
+            "reasons":self.reasons,
+            "waited_seconds":(self.waited.as_secs_f64() * 10.0).round() / 10.0,
+            "passage":passage,"paced":paced})
+    }
+}
+
+/// Build `cida::admit::Settings` from `env` (never the process environment):
+/// `Settings::default()` overlaid with every `CIDA_ADMIT_*` variable present,
+/// then the `CI_MAX_MEMORY_PSI_AVG60` / `CI_MAX_MEMORY_PSI_AVG10` overrides on
+/// top of the pressure gates. Invalid or out-of-range values are hard
+/// configuration errors. `cida`'s own `validate` is private, so the ranges it
+/// enforces are re-checked here against the values (the defaults themselves
+/// stay `cida`'s; no gate constant is duplicated).
+#[cfg(target_os = "linux")]
+fn cida_settings(env: &Environment) -> Result<cida::admit::Settings> {
+    use cida::admit::Settings;
+    let mut settings = Settings::default();
+    let take_u64 = |name: &str, slot: &mut u64| -> Result<()> {
+        if let Some(text) = value(env, name) {
+            *slot = text
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| failure(format!("{name} value '{text}' is not a number")))?;
+        }
+        Ok(())
+    };
+    let take_f64 = |name: &str, slot: &mut f64| -> Result<()> {
+        if let Some(text) = value(env, name) {
+            *slot = text
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| failure(format!("{name} value '{text}' is not a number")))?;
+        }
+        Ok(())
+    };
+    take_u64("CIDA_ADMIT_RESERVE_MIB", &mut settings.reserve_mib)?;
+    take_u64(
+        "CIDA_ADMIT_ARC_CREDIT_PERCENT",
+        &mut settings.arc_credit_percent,
+    )?;
+    take_f64(
+        "CIDA_ADMIT_PRESSURE_AVG60_GATE",
+        &mut settings.pressure_avg60_gate,
+    )?;
+    take_f64(
+        "CIDA_ADMIT_PRESSURE_AVG10_GATE",
+        &mut settings.pressure_avg10_gate,
+    )?;
+    take_f64(
+        "CIDA_ADMIT_REFAULT_GATE_PER_S",
+        &mut settings.refault_gate_per_s,
+    )?;
+    take_f64(
+        "CIDA_ADMIT_SWAPOUT_GATE_PER_S",
+        &mut settings.swapout_gate_per_s,
+    )?;
+    take_u64(
+        "CIDA_ADMIT_REFAULT_WINDOW_MS",
+        &mut settings.refault_window_ms,
+    )?;
+    take_u64(
+        "CIDA_ADMIT_DEFAULT_PEAK_MIB",
+        &mut settings.default_peak_mib,
+    )?;
+    take_u64(
+        "CIDA_ADMIT_UNMEASURED_PEAK_MIB",
+        &mut settings.unmeasured_peak_mib,
+    )?;
+    take_u64(
+        "CIDA_ADMIT_PEAK_MARGIN_PERCENT",
+        &mut settings.peak_margin_percent,
+    )?;
+    if let Some(text) = value(env, "CIDA_ADMIT_PEAK_WINDOW") {
+        settings.peak_window = text.trim().parse::<usize>().map_err(|_| {
+            failure(format!(
+                "CIDA_ADMIT_PEAK_WINDOW value '{text}' is not a number"
+            ))
+        })?;
+    }
+    take_u64(
+        "CIDA_ADMIT_RESERVATION_TTL_S",
+        &mut settings.reservation_ttl_s,
+    )?;
+    take_u64(
+        "CIDA_ADMIT_STOP_FACTOR_PERCENT",
+        &mut settings.stop_factor_percent,
+    )?;
+    if let Some(text) = value(env, "CIDA_ADMIT_STOP_SAMPLES") {
+        settings.stop_samples = text.trim().parse::<u32>().map_err(|_| {
+            failure(format!(
+                "CIDA_ADMIT_STOP_SAMPLES value '{text}' is not a number"
+            ))
+        })?;
+    }
+    take_u64("CIDA_ADMIT_GROWTH_WINDOW_S", &mut settings.growth_window_s)?;
+    take_u64(
+        "CIDA_ADMIT_CONFIRM_INTERVAL_MS",
+        &mut settings.confirm_interval_ms,
+    )?;
+    if let Some(text) = value(env, "CIDA_ADMIT_STOPS_FILE") {
+        settings.stops_file = Some(text);
+    }
+    take_u64("CIDA_ADMIT_GRACE_S", &mut settings.grace_s)?;
+    if let Some(text) = value(env, "CIDA_ADMIT_STOPPABLE_CLASSES") {
+        settings.stoppable_classes = text
+            .split(',')
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect();
+    }
+    if let Some(text) = value(env, "CIDA_ADMIT_NOTIFY_CMD") {
+        settings.notify_cmd = Some(text);
+    }
+    if let Some(text) = value(env, MEMORY_PSI_AVG60_ENV) {
+        settings.pressure_avg60_gate = pressure_limit_of(MEMORY_PSI_AVG60_ENV, &text)?;
+    }
+    if let Some(text) = value(env, MEMORY_PSI_ENV) {
+        settings.pressure_avg10_gate = pressure_limit_of(MEMORY_PSI_ENV, &text)?;
+    }
+    validate_cida_settings(&settings)?;
+    Ok(settings)
+}
+
+/// The range rules `cida::Settings::validate` enforces; repeated here because
+/// that method is private, so an out-of-range overlay still fails closed as a
+/// configuration error instead of silently deciding with it.
+#[cfg(target_os = "linux")]
+fn validate_cida_settings(settings: &cida::admit::Settings) -> Result<()> {
+    let bad = |what: &str| failure(format!("{what} is out of range"));
+    if settings.arc_credit_percent > 100 {
+        return Err(bad("arc_credit_percent"));
+    }
+    if !settings.pressure_avg60_gate.is_finite() || settings.pressure_avg60_gate < 0.0 {
+        return Err(bad("pressure_avg60_gate"));
+    }
+    if !settings.pressure_avg10_gate.is_finite() || settings.pressure_avg10_gate < 0.0 {
+        return Err(bad("pressure_avg10_gate"));
+    }
+    if !settings.refault_gate_per_s.is_finite() || settings.refault_gate_per_s < 0.0 {
+        return Err(bad("refault_gate_per_s"));
+    }
+    if !settings.swapout_gate_per_s.is_finite() || settings.swapout_gate_per_s < 0.0 {
+        return Err(bad("swapout_gate_per_s"));
+    }
+    if settings.peak_margin_percent == 0 {
+        return Err(bad("peak_margin_percent"));
+    }
+    if settings.peak_window == 0 {
+        return Err(bad("peak_window"));
+    }
+    if settings.stop_factor_percent < 100 {
+        return Err(bad("stop_factor_percent"));
+    }
+    if settings.stop_samples == 0 {
+        return Err(bad("stop_samples"));
+    }
+    if settings.confirm_interval_ms == 0 {
+        return Err(bad("confirm_interval_ms"));
+    }
+    if settings.grace_s == 0 {
+        return Err(bad("grace_s"));
+    }
+    Ok(())
+}
+
+/// The `cida` request and peak for one ccid check: class `CI_MEMORY_CLASS`
+/// (default `"ci"`), one start wanted, no floor, and the peak from
+/// `CI_MEMORY_PEAK_MIB`, else the `CIDA_ADMIT_STATE` peaks file the `cida` CLI
+/// maintains, else `cida`'s default peak for the class. Reserved KiB is read
+/// from the same state directory only when `CIDA_ADMIT_STATE` is set.
+#[cfg(target_os = "linux")]
+fn cida_request(
+    env: &Environment,
+    settings: &cida::admit::Settings,
+) -> Result<(cida::admit::Request, cida::admit::PeakSource)> {
+    use cida::admit::{peaks, PeakSource, Request};
+    let class = value(env, "CI_MEMORY_CLASS").unwrap_or_else(|| "ci".to_string());
+    let peak_mib = value(env, "CI_MEMORY_PEAK_MIB")
+        .map(|text| positive(&text, "CI_MEMORY_PEAK_MIB"))
+        .transpose()?;
+    let state_dir = value(env, "CIDA_ADMIT_STATE").map(std::path::PathBuf::from);
+    let reserved_kib = state_dir.as_deref().map_or(0, |dir| {
+        cida::admit::reserved_now_count(dir, settings, None, None)
+    });
+    let request = Request {
+        class,
+        peak_mib,
+        want: 1,
+        floor_slots: 0,
+        running_slots: 0,
+        cgroup: None,
+        state_dir: state_dir
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("")),
+        json: false,
+        reserved_kib,
+    };
+    let peak = if peak_mib.is_some() {
+        PeakSource::Declared(peak_mib.unwrap_or(0).saturating_mul(1024))
+    } else if let Some(dir) = &state_dir {
+        cida::admit::resolve_peak(&request, settings, &peaks::load(dir))
+    } else {
+        PeakSource::Default(settings.default_peak_mib.saturating_mul(1024))
+    };
+    Ok((request, peak))
+}
+
+/// Pass the `cida` memory gate: allow at once on the first reading without the
+/// release gate; otherwise report the wait, poll every `pace.poll` until
+/// `until`, and once allowed take `.memory-gate` non-blocking, re-read and
+/// re-decide inside it, holding it for `pace.settle` in a background thread.
+/// Never refuses on pressure: when the wait runs out the check starts anyway.
+/// A probe error fails closed at once.
+#[cfg(target_os = "linux")]
+fn cida_gate<P: cida::admit::probe::Probe + ?Sized>(
+    probe: &P,
+    settings: &cida::admit::Settings,
+    request: &cida::admit::Request,
+    peak: cida::admit::PeakSource,
+    until: Instant,
+    gate: Option<&Path>,
+    pace: &Pace,
+) -> Result<CidaGate> {
+    let started = Instant::now();
+    let decide = |snapshot: &cida::admit::probe::Snapshot| {
+        cida::admit::decide_with_reserved(snapshot, settings, request, peak, request.reserved_kib)
+    };
+    let first = probe.snapshot(Duration::ZERO).map_err(|e| {
+        failure(format!(
+            "cannot read memory pressure for cida admission: {e}"
+        ))
+    })?;
+    let first_decision = decide(&first);
+    if first_decision.allow {
+        return Ok(CidaGate {
+            passage: Passage::Clear,
+            first: first.clone(),
+            last: first,
+            reasons: first_decision.reasons,
+            waited: Duration::ZERO,
+        });
+    }
+    event(json!({"event":"memory-pressure-wait","gate":"cida",
+        "avg10_limit":settings.pressure_avg10_gate,"avg60_limit":settings.pressure_avg60_gate,
+        "some_avg10":first.psi_some_avg10,"some_avg60":first.psi_some_avg60,
+        "reasons":first_decision.reasons}));
+    let mut last = first.clone();
+    let mut reasons = first_decision.reasons.clone();
+    loop {
+        let now = Instant::now();
+        if now >= until || INTERRUPTED.load(Ordering::SeqCst) {
+            return Ok(CidaGate {
+                passage: Passage::Expired,
+                first,
+                last,
+                reasons,
+                waited: started.elapsed(),
+            });
+        }
+        thread::sleep(pace.poll.min(until - now));
+        last = probe.snapshot(Duration::ZERO).map_err(|e| {
+            failure(format!(
+                "cannot read memory pressure for cida admission: {e}"
+            ))
+        })?;
+        let decision = decide(&last);
+        reasons = decision.reasons.clone();
+        if !decision.allow {
+            continue;
+        }
+        let Some(path) = gate else {
+            return Ok(CidaGate {
+                passage: Passage::Released,
+                first,
+                last,
+                reasons,
+                waited: started.elapsed(),
+            });
+        };
+        let Ok(file) = fs::OpenOptions::new().write(true).open(path) else {
+            continue;
+        };
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        last = probe.snapshot(Duration::ZERO).map_err(|e| {
+            failure(format!(
+                "cannot read memory pressure for cida admission: {e}"
+            ))
+        })?;
+        let decision = decide(&last);
+        reasons = decision.reasons.clone();
+        if !decision.allow {
+            continue;
+        }
+        let settle = pace.settle;
+        thread::spawn(move || {
+            thread::sleep(settle);
+            drop(file);
+        });
+        return Ok(CidaGate {
+            passage: Passage::Released,
+            first,
+            last,
+            reasons,
+            waited: started.elapsed(),
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cida_memory_gate(env: &Environment, deadline: Instant) -> Result<()> {
+    let settings = cida_settings(env)?;
+    let (request, peak) = cida_request(env, &settings)?;
+    let gate = memory_gate_file(env);
+    let probe = cida::admit::probe::RollingProbe::new("/proc", "/sys/fs/cgroup");
+    let outcome = cida_gate(
+        &probe,
+        &settings,
+        &request,
+        peak,
+        deadline,
+        gate.as_deref(),
+        &MEMORY_PACE,
+    )?;
+    event(outcome.event(&settings, gate.is_some()));
+    Ok(())
 }
 
 fn io_pressure(text: &str, maximum: f64) -> Result<f64> {
@@ -895,6 +1277,222 @@ mod tests {
         assert!(!holds_reservation(&child, &dir));
         let _ = fs::remove_dir_all(&dir);
     }
+    #[cfg(all(test, target_os = "linux"))]
+    mod cida_tests {
+        use super::*;
+        use cida::admit::probe::{Probe, Snapshot};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// A fake `cida` probe handing back stored snapshots in order; the last repeats.
+        struct SeqProbe {
+            snapshots: Vec<Snapshot>,
+            next: AtomicUsize,
+        }
+
+        impl SeqProbe {
+            fn new(snapshots: Vec<Snapshot>) -> Self {
+                SeqProbe {
+                    snapshots,
+                    next: AtomicUsize::new(0),
+                }
+            }
+        }
+
+        impl Probe for SeqProbe {
+            fn snapshot(&self, _window: Duration) -> std::result::Result<Snapshot, String> {
+                let index = self.next.fetch_add(1, Ordering::SeqCst);
+                Ok(self.snapshots[index.min(self.snapshots.len() - 1)].clone())
+            }
+        }
+
+        struct FailProbe;
+
+        impl Probe for FailProbe {
+            fn snapshot(&self, _window: Duration) -> std::result::Result<Snapshot, String> {
+                Err("unreadable: memory pressure".to_string())
+            }
+        }
+
+        fn snapshot(avg10: f64, avg60: f64) -> Snapshot {
+            Snapshot {
+                mem_available: 64 * 1024 * 1024,
+                arc_size: None,
+                arc_c_min: None,
+                psi_some_avg10: avg10,
+                psi_some_avg60: avg60,
+                refaults_per_s: None,
+                swapout_per_s: None,
+                caller_current: None,
+                caller_limit: None,
+                caller_cgroup_path: None,
+            }
+        }
+
+        fn gate(
+            probe: &dyn Probe,
+            settings: &cida::admit::Settings,
+            until: Instant,
+            gate: Option<&Path>,
+        ) -> Result<CidaGate> {
+            let request = cida::admit::Request {
+                class: "ci".to_string(),
+                peak_mib: None,
+                want: 1,
+                floor_slots: 0,
+                running_slots: 0,
+                cgroup: None,
+                state_dir: PathBuf::new(),
+                json: false,
+                reserved_kib: 0,
+            };
+            let peak =
+                cida::admit::PeakSource::Default(settings.default_peak_mib.saturating_mul(1024));
+            cida_gate(probe, settings, &request, peak, until, gate, &quick())
+        }
+
+        #[test]
+        fn clear_on_first_reading_needs_no_gate() {
+            let settings = cida::admit::Settings::default();
+            let probe = SeqProbe::new(vec![snapshot(0.5, 0.5)]);
+            let gate_path = gate_file("cida-clear");
+            let passed = gate(
+                &probe,
+                &settings,
+                Instant::now() + Duration::from_secs(60),
+                Some(&gate_path),
+            )
+            .unwrap();
+            assert_eq!(passed.passage, Passage::Clear);
+            assert_eq!(passed.waited, Duration::ZERO);
+            let other = fs::OpenOptions::new().write(true).open(&gate_path).unwrap();
+            other.try_lock().unwrap();
+            let event = passed.event(&settings, true);
+            assert_eq!(event["gate"], "cida");
+            assert_eq!(event["avg60_limit"], 1.0);
+            assert_eq!(event["avg10_limit"], 5.0);
+            assert_eq!(event["some_avg60"], 0.5);
+            assert_eq!(event["some_avg10"], 0.5);
+        }
+
+        #[test]
+        fn avg60_refusal_waits_and_releases_below_it() {
+            let settings = cida::admit::Settings::default();
+            // avg60 at the gate refuses even with avg10 below its gate; then drops.
+            let probe = SeqProbe::new(vec![
+                snapshot(0.0, 2.0),
+                snapshot(0.0, 2.0),
+                snapshot(0.0, 0.5),
+                snapshot(0.0, 0.5),
+            ]);
+            let gate_path = gate_file("cida-avg60-wait");
+            let passed = gate(
+                &probe,
+                &settings,
+                Instant::now() + Duration::from_secs(60),
+                Some(&gate_path),
+            )
+            .unwrap();
+            assert_eq!(passed.passage, Passage::Released);
+            // The refusal that released the check is over, so `reasons` is
+            // empty at release; the first reading still refused on pressure.
+            assert!(passed.reasons.is_empty(), "{:?}", passed.reasons);
+            assert_eq!(passed.first.psi_some_avg60, 2.0);
+            assert!(
+                passed.waited >= Duration::from_millis(20),
+                "{:?}",
+                passed.waited
+            );
+        }
+
+        #[test]
+        fn recheck_inside_the_gate_keeps_waiting_when_refused_again() {
+            let settings = cida::admit::Settings::default();
+            let mut swapping = snapshot(6.0, 0.0);
+            swapping.refaults_per_s = Some(900.0);
+            swapping.swapout_per_s = Some(2000.0);
+            // Refused on avg10 (with refaults/swapping), allowed outside the
+            // gate, refused again inside it, then allowed for good.
+            let probe = SeqProbe::new(vec![
+                swapping.clone(),
+                snapshot(0.0, 0.0),
+                swapping.clone(),
+                snapshot(0.0, 0.0),
+                snapshot(0.0, 0.0),
+            ]);
+            let gate_path = gate_file("cida-recheck");
+            let passed = gate(
+                &probe,
+                &settings,
+                Instant::now() + Duration::from_secs(60),
+                Some(&gate_path),
+            )
+            .unwrap();
+            assert_eq!(passed.passage, Passage::Released);
+            assert_eq!(passed.last.psi_some_avg10, 0.0);
+        }
+
+        #[test]
+        fn wait_expiry_starts_anyway() {
+            let settings = cida::admit::Settings::default();
+            let probe = SeqProbe::new(vec![snapshot(9.0, 9.0)]);
+            let gate_path = gate_file("cida-expired");
+            let passed = gate(
+                &probe,
+                &settings,
+                Instant::now() + Duration::from_millis(80),
+                Some(&gate_path),
+            )
+            .unwrap();
+            assert_eq!(passed.passage, Passage::Expired);
+            assert!(passed.reasons.contains(&"pressure".to_string()));
+        }
+
+        #[test]
+        fn probe_error_fails_closed() {
+            let settings = cida::admit::Settings::default();
+            let probe = FailProbe;
+            assert!(gate(
+                &probe,
+                &settings,
+                Instant::now() + Duration::from_secs(60),
+                None,
+            )
+            .is_err());
+        }
+
+        #[test]
+        fn activation_and_settings_errors_fail_closed() {
+            let bogus = Environment::from([("CI_MEMORY_GATE".into(), "bogus".into())]);
+            assert!(cida_gate_requested(&bogus).is_err());
+            let cida_only = Environment::from([("CI_MEMORY_GATE".into(), "cida".into())]);
+            assert!(cida_gate_requested(&cida_only).unwrap());
+            let avg60 = Environment::from([(MEMORY_PSI_AVG60_ENV.into(), "2".into())]);
+            assert!(cida_gate_requested(&avg60).unwrap());
+            let legacy = Environment::from([(MEMORY_PSI_ENV.into(), "5".into())]);
+            assert!(!cida_gate_requested(&legacy).unwrap());
+            let none_env = Environment::default();
+            assert!(!cida_gate_requested(&none_env).unwrap());
+
+            let bad_number =
+                Environment::from([("CIDA_ADMIT_PRESSURE_AVG60_GATE".into(), "soon".into())]);
+            assert!(cida_settings(&bad_number).is_err());
+            let out_of_range =
+                Environment::from([("CIDA_ADMIT_ARC_CREDIT_PERCENT".into(), "101".into())]);
+            assert!(cida_settings(&out_of_range).is_err());
+            let overridden = Environment::from([
+                (MEMORY_PSI_AVG60_ENV.into(), "2.5".into()),
+                (MEMORY_PSI_ENV.into(), "7.5".into()),
+            ]);
+            let settings = cida_settings(&overridden).unwrap();
+            assert_eq!(settings.pressure_avg60_gate, 2.5);
+            assert_eq!(settings.pressure_avg10_gate, 7.5);
+            // `cida_request` without state resolves to the default peak.
+            let (request, peak) = cida_request(&Environment::default(), &settings).unwrap();
+            assert_eq!(request.class, "ci");
+            assert!(matches!(peak, cida::admit::PeakSource::Default(_)));
+        }
+    }
+
     #[test]
     fn unusable_ledger_degrades_to_the_state_check() {
         let blocked = scratch("blocked");

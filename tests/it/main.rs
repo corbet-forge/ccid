@@ -69,8 +69,12 @@ const PLACEMENT_FIXTURE: &str = concat!(
 /// a ccid child would otherwise wait for the host's memory or I/O pressure inside a test whose own
 /// `CI_TIMEOUT` is seconds (2026-12-19: seven deadline failures at load 190 to 200, each child held
 /// 30 s by the memory-pressure gate). A test that exercises a gate sets it itself, after `new`.
-const MACHINE_ADMISSION: [&str; 8] = [
+const MACHINE_ADMISSION: [&str; 14] = [
     "CI_MAX_MEMORY_PSI_AVG10",
+    "CI_MAX_MEMORY_PSI_AVG60",
+    "CI_MEMORY_GATE",
+    "CI_MEMORY_CLASS",
+    "CI_MEMORY_PEAK_MIB",
     "CI_MAX_IO_PSI_AVG10",
     "CI_ADMISSION_WAIT_SECONDS",
     "CI_MIN_AVAILABLE_MB",
@@ -78,6 +82,8 @@ const MACHINE_ADMISSION: [&str; 8] = [
     "CCID_ADMISSION_HELD",
     "HEAVY_LOCK",
     "HEAVY_LOCK_HELD",
+    "CIDA_ADMIT_STATE",
+    "CIDA_ADMIT_PRESSURE_AVG60_GATE",
 ];
 
 /// The heavy-eval lock of this test process: never the machine's (2026-12-19 a test run hung an hour
@@ -126,6 +132,16 @@ fn isolate(command: &mut std::process::Command) {
         .map(|(name, _)| name)
         .chain(command.get_envs().map(|(name, _)| name.to_owned()))
         .filter(|name| name.to_string_lossy().starts_with("CCID_"))
+        .collect();
+    for name in named {
+        command.env_remove(name);
+    }
+    // Every `CIDA_ADMIT_` name the host exported: the `cida` gate reads them
+    // from the environment a test child receives, so none may leak in.
+    let named: Vec<std::ffi::OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .chain(command.get_envs().map(|(name, _)| name.to_owned()))
+        .filter(|name| name.to_string_lossy().starts_with("CIDA_ADMIT_"))
         .collect();
     for name in named {
         command.env_remove(name);

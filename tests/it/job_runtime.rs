@@ -591,6 +591,73 @@ fn the_memory_pressure_gate_needs_no_reservation_and_reports_its_passage() {
     );
 }
 
+/// The `cida` memory gate reaches the check through `ccid job-run`: with
+/// permissive `CIDA_ADMIT_*` overrides the check reports the `cida` event
+/// (`gate`, both limits, both readings) and starts; an unknown gate name is a
+/// configuration error, not a wait.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_cida_memory_gate_reports_its_passage_and_refuses_bogus_configuration() {
+    let fixture = Fixture::new("true", "");
+    let output = fixture
+        .command(&[
+            ("CI_MIN_AVAILABLE_MB", ""),
+            ("CI_MEMORY_GATE", "cida"),
+            ("CI_ADMISSION_WAIT_SECONDS", "5"),
+            // Permissive overrides: pressure gates far above any host reading
+            // and a zero reserve, so the budget never refuses on this host.
+            ("CIDA_ADMIT_PRESSURE_AVG60_GATE", "100"),
+            ("CIDA_ADMIT_PRESSURE_AVG10_GATE", "100"),
+            ("CIDA_ADMIT_RESERVE_MIB", "0"),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let events: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let gate = events
+        .iter()
+        .find(|event| event["event"] == "memory-pressure")
+        .unwrap_or_else(|| panic!("no memory-pressure event\n{}", text(&output)));
+    assert_eq!(gate["gate"], "cida");
+    assert_eq!(gate["avg60_limit"], 100.0);
+    assert_eq!(gate["avg10_limit"], 100.0);
+    assert!(gate["some_avg60"].is_number(), "{}", text(&output));
+    assert!(gate["some_avg10"].is_number(), "{}", text(&output));
+    assert!(gate["last_some_avg60"].is_number(), "{}", text(&output));
+    assert!(gate["last_some_avg10"].is_number(), "{}", text(&output));
+    assert!(gate["reasons"].is_array(), "{}", text(&output));
+    assert!(gate["waited_seconds"].is_number());
+    assert_eq!(gate["passage"], "clear");
+    // An unknown gate name fails closed at once.
+    let output = fixture
+        .command(&[("CI_MEMORY_GATE", "bogus")])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{}", text(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("CI_MEMORY_GATE"),
+        "{}",
+        text(&output)
+    );
+    // An out-of-range `CIDA_ADMIT_*` override is also a hard error, not a wait.
+    let output = fixture
+        .command(&[
+            ("CI_MEMORY_GATE", "cida"),
+            ("CIDA_ADMIT_ARC_CREDIT_PERCENT", "101"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{}", text(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("arc_credit_percent"),
+        "{}",
+        text(&output)
+    );
+}
+
 #[test]
 fn without_the_runtime_a_job_runs_as_before() {
     let probe = "env > \"$OUT/env\"; echo probe-on-stderr >&2";

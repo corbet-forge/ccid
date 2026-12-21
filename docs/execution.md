@@ -95,8 +95,36 @@ reservation or replacement for the runner's concurrent-job policy.
 Two gates read the host's pressure stall information before a check's commands start, each
 only when its variable is set, and both independent of the reservation above:
 
-- **Memory** (`CI_MAX_MEMORY_PSI_AVG10`, greater than 0 and at most 100): `some avg10` of
-  `/proc/pressure/memory`, the share of the last ten seconds in which at least one task stalled
+- **Memory** (`CI_MEMORY_GATE=cida`, or `CI_MAX_MEMORY_PSI_AVG60`, or either
+  `CIDA_ADMIT_PRESSURE_AVG60_GATE` / `CIDA_ADMIT_PRESSURE_AVG10_GATE`): the single
+  authoritative decision of the `cida` crate's `admit` gate (`cida::admit::decide`),
+  instead of a second hardcoded guard here. Its defaults are `some avg60` 1.0 % and
+  `some avg10` 5.0 % of `/proc/pressure/memory`, refaults 500 per second and
+  swap-outs 1000 per second (each refusing only together with real pressure at the
+  avg10 gate), a 16384 MiB reserve, and a 3072 MiB default peak; every limit is
+  settable with the corresponding `CIDA_ADMIT_*` variable (for example
+  `CIDA_ADMIT_PRESSURE_AVG60_GATE`, `CIDA_ADMIT_RESERVE_MIB`,
+  `CIDA_ADMIT_DEFAULT_PEAK_MIB`), and `CI_MAX_MEMORY_PSI_AVG60` /
+  `CI_MAX_MEMORY_PSI_AVG10` override the two pressure gates on top. The class is
+  `CI_MEMORY_CLASS` (default `ci`), one start is wanted, and the peak comes from
+  `CI_MEMORY_PEAK_MIB`, else from the `CIDA_ADMIT_STATE` peaks file, else the
+  default; live reservations in that state directory count against the budget.
+  Allowed at the first reading, the check starts at once without the release gate.
+  Refused, it reports `memory-pressure-wait` and polls every 10 seconds (a rolling
+  probe, so no extra sleep per tick) for up to `CI_ADMISSION_WAIT_SECONDS`
+  (default 0); once allowed it takes `.memory-gate` non-blocking, re-reads and
+  re-decides inside it, and keeps it 10 seconds in the background, so waiting
+  checks are released one at a time. When the wait runs out the check **starts
+  anyway**, exactly as the legacy gate below. Every check reports one
+  `memory-pressure` event with `gate: "cida"`, `avg10_limit`, `avg60_limit`,
+  `some_avg10` / `last_some_avg10`, `some_avg60` / `last_some_avg60`, `reasons`,
+  `waited_seconds`, `passage` (`clear`, `released` or `expired`) and `paced`.
+  An unreadable probe or an invalid configuration (including any
+  `CI_MEMORY_GATE` other than `cida`) fails closed at once, never a wait.
+  Configuring this gate off Linux fails closed with
+  `Configured memory pressure admission requires Linux`.
+- **Memory, legacy** (`CI_MAX_MEMORY_PSI_AVG10` only, greater than 0 and at most 100):
+  `some avg10` of `/proc/pressure/memory`, the share of the last ten seconds in which at least one task stalled
   on memory (reclaim, refaults, swap-in). `some` and not `full`: on a many-core host `full`
   (every task stalled at the same time) stays near zero until the host already thrashes. Swap
   that is merely occupied stalls nobody and holds no check back. Below the limit the check
