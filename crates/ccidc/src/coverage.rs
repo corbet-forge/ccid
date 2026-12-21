@@ -19,6 +19,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs,
+    io::Write,
     path::{Component, Path, PathBuf},
     process::Command,
     str::FromStr,
@@ -1645,6 +1646,14 @@ pub enum Action {
         #[arg(long, default_value = ".ci/ccid.toml")]
         manifest: PathBuf,
     },
+    /// Run `cargo llvm-cov --no-fail-fast` on the stable toolchain, refusing
+    /// nightly-only flags (`--branch`, `--doctests`, `--mcdc`).
+    #[command(disable_help_flag = true)]
+    Stable {
+        /// Arguments forwarded to `cargo llvm-cov --no-fail-fast`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 /// The manifest subset the coverage commands read; every other table is ignored.
@@ -1787,6 +1796,7 @@ pub fn run(action: Action) -> Result<u8> {
             let environment: Environment = std::env::vars_os().collect();
             run_coverage(&target, &repo, &manifest, &environment)
         }
+        Action::Stable { args } => stable(&args),
     }
 }
 
@@ -2202,6 +2212,436 @@ pub fn run_coverage(
         }
     }
     outcome
+}
+
+const NIGHTLY_ONLY_FLAGS: [&str; 3] = ["--branch", "--doctests", "--mcdc"];
+const DEFAULT_STABLE_TARGET_DIR: &str = "target/llvm-cov-target";
+const DEFAULT_COVERAGE_DOC_HINT: &str =
+    "use line/region coverage on stable ('-C instrument-coverage').";
+const STABLE_HELP_NOTE: &str =
+    "coverage: cargo llvm-cov on the stable toolchain; --branch, --doctests and --mcdc are refused (nightly-only).";
+
+/// Refuse `cargo llvm-cov` flags that require a nightly toolchain.
+pub fn validate_stable_args(args: &[String]) -> std::result::Result<(), &'static str> {
+    for arg in args {
+        for flag in NIGHTLY_ONLY_FLAGS {
+            if arg == flag
+                || arg
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.starts_with('='))
+            {
+                return Err(flag);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stable_with_env(
+    cargo: &OsStr,
+    args: &[String],
+    environment: &Environment,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<u8> {
+    if let Err(flag) = validate_stable_args(args) {
+        let hint = variable(environment, "COVERAGE_DOC_HINT")
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| DEFAULT_COVERAGE_DOC_HINT.to_owned());
+        writeln!(
+            stderr,
+            "coverage: {flag} is nightly-only (it needs a second compiler and a second copy of every crate in the cache)."
+        )?;
+        writeln!(stderr, "coverage: {hint}")?;
+        return Ok(2);
+    }
+
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        writeln!(stdout, "{STABLE_HELP_NOTE}")?;
+        stdout.flush()?;
+    }
+
+    let mut command = Command::new(cargo);
+    command.arg("llvm-cov").arg("--no-fail-fast").args(args);
+    command.env_clear().envs(environment);
+    if variable(environment, "CARGO_LLVM_COV_TARGET_DIR").is_none() {
+        command.env("CARGO_LLVM_COV_TARGET_DIR", DEFAULT_STABLE_TARGET_DIR);
+    }
+
+    let status = command
+        .status()
+        .map_err(|error| failure(format!("cannot start {}: {error}", cargo.to_string_lossy())))?;
+    let code = status
+        .code()
+        .map_or(1, |code| u8::try_from(code).unwrap_or(1));
+    Ok(code)
+}
+
+/// Run `cargo llvm-cov --no-fail-fast <args...>` with a caller-supplied `cargo`
+/// executable, refusing nightly-only flags (`--branch`, `--doctests`, `--mcdc`)
+/// before spawning.
+pub fn stable_with_cargo(cargo: &OsStr, args: &[String]) -> Result<u8> {
+    let environment: Environment = std::env::vars_os().collect();
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    stable_with_env(cargo, args, &environment, &mut stdout, &mut stderr)
+}
+
+/// `ccid coverage stable`: run `cargo llvm-cov --no-fail-fast <args...>` on the
+/// stable toolchain, refusing nightly-only flags with exit code 2.
+pub fn stable(args: &[String]) -> Result<u8> {
+    stable_with_cargo(OsStr::new("cargo"), args)
+}
+
+#[cfg(test)]
+mod stable_tests {
+    use super::*;
+    use clap::{CommandFactory, Parser};
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        action: Action,
+    }
+
+    fn owned(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn validate_stable_args_refuses_nightly_flags() {
+        for flag in ["--branch", "--doctests", "--mcdc"] {
+            assert_eq!(validate_stable_args(&owned(&[flag])), Err(flag));
+            assert_eq!(validate_stable_args(&owned(&["--lcov", flag])), Err(flag));
+            let with_value = format!("{flag}=true");
+            assert_eq!(
+                validate_stable_args(&owned(&["--lcov", &with_value])),
+                Err(flag)
+            );
+        }
+        assert_eq!(
+            validate_stable_args(&owned(&["--doctests", "--branch"])),
+            Err("--doctests")
+        );
+    }
+
+    #[test]
+    fn validate_stable_args_accepts_stable_and_empty_args() {
+        assert_eq!(validate_stable_args(&[]), Ok(()));
+        assert_eq!(
+            validate_stable_args(&owned(&[
+                "--workspace",
+                "--all-targets",
+                "--lcov",
+                "--output-path",
+                "cov/lcov.info",
+            ])),
+            Ok(())
+        );
+        assert_eq!(validate_stable_args(&owned(&["--json"])), Ok(()));
+        assert_eq!(validate_stable_args(&owned(&["--help"])), Ok(()));
+        assert_eq!(validate_stable_args(&owned(&["-h"])), Ok(()));
+        assert_eq!(validate_stable_args(&owned(&["--branch-like"])), Ok(()));
+    }
+
+    #[test]
+    fn cli_parses_stable_subcommand_and_forwards_help_flags() {
+        let help = TestCli::command().render_help().to_string();
+        assert!(help.contains("stable"), "coverage help:\n{help}");
+
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["coverage", "stable"], &[]),
+            (
+                &["coverage", "stable", "--lcov", "--branch"],
+                &["--lcov", "--branch"],
+            ),
+            (&["coverage", "stable", "--help"], &["--help"]),
+            (&["coverage", "stable", "-h"], &["-h"]),
+            (&["coverage", "stable", "--", "--help"], &["--help"]),
+            (
+                &["coverage", "stable", "--workspace", "--", "--nocapture"],
+                &["--workspace", "--", "--nocapture"],
+            ),
+        ];
+        for (argv, expected) in cases {
+            let parsed = TestCli::try_parse_from(*argv)
+                .unwrap_or_else(|error| panic!("parse {argv:?}: {error}"));
+            match parsed.action {
+                Action::Stable { args } => assert_eq!(args, owned(expected)),
+                _ => panic!("expected Action::Stable for {argv:?}"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use super::*;
+        use std::process::Stdio;
+
+        fn write_stub_cargo(path: &Path, exit_code: u8) {
+            let script = format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$@\" > \"$STUB_ARGS\"\n\
+                 printf '%s\\n' \"${{CARGO_LLVM_COV_TARGET_DIR}}\" > \"$STUB_DIR\"\n\
+                 exit {exit_code}\n"
+            );
+            let mut child = Command::new("sh")
+                .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+                .arg(path)
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("spawn sh to write stub");
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(script.as_bytes())
+                .expect("write stub");
+            assert!(child.wait().expect("wait stub writer").success());
+        }
+
+        fn base_env(args_file: &Path, dir_file: &Path) -> Environment {
+            let mut env = Environment::new();
+            if let Some(path) = std::env::var_os("PATH") {
+                env.insert("PATH".into(), path);
+            }
+            env.insert("STUB_ARGS".into(), args_file.as_os_str().to_owned());
+            env.insert("STUB_DIR".into(), dir_file.as_os_str().to_owned());
+            env
+        }
+
+        #[test]
+        fn stable_refuses_nightly_flags_without_invoking_cargo() {
+            let work = tempfile::tempdir().expect("tempdir");
+            let stub = work.path().join("cargo");
+            let args_file = work.path().join("args");
+            let dir_file = work.path().join("dir");
+            write_stub_cargo(&stub, 0);
+
+            for (argv, flag) in [
+                (owned(&["--lcov", "--branch"]), "--branch"),
+                (owned(&["--doctests"]), "--doctests"),
+                (owned(&["--mcdc"]), "--mcdc"),
+                (owned(&["--branch=true"]), "--branch"),
+            ] {
+                let _ = fs::remove_file(&args_file);
+                let env = base_env(&args_file, &dir_file);
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                let code = stable_with_env(stub.as_os_str(), &argv, &env, &mut stdout, &mut stderr)
+                    .expect("refusal returns exit code");
+                assert_eq!(code, 2);
+                assert!(!args_file.exists(), "cargo must not run for {flag}");
+                assert!(stdout.is_empty());
+                let stderr_text = String::from_utf8(stderr).expect("utf8 stderr");
+                assert_eq!(
+                    stderr_text,
+                    format!(
+                        "coverage: {flag} is nightly-only (it needs a second compiler and a second copy of every crate in the cache).\n\
+                         coverage: {DEFAULT_COVERAGE_DOC_HINT}\n"
+                    )
+                );
+            }
+        }
+
+        #[test]
+        fn stable_passes_args_and_defaults_target_dir_when_unset_or_empty() {
+            let work = tempfile::tempdir().expect("tempdir");
+            let stub = work.path().join("cargo");
+            let args_file = work.path().join("args");
+            let dir_file = work.path().join("dir");
+            write_stub_cargo(&stub, 0);
+
+            let argv = owned(&[
+                "--workspace",
+                "--all-targets",
+                "--lcov",
+                "--output-path",
+                "cov/lcov.info",
+            ]);
+
+            for explicit in [None, Some("")] {
+                let _ = fs::remove_file(&args_file);
+                let _ = fs::remove_file(&dir_file);
+                let mut env = base_env(&args_file, &dir_file);
+                if let Some(value) = explicit {
+                    env.insert("CARGO_LLVM_COV_TARGET_DIR".into(), value.into());
+                }
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                let code = stable_with_env(stub.as_os_str(), &argv, &env, &mut stdout, &mut stderr)
+                    .expect("stable invocation");
+                assert_eq!(code, 0);
+                assert!(stdout.is_empty());
+                assert!(stderr.is_empty());
+                let recorded_args = fs::read_to_string(&args_file).expect("args file");
+                let expected_args = [
+                    "llvm-cov",
+                    "--no-fail-fast",
+                    "--workspace",
+                    "--all-targets",
+                    "--lcov",
+                    "--output-path",
+                    "cov/lcov.info",
+                ]
+                .join("\n")
+                    + "\n";
+                assert_eq!(recorded_args, expected_args);
+                assert_eq!(
+                    fs::read_to_string(&dir_file).expect("dir file"),
+                    format!("{DEFAULT_STABLE_TARGET_DIR}\n")
+                );
+            }
+        }
+
+        #[test]
+        fn stable_preserves_custom_target_dir() {
+            let work = tempfile::tempdir().expect("tempdir");
+            let stub = work.path().join("cargo");
+            let args_file = work.path().join("args");
+            let dir_file = work.path().join("dir");
+            write_stub_cargo(&stub, 0);
+
+            let mut env = base_env(&args_file, &dir_file);
+            env.insert("CARGO_LLVM_COV_TARGET_DIR".into(), "/tmp/cov-custom".into());
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = stable_with_env(
+                stub.as_os_str(),
+                &owned(&["--json"]),
+                &env,
+                &mut stdout,
+                &mut stderr,
+            )
+            .expect("stable invocation");
+            assert_eq!(code, 0);
+            assert_eq!(
+                fs::read_to_string(&dir_file).expect("dir file"),
+                "/tmp/cov-custom\n"
+            );
+        }
+
+        #[test]
+        fn stable_propagates_nonzero_child_exit_code() {
+            let work = tempfile::tempdir().expect("tempdir");
+            let stub = work.path().join("cargo");
+            let args_file = work.path().join("args");
+            let dir_file = work.path().join("dir");
+            write_stub_cargo(&stub, 101);
+
+            let env = base_env(&args_file, &dir_file);
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = stable_with_env(
+                stub.as_os_str(),
+                &owned(&["--workspace"]),
+                &env,
+                &mut stdout,
+                &mut stderr,
+            )
+            .expect("nonzero exit propagated");
+            assert_eq!(code, 101);
+        }
+
+        #[test]
+        fn stable_doc_hint_overrides_second_stderr_line() {
+            let work = tempfile::tempdir().expect("tempdir");
+            let stub = work.path().join("cargo");
+            let args_file = work.path().join("args");
+            let dir_file = work.path().join("dir");
+            write_stub_cargo(&stub, 0);
+
+            let mut env = base_env(&args_file, &dir_file);
+            env.insert("COVERAGE_DOC_HINT".into(), "custom coverage hint.".into());
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = stable_with_env(
+                stub.as_os_str(),
+                &owned(&["--branch"]),
+                &env,
+                &mut stdout,
+                &mut stderr,
+            )
+            .expect("refusal");
+            assert_eq!(code, 2);
+            assert!(!args_file.exists());
+            let stderr_text = String::from_utf8(stderr).expect("utf8 stderr");
+            assert_eq!(
+                stderr_text,
+                "coverage: --branch is nightly-only (it needs a second compiler and a second copy of every crate in the cache).\n\
+                 coverage: custom coverage hint.\n"
+            );
+        }
+
+        #[test]
+        fn stable_help_prints_note_and_forwards_to_cargo() {
+            let work = tempfile::tempdir().expect("tempdir");
+            let stub = work.path().join("cargo");
+            let args_file = work.path().join("args");
+            let dir_file = work.path().join("dir");
+            write_stub_cargo(&stub, 0);
+
+            for flag in ["--help", "-h"] {
+                let env = base_env(&args_file, &dir_file);
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                let code = stable_with_env(
+                    stub.as_os_str(),
+                    &owned(&[flag]),
+                    &env,
+                    &mut stdout,
+                    &mut stderr,
+                )
+                .expect("help passthrough");
+                assert_eq!(code, 0);
+                assert_eq!(
+                    String::from_utf8(stdout).expect("utf8 stdout"),
+                    format!("{STABLE_HELP_NOTE}\n")
+                );
+                assert!(stderr.is_empty());
+                assert_eq!(
+                    fs::read_to_string(&args_file).expect("args file"),
+                    format!("llvm-cov\n--no-fail-fast\n{flag}\n")
+                );
+            }
+        }
+
+        #[test]
+        fn stable_with_cargo_invokes_stub_and_errors_when_missing() {
+            let work = tempfile::tempdir().expect("tempdir");
+            let stub = work.path().join("cargo");
+            let marker = work.path().join("ran");
+            let script = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                marker.display()
+            );
+            let mut child = Command::new("sh")
+                .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+                .arg(&stub)
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("spawn sh");
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(script.as_bytes())
+                .expect("write stub");
+            assert!(child.wait().expect("wait").success());
+
+            assert_eq!(
+                stable_with_cargo(stub.as_os_str(), &owned(&["--json"])).expect("stub ran"),
+                0
+            );
+            assert_eq!(
+                fs::read_to_string(&marker).expect("marker"),
+                "llvm-cov\n--no-fail-fast\n--json\n"
+            );
+
+            let missing = work.path().join("does-not-exist-cargo");
+            assert!(stable_with_cargo(missing.as_os_str(), &owned(&["--json"])).is_err());
+        }
+    }
 }
 
 #[cfg(test)]
