@@ -93,7 +93,27 @@ pub struct Runner {
     events_to_stderr: bool,
     suppress_stderr: bool,
     suppress_stdout: bool,
+    /// When set, what the commands print is forwarded through this process and the lines that say a test was skipped
+    /// are collected here.
+    pub notices: Option<crate::notices::Notices>,
 }
+/// One forwarding thread of a watched command.
+#[cfg(unix)]
+type Watcher = thread::JoinHandle<(Vec<u8>, crate::tee::Tail)>;
+
+/// Forward both piped streams of `child` as they are written, noting the skip notices in them.
+#[cfg(unix)]
+fn watch(child: &mut OwnedChild, found: &crate::notices::Notices) -> Result<Vec<Watcher>> {
+    use crate::notices::Watched;
+    let (Some(stdout), Some(stderr)) = (child.0.stdout().take(), child.0.stderr().take()) else {
+        return Err(failure("Missing piped output"));
+    };
+    Ok(vec![
+        crate::tee::spawn_tee(stdout, Watched::new(std::io::stdout(), found), false),
+        crate::tee::spawn_tee(stderr, Watched::new(std::io::stderr(), found), false),
+    ])
+}
+
 #[cfg(unix)]
 struct OwnedChild(Box<dyn ChildWrapper>);
 #[cfg(unix)]
@@ -119,6 +139,7 @@ impl Runner {
             events_to_stderr: false,
             suppress_stderr: false,
             suppress_stdout: false,
+            notices: None,
         })
     }
     /// Keep machine-readable stdout separate from process timing diagnostics.
@@ -132,6 +153,7 @@ impl Runner {
             events_to_stderr: self.events_to_stderr,
             suppress_stderr: self.suppress_stderr,
             suppress_stdout: self.suppress_stdout,
+            notices: self.notices.clone(),
         }
     }
     pub fn with_stderr_events(mut self) -> Self {
@@ -253,6 +275,13 @@ impl Runner {
         } else {
             Stdio::inherit()
         });
+        let watched = self
+            .notices
+            .as_ref()
+            .filter(|_| !capture && !self.suppress_stdout && !self.suppress_stderr);
+        if watched.is_some() {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
         let mut command = CommandWrap::from(command);
         #[cfg(unix)]
         command.wrap(process_wrap::std::ProcessGroup::leader());
@@ -261,6 +290,10 @@ impl Runner {
                 .spawn()
                 .map_err(|error| spawn_error(&argv[0], &self.environment, &self.root, error))?,
         );
+        let watchers = match watched {
+            Some(found) => watch(&mut child, found)?,
+            None => Vec::new(),
+        };
         let reader = if capture {
             let stdout = child
                 .0
@@ -317,6 +350,11 @@ impl Runner {
         };
         // Do not let detached descendants retain the shared project cache or pipes.
         let _ = child.0.start_kill();
+        // What the child wrote last is still on its way; a process that left the group may hold the pipes open.
+        let drained = Instant::now() + crate::tee::READER_GRACE;
+        while watchers.iter().any(|watcher| !watcher.is_finished()) && Instant::now() < drained {
+            thread::sleep(Duration::from_millis(5));
+        }
         self.command_event(
             json!({"event":"command", "executable":Path::new(&argv[0]).file_name().map(|s|s.to_string_lossy()), "seconds":started.elapsed().as_secs_f64(), "exit_code":status.code()}),
         );

@@ -37,6 +37,7 @@ pub mod release;
 pub mod render;
 pub mod render_previous;
 pub mod resolve_lock;
+mod skips;
 pub mod verdict;
 
 // Modules that moved to their letter crates, at their old paths.
@@ -490,6 +491,8 @@ fn run_checks_inner(
         // environment. It is orchestration context, never a check input.
         environment.retain(|key, _| !key.to_string_lossy().starts_with("MOON_"));
     }
+    // A run that leaves a receipt may be kept as a pass: what its tests print is watched for skip notices.
+    let recording = environment.contains_key(std::ffi::OsStr::new("CCID_RECEIPT"));
     // ccid records its receipt from the process environment. Checked
     // programs must not inherit it: nested command libraries could write
     // generated receipt files into the otherwise immutable source tree.
@@ -498,6 +501,7 @@ fn run_checks_inner(
         "CCID_TOOL_IDENTITY",
         "CCID_CACHE_CHILD",
         "CCID_CACHE_REPLAY_ONLY",
+        skips::VARIABLE,
     ] {
         environment.remove(std::ffi::OsStr::new(key));
     }
@@ -786,6 +790,24 @@ fn run_checks_inner(
         // Declared fixtures live exactly as long as this check (docs/fixtures.md).
         let mut active = fixtures::start(&runner, &manifest.fixtures, &check.fixtures, None)?;
         active.apply(&mut runner.environment);
+        let skips_file = skips::file(scratch_for_profile.as_deref().unwrap_or(&target), name);
+        if recording {
+            skips::begin(&skips_file)?;
+            set(
+                &mut runner.environment,
+                skips::VARIABLE,
+                skips_file.as_os_str(),
+            );
+            // Output is watched on unix only; elsewhere the run cannot say that nothing was skipped.
+            runner.notices = cfg!(unix).then(Default::default);
+            // libtest and cargo-nextest keep what a passing test prints to themselves: its notice would be lost.
+            set(&mut runner.environment, "RUST_TEST_NOCAPTURE", "1");
+            set(
+                &mut runner.environment,
+                "NEXTEST_SUCCESS_OUTPUT",
+                "immediate",
+            );
+        }
         let outcome: Result<()> = (|| -> Result<()> {
             match check.kind.as_str() {
                 "cargo" => {
@@ -823,8 +845,9 @@ fn run_checks_inner(
                             }
                         }
                     }
-                    let cargo_runner =
+                    let mut cargo_runner =
                         Runner::until(runner.root.clone(), cargo_environment, runner.deadline)?;
+                    cargo_runner.notices = runner.notices.clone();
                     runner.run(&rustc, false)?;
                     for command in commands {
                         cargo_runner.run(&command, false)?;
@@ -868,9 +891,12 @@ fn run_checks_inner(
                 "check {name} failed while stopping its fixtures: {error}"
             ))
         })?;
-        event(
-            json!({"event":"check-success","check":name,"seconds":started.elapsed().as_secs_f64()}),
-        );
+        event(json!({
+            "event": "check-success",
+            "check": name,
+            "seconds": started.elapsed().as_secs_f64(),
+            "skips": skips::report(&skips_file, runner.notices.as_ref()),
+        }));
     }
     if INTERRUPTED.load(Ordering::SeqCst) {
         return Err(failure(

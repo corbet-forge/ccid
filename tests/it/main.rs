@@ -51,6 +51,7 @@ mod resolve_lock;
 mod resolver_config;
 mod retired_mirror;
 mod security;
+mod skips;
 #[cfg(unix)]
 mod surface;
 #[cfg(unix)]

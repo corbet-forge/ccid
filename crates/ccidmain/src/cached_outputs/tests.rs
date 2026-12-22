@@ -37,6 +37,13 @@ fn fixture(outputs: &[&str]) -> tempfile::TempDir {
     git(path, &["init", "--quiet"]);
     git(path, &["add", "."]);
     git(path, &["commit", "--quiet", "-m", "fixture"]);
+    // The receipt of the run that is recorded: no test was skipped.
+    fs::create_dir_all(path.join(".ccid/results")).unwrap();
+    fs::write(
+        path.join(".ccid/results/verify.jsonl"),
+        "{\"event\":\"check-success\",\"check\":\"verify\",\"skips\":{\"known\":true,\"skipped\":[]}}\n",
+    )
+    .unwrap();
     root
 }
 

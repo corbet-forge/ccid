@@ -69,6 +69,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 pub type Environment = BTreeMap<OsString, OsString>;
 
 pub mod fleet;
+pub mod notices;
 pub mod runner;
 pub mod tee;
 #[doc(hidden)]

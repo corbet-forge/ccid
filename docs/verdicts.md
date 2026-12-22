@@ -286,6 +286,28 @@ markers for a cargo check.
 A manifest with `cache_portable` needs a ccid that knows the field, so it lands after the release
 channel names one.
 
+### Skipped tests
+
+A test that finds something missing and returns early ends as passed. A stored pass would then stand
+for a run that tested nothing, so **a run in which a test was skipped is never kept as a verdict**
+(`verdict-skipped` says why), and the executor cache does not replay it: the next run executes. ccid
+learns of a skip in two ways:
+
+* the check is given `CCID_SKIPS`, a file to which a test appends one line, `<test>: <why>`;
+* the lines of the check's output that say so are collected: a line that begins with `skip`,
+  `skipped` or `skipping` (also after libtest's `test <name> ... `), or holds `skipped:`,
+  `... skipped`, `skipped=N` or `N skipped` with `N` above zero. In a run that is recorded, libtest
+  and cargo-nextest are told to show what passing tests print (`RUST_TEST_NOCAPTURE`,
+  `NEXTEST_SUCCESS_OUTPUT`), or the line would be lost.
+
+Output is watched on unix only, so a run elsewhere leaves a verdict for none of its checks.
+The `check-success` event carries `skips: {known, skipped}`. A run that cannot say (`known` is false
+and nothing was said) leaves no verdict either. Tests left out on purpose, `#[ignore]` or a filter,
+are not skips. What ccid cannot see is a test that returns early and says nothing.
+
+A repository that wants its passes reused gives such a test what it needs, or marks it `#[ignore]`
+and runs it where it has it.
+
 ## The record
 
 One JSON file per key: `<CCID_RESULT_CACHE>/verdicts/<key>.json`.

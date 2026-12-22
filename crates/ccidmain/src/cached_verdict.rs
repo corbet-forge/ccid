@@ -2439,6 +2439,20 @@ pub fn record_success(
             }));
             continue;
         }
+        // A run in which a test was skipped did not test everything: it is never kept.
+        let refused = match crate::skips::from_receipt(&entry.root, &entry.check) {
+            Some(skipped) => skipped.first().map(|first| {
+                format!(
+                    "{} line(s) say a test was skipped, the first: {first}",
+                    skipped.len()
+                )
+            }),
+            None => Some("the run does not say whether a test was skipped".to_owned()),
+        };
+        if let Some(reason) = refused {
+            event(json!({"event":"verdict-skipped","check":entry.check,"reason":reason}));
+            continue;
+        }
         let record = Record {
             schema: SCHEMA,
             key: entry.key.clone(),

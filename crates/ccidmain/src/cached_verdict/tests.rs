@@ -84,7 +84,17 @@ fn fixture(name: &str) -> tempfile::TempDir {
     git(path, &["init", "--quiet"]);
     git(path, &["add", "."]);
     git(path, &["commit", "--quiet", "-m", "fixture"]);
+    receipt(path, "verify", &[]);
     root
+}
+
+/// The receipt of a successful run of `check` that skipped these tests.
+fn receipt(root: &Path, check: &str, skipped: &[&str]) {
+    let results = root.join(".ccid/results");
+    fs::create_dir_all(&results).unwrap();
+    let event =
+        json!({"event":"check-success","check":check,"skips":{"known":true,"skipped":skipped}});
+    fs::write(results.join(format!("{check}.jsonl")), format!("{event}\n")).unwrap();
 }
 
 fn check() -> crate::Check {
@@ -2136,6 +2146,10 @@ fn a_proven_run_that_moved_a_file_outside_the_read_set_stores_nothing() {
     assert!(read_record(&directory, &entry.key).unwrap().is_none());
 }
 
+/// What the stubs add to the receipt, as `ccid check` does after a run in which no test was skipped.
+#[cfg(unix)]
+const RECEIPT_LINE: &str = r#"[ -z "$CCID_RECEIPT" ] || echo '{"event":"check-success","check":"verify","skips":{"known":true,"skipped":[]}}' >> "$CCID_RECEIPT""#;
+
 /// A `ccid` on PATH for the executor's nested call: it names this build's revision and runs the
 /// check's script, from the working directory the executor chose (the checkout or a proving copy).
 #[cfg(unix)]
@@ -2144,7 +2158,7 @@ fn stub_ccid(directory: &Path) {
     ccidl::testkit::write_program(
         &path,
         format!(
-            "#!/bin/sh\ncase \"$1\" in\n  source-revision) printf '%s' '{SOURCE_REVISION}' ;;\n  check) exec sh .ci/check.sh ;;\n  *) exit 2 ;;\nesac\n"
+            "#!/bin/sh\ncase \"$1\" in\n  source-revision) printf '%s' '{SOURCE_REVISION}' ;;\n  check) sh .ci/check.sh || exit $?; {RECEIPT_LINE} ;;\n  *) exit 2 ;;\nesac\n"
         ),
     );
 }
@@ -2183,6 +2197,7 @@ echo traced >> "$here/strace-traced"
 env > "$here/strace-env"
 sh .ci/check.sh
 code=$?
+[ $code -ne 0 ] || RECEIPT_LINE
 root=$(pwd)
 {
   printf 'execve("/bin/sh", ["sh", ".ci/check.sh"], ["PATH=/usr/bin", "CCID_TARGET_LOCK_HELD=/nonexistent/stage"]) = 0\n'
@@ -2195,7 +2210,8 @@ root=$(pwd)
   done < "$here/strace-reads"
 } > "$prefix.4242"
 exit $code
-"#,
+"#
+        .replace("RECEIPT_LINE", &format!("{{ {RECEIPT_LINE}; }}")),
     );
 }
 
@@ -3449,4 +3465,34 @@ fn a_runner_never_takes_a_pass_made_elsewhere_unless_the_check_declares_it() {
     let asked = prepared_for(root, &runner, &portable);
     assert_ne!(asked.key, made.key);
     assert_eq!(lookup(&asked, &runner).status, Status::Hit);
+}
+
+#[test]
+fn a_run_in_which_a_test_was_skipped_leaves_no_pass() {
+    let fixture = fixture("skipped");
+    let root = fixture.path();
+    let store = tempfile::tempdir().unwrap();
+    let (lane, runner) = lane_and_runner(store.path());
+    let asked = prepared_for(root, &lane, &check());
+    let directory = store.path().join(STORE_DIR);
+
+    receipt(root, "verify", &["SKIPPED: no sandbox here"]);
+    for (kind, env) in [(ProducerKind::Lane, &lane), (ProducerKind::Ci, &runner)] {
+        record_as(&asked, kind, env);
+        assert!(read_record(&directory, &asked.key).unwrap().is_none());
+    }
+    // A receipt that does not say, or none at all, is no evidence that every test ran.
+    fs::write(
+        root.join(".ccid/results/verify.jsonl"),
+        "{\"event\":\"check-success\",\"check\":\"verify\"}\n",
+    )
+    .unwrap();
+    record_as(&asked, ProducerKind::Lane, &lane);
+    fs::remove_file(root.join(".ccid/results/verify.jsonl")).unwrap();
+    record_as(&asked, ProducerKind::Lane, &lane);
+    assert!(read_record(&directory, &asked.key).unwrap().is_none());
+
+    receipt(root, "verify", &[]);
+    record_as(&asked, ProducerKind::Lane, &lane);
+    assert_eq!(lookup(&asked, &lane).status, Status::Hit);
 }

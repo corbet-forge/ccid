@@ -95,7 +95,8 @@ Before moon runs, `ccid cached` consults the content-keyed verdict store in
 `CCID_RESULT_CACHE/verdicts/`: a land gate writes a verdict for the commit it is
 about to push, and CI's run of the same commit is a hit instead of a second
 verification for every check that declares `cache_portable = true`. Without that,
-a runner reuses only what a runner ran. The key is the tree's content, the **resolved** git-dependency
+a runner reuses only what a runner ran; and a run in which a test was skipped is
+never stored at all. The key is the tree's content, the **resolved** git-dependency
 commits, the tool bytes, the shared profile, the check declaration and declared
 environment, and the verdict epoch — never a path, run id or ambient variable.
 CI accepts only an exact full-key match whose producing ccid binary is on the

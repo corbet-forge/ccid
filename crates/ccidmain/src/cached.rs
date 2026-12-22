@@ -469,6 +469,11 @@ pub(crate) fn run_cached_with_environment(
         }
     }
     let executor_ran = !remaining.is_empty();
+    // A replay of a run in which a test was skipped would be that pass reused: such a check runs again.
+    let force = force
+        || remaining.iter().any(|name| {
+            crate::skips::from_receipt(&root, name).is_some_and(|skipped| !skipped.is_empty())
+        });
     let remaining_names = remaining.join(", ");
     let outcome = if remaining.is_empty() {
         Ok(())

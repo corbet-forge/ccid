@@ -3,6 +3,7 @@
 ## Unreleased
 
 - A runner no longer reuses a result made elsewhere unless the check says it may. Every verdict key now holds `CI`, `ACT`, `GITHUB_ACTIONS`, `FORGEJO_ACTIONS` and `GITEA_ACTIONS`, the executor's own cache is asked for something else on a runner, and on a runner a lane's verdict counts only for a check with the new field `cache_portable = true`. Before this, a test that read one of these variables could be taken as passed on a runner without ever having run there.
+- A run in which a test was skipped is no longer kept as a reusable pass: tests report it in the file `CCID_SKIPS`, or ccid reads it from their output; recorded runs show what passing tests print. See `docs/verdicts.md`.
 - `VERDICT_EPOCH` is 3: every stored verdict misses once.
 
 ## 0.1.1 — 2026-12-20
