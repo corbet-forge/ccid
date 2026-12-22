@@ -3496,3 +3496,37 @@ fn a_run_in_which_a_test_was_skipped_leaves_no_pass() {
     record_as(&asked, ProducerKind::Lane, &lane);
     assert_eq!(lookup(&asked, &lane).status, Status::Hit);
 }
+
+#[test]
+fn the_reason_for_no_verdict_names_every_skipped_test() {
+    let fixture = fixture("skip-names");
+    let root = fixture.path();
+    receipt(root, "verify", &["t_net: no network", "t_tool: no strace"]);
+    let (reason, skipped) = crate::skips::refusal(root, "verify").unwrap();
+    assert!(
+        reason.contains("t_net: no network") && reason.contains("t_tool: no strace"),
+        "{reason}"
+    );
+    assert_eq!(skipped, ["t_net: no network", "t_tool: no strace"]);
+    receipt(root, "verify", &[]);
+    assert!(crate::skips::refusal(root, "verify").is_none());
+    assert!(crate::skips::refusal(root, "other").is_some());
+}
+
+#[test]
+fn a_profile_setting_of_the_environment_is_in_the_key() {
+    let fixture = fixture("profile-setting");
+    let root = fixture.path();
+    let store = tempfile::tempdir().unwrap();
+    let (plain, _) = lane_and_runner(store.path());
+    let mut unchecked = plain.clone();
+    unchecked.insert("CARGO_PROFILE_DEV_OVERFLOW_CHECKS".into(), "false".into());
+    let made = prepared_for(root, &unchecked, &check());
+    receipt(root, "verify", &[]);
+    record_as(&made, ProducerKind::Lane, &unchecked);
+    assert_eq!(lookup(&made, &unchecked).status, Status::Hit);
+    // The pass of the check without overflow checks is not the pass of the check.
+    let asked = prepared_for(root, &plain, &check());
+    assert_ne!(asked.key, made.key);
+    assert_eq!(lookup(&asked, &plain).status, Status::Miss);
+}

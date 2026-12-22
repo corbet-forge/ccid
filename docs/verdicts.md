@@ -286,11 +286,29 @@ markers for a cargo check.
 A manifest with `cache_portable` needs a ccid that knows the field, so it lands after the release
 channel names one.
 
+No check is portable unless it says so, cargo checks included. That could be the default only if the
+key held everything that can change the outcome and the check provably never saw a runner, and
+neither holds:
+
+* The key holds the releases of rustc and cargo (and of `cc`, `c++` and the linker where `CC`,
+  `CXX` or `CI_LINKER` name them), the check's declaration with its features and flags, the declared
+  environment and `CARGO_PROFILE_*`. It holds no identity of the system the check ran on: not the
+  default linker and C compiler, not system libraries and their pkg-config data, not the other
+  programs a test runs, not a Cargo configuration outside the tree.
+* Nothing isolates a cached check. Its environment is cleared, but it can use the network and read
+  paths outside its tree, and ccid does not see that it did.
+* No run ignores the stored verdicts on a schedule, and a verdict has no age limit.
+
+The default needs cargo checks run in a declared package set or image whose identity is in the key,
+with the network off and only the tree and the caches mounted, and a scheduled full run. A
+repository that declares a check portable vouches for these itself.
+
 ### Skipped tests
 
 A test that finds something missing and returns early ends as passed. A stored pass would then stand
 for a run that tested nothing, so **a run in which a test was skipped is never kept as a verdict**
-(`verdict-skipped` says why), and the executor cache does not replay it: the next run executes. ccid
+(`verdict-skipped` says why and lists the lines, a `CCID_SKIPS` line naming its test), and the
+executor cache does not replay it: the next run executes. ccid
 learns of a skip in two ways:
 
 * the check is given `CCID_SKIPS`, a file to which a test appends one line, `<test>: <why>`;

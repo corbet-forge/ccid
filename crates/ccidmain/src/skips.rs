@@ -58,6 +58,26 @@ pub(crate) fn report(file: &Path, notices: Option<&Notices>) -> Value {
     json!({"known": readable && notices.is_some(), "skipped": skipped})
 }
 
+/// Why the last run of `check` may not be kept, with every line that says a test was skipped (one from [`VARIABLE`]
+/// starts with the test's name), or that the run does not say. `None`: nothing was skipped.
+pub(crate) fn refusal(root: &Path, check: &str) -> Option<(String, Vec<String>)> {
+    match from_receipt(root, check) {
+        Some(skipped) if skipped.is_empty() => None,
+        Some(skipped) => Some((
+            format!(
+                "{} line(s) say a test was skipped: {}",
+                skipped.len(),
+                skipped.join("; ")
+            ),
+            skipped,
+        )),
+        None => Some((
+            "the run does not say whether a test was skipped".to_owned(),
+            Vec::new(),
+        )),
+    }
+}
+
 /// The tests the last successful run of `check` skipped, from its receipt; `None` when the receipt does not say.
 pub(crate) fn from_receipt(root: &Path, check: &str) -> Option<Vec<String>> {
     let text =

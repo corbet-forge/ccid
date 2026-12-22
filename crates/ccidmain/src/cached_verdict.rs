@@ -1503,6 +1503,14 @@ fn check_identity_payload(
         };
         declared.insert(name.to_owned(), value);
     }
+    // Cargo takes profile settings from `CARGO_PROFILE_<name>_<setting>` and every such variable reaches the check:
+    // one with overflow checks or debug assertions switched off is another check.
+    declared.extend(environment.iter().filter_map(|(name, value)| {
+        let name = name
+            .to_str()
+            .filter(|name| name.starts_with("CARGO_PROFILE_"))?;
+        Some((name.to_owned(), Some(value.to_string_lossy().into_owned())))
+    }));
     Ok(json!({"declaration": check, "env": declared}))
 }
 
@@ -2440,17 +2448,10 @@ pub fn record_success(
             continue;
         }
         // A run in which a test was skipped did not test everything: it is never kept.
-        let refused = match crate::skips::from_receipt(&entry.root, &entry.check) {
-            Some(skipped) => skipped.first().map(|first| {
-                format!(
-                    "{} line(s) say a test was skipped, the first: {first}",
-                    skipped.len()
-                )
-            }),
-            None => Some("the run does not say whether a test was skipped".to_owned()),
-        };
-        if let Some(reason) = refused {
-            event(json!({"event":"verdict-skipped","check":entry.check,"reason":reason}));
+        if let Some((reason, skipped)) = crate::skips::refusal(&entry.root, &entry.check) {
+            event(
+                json!({"event":"verdict-skipped","check":entry.check,"reason":reason,"skipped":skipped}),
+            );
             continue;
         }
         let record = Record {
