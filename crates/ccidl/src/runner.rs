@@ -101,17 +101,103 @@ pub struct Runner {
 #[cfg(unix)]
 type Watcher = thread::JoinHandle<(Vec<u8>, crate::tee::Tail)>;
 
-/// Forward both piped streams of `child` as they are written, noting the skip notices in them.
+/// The last line a child has written, and when: what a command that its time limit ended was doing.
 #[cfg(unix)]
-fn watch(child: &mut OwnedChild, found: &crate::notices::Notices) -> Result<Vec<Watcher>> {
+#[derive(Default)]
+struct LastLine {
+    line: Vec<u8>,
+    said: Option<(String, Instant)>,
+}
+
+#[cfg(unix)]
+impl LastLine {
+    fn hear(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            if *byte == b'\n' || *byte == b'\r' {
+                let text = String::from_utf8_lossy(&self.line).trim().to_owned();
+                if !text.is_empty() {
+                    self.said = Some((text.chars().take(300).collect(), Instant::now()));
+                }
+                self.line.clear();
+            } else if self.line.len() < 1200 {
+                self.line.push(*byte);
+            }
+        }
+    }
+
+    fn told(&self) -> String {
+        match &self.said {
+            Some((line, when)) => format!(
+                "its last output, {} s before: {line}",
+                when.elapsed().as_secs()
+            ),
+            None => "it had written no output".to_owned(),
+        }
+    }
+}
+
+/// A stream passed on to `out` and listened to for its last line.
+#[cfg(unix)]
+struct Heard<W> {
+    out: W,
+    last: std::sync::Arc<std::sync::Mutex<LastLine>>,
+}
+
+#[cfg(unix)]
+impl<W: std::io::Write> std::io::Write for Heard<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.out.write_all(bytes)?;
+        self.last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hear(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// Forward both piped streams of `child` as they are written, noting the skip notices in them and the last line.
+#[cfg(unix)]
+fn watch(
+    child: &mut OwnedChild,
+    found: Option<&crate::notices::Notices>,
+    last: &std::sync::Arc<std::sync::Mutex<LastLine>>,
+) -> Result<Vec<Watcher>> {
     use crate::notices::Watched;
     let (Some(stdout), Some(stderr)) = (child.0.stdout().take(), child.0.stderr().take()) else {
         return Err(failure("Missing piped output"));
     };
-    Ok(vec![
-        crate::tee::spawn_tee(stdout, Watched::new(std::io::stdout(), found), false),
-        crate::tee::spawn_tee(stderr, Watched::new(std::io::stderr(), found), false),
-    ])
+    let out = Heard {
+        out: std::io::stdout(),
+        last: last.clone(),
+    };
+    let err = Heard {
+        out: std::io::stderr(),
+        last: last.clone(),
+    };
+    Ok(match found {
+        Some(found) => vec![
+            crate::tee::spawn_tee(stdout, Watched::new(out, found), false),
+            crate::tee::spawn_tee(stderr, Watched::new(err, found), false),
+        ],
+        None => vec![
+            crate::tee::spawn_tee(stdout, out, false),
+            crate::tee::spawn_tee(stderr, err, false),
+        ],
+    })
+}
+
+/// What a child wrote last is still on its way once it has ended; a process that left its group may hold the pipes
+/// open, so the wait is bounded.
+#[cfg(unix)]
+fn drain(watchers: &[Watcher]) {
+    let drained = Instant::now() + crate::tee::READER_GRACE;
+    while watchers.iter().any(|watcher| !watcher.is_finished()) && Instant::now() < drained {
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[cfg(unix)]
@@ -275,11 +361,15 @@ impl Runner {
         } else {
             Stdio::inherit()
         });
-        let watched = self
-            .notices
-            .as_ref()
-            .filter(|_| !capture && !self.suppress_stdout && !self.suppress_stderr);
-        if watched.is_some() {
+        // Output is passed through ccid where it is watched for skip notices, and everywhere outside a terminal, so
+        // that a command ended by its time limit can be told by what it said last.
+        let shown = !capture && !self.suppress_stdout && !self.suppress_stderr;
+        let watched = self.notices.as_ref().filter(|_| shown);
+        let listen = shown
+            && (watched.is_some()
+                || !std::io::IsTerminal::is_terminal(&std::io::stdout())
+                || cfg!(test));
+        if listen {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
         }
         let mut command = CommandWrap::from(command);
@@ -290,9 +380,11 @@ impl Runner {
                 .spawn()
                 .map_err(|error| spawn_error(&argv[0], &self.environment, &self.root, error))?,
         );
-        let watchers = match watched {
-            Some(found) => watch(&mut child, found)?,
-            None => Vec::new(),
+        let last = std::sync::Arc::default();
+        let watchers = if listen {
+            watch(&mut child, watched, &last)?
+        } else {
+            Vec::new()
         };
         let reader = if capture {
             let stdout = child
@@ -328,11 +420,22 @@ impl Runner {
                 }
                 let _ = child.0.start_kill();
                 let _ = child.0.wait();
-                let why = if INTERRUPTED.load(Ordering::SeqCst) {
+                drain(&watchers);
+                let mut why = if INTERRUPTED.load(Ordering::SeqCst) {
                     "interrupted"
                 } else {
                     "time limit: it did not end within CI_TIMEOUT, which is no failed assertion"
-                };
+                }
+                .to_owned();
+                if listen {
+                    why.push_str("; ");
+                    why.push_str(
+                        &last
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .told(),
+                    );
+                }
                 return Err(failure(format!(
                     "Check interrupted or timed out; its owned process group/job was terminated ({why})"
                 )));
@@ -355,11 +458,7 @@ impl Runner {
         };
         // Do not let detached descendants retain the shared project cache or pipes.
         let _ = child.0.start_kill();
-        // What the child wrote last is still on its way; a process that left the group may hold the pipes open.
-        let drained = Instant::now() + crate::tee::READER_GRACE;
-        while watchers.iter().any(|watcher| !watcher.is_finished()) && Instant::now() < drained {
-            thread::sleep(Duration::from_millis(5));
-        }
+        drain(&watchers);
         self.command_event(
             json!({"event":"command", "executable":Path::new(&argv[0]).file_name().map(|s|s.to_string_lossy()), "seconds":started.elapsed().as_secs_f64(), "exit_code":status.code()}),
         );
@@ -393,6 +492,32 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_command_ended_by_its_limit_is_told_by_its_last_line_and_its_silence() {
+        let directory = tempfile::tempdir().unwrap();
+        let runner = |seconds| {
+            Runner::new(
+                directory.path().into(),
+                Environment::from([("PATH".into(), std::env::var_os("PATH").unwrap())]),
+                Duration::from_secs(seconds),
+            )
+            .unwrap()
+        };
+        let run = |script: &str| {
+            runner(2)
+                .run(&["sh".into(), "-c".into(), script.into()], false)
+                .unwrap_err()
+                .to_string()
+        };
+        let told = run("echo Checking first; echo 'Checking last' >&2; exec sleep 30");
+        assert!(told.contains("time limit"), "{told}");
+        assert!(told.contains("its last output, "), "{told}");
+        assert!(told.contains("s before: Checking"), "{told}");
+        let told = run("exec sleep 30");
+        assert!(told.contains("it had written no output"), "{told}");
+    }
 
     #[test]
     fn suppressed_streams_discard_output_but_keep_status() {
