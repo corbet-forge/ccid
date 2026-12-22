@@ -303,6 +303,10 @@ The default needs cargo checks run in a declared package set or image whose iden
 with the network off and only the tree and the caches mounted, and a scheduled full run. A
 repository that declares a check portable vouches for these itself.
 
+What helps without it is on one machine. A gate that runs the jobs there may keep its own record of a
+pass and not run them again while everything the run rests on is unchanged. Such a record belongs to
+that gate: it is no verdict, ccid neither writes nor reads it, and it counts nowhere else.
+
 ### Skipped tests
 
 A test that finds something missing and returns early ends as passed. A stored pass would then stand
