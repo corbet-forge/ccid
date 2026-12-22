@@ -6,6 +6,10 @@ fn environment() -> Environment {
     for name in [
         "CI_COMMIT_SHA",
         "CI",
+        "ACT",
+        "GITHUB_ACTIONS",
+        "FORGEJO_ACTIONS",
+        "GITEA_ACTIONS",
         "CCID_RESULT_CACHE",
         "CCID_CHANNEL_FILE",
         "CI_REPOSITORY_URL",
@@ -679,8 +683,8 @@ fn a_stored_verdict_makes_the_cached_run_skip_the_check_entirely() {
             repository: "https://example.invalid/checks/hit".into(),
             result: ResultWord::Success,
             producer: Producer {
-                kind: ProducerKind::Lane,
-                identity: Some("lane".into()),
+                kind: ProducerKind::Ci,
+                identity: Some("runner".into()),
             },
             tool,
             started_at: 10,
@@ -771,8 +775,8 @@ fn require_hit_plans_exit_zero_only_when_the_stored_verdict_hits() {
             repository: "https://example.invalid/checks/hit".into(),
             result: ResultWord::Success,
             producer: Producer {
-                kind: ProducerKind::Lane,
-                identity: Some("lane".into()),
+                kind: ProducerKind::Ci,
+                identity: Some("runner".into()),
             },
             tool,
             started_at: 10,
@@ -1432,7 +1436,7 @@ fn record_for(prepared: &Prepared) -> Record {
         repository: "example.invalid/checks/narrowed".into(),
         result: ResultWord::Success,
         producer: Producer {
-            kind: ProducerKind::Lane,
+            kind: ProducerKind::Ci,
             identity: None,
         },
         tool: own_tool().unwrap(),
@@ -3370,4 +3374,79 @@ fn a_trusted_earlier_release_is_admitted_only_by_the_default_release() {
     assert!(!channel_admits(&bare, &tool('c', '3'), || Some(tool(
         'a', '1'
     ))));
+}
+
+fn record_as(prepared: &Prepared, kind: ProducerKind, env: &Environment) {
+    record_success(
+        std::slice::from_ref(prepared),
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        &Producer {
+            kind,
+            identity: None,
+        },
+        30,
+        env,
+    )
+    .unwrap();
+}
+
+/// The environment of a lane and of a runner on one store, with this binary named by the channel.
+fn lane_and_runner(store: &Path) -> (Environment, Environment) {
+    let mut lane = store_environment(store);
+    let channel = store.join("channel.json");
+    channel_of_this_binary(&channel);
+    lane.insert("CCID_CHANNEL_FILE".into(), channel.into_os_string());
+    let mut runner = lane.clone();
+    runner.insert("CI".into(), "true".into());
+    runner.insert("ACT".into(), "true".into());
+    (lane, runner)
+}
+
+#[test]
+fn a_runner_never_takes_a_pass_made_elsewhere_unless_the_check_declares_it() {
+    let fixture = fixture("runner");
+    let root = fixture.path();
+    let store = tempfile::tempdir().unwrap();
+    let (lane, runner) = lane_and_runner(store.path());
+
+    let made = prepared_for(root, &lane, &check());
+    record_as(&made, ProducerKind::Lane, &lane);
+    assert_eq!(lookup(&made, &lane).status, Status::Hit);
+    // The runner markers are in the key, declared or not.
+    let asked = prepared_for(root, &runner, &check());
+    assert_ne!(asked.key, made.key);
+    assert_eq!(lookup(&asked, &runner).status, Status::Miss);
+    // A lane that sets the markers itself computes the runner's key: its pass still does not count there.
+    let mut faked = runner.clone();
+    faked.insert(
+        "CCID_RESULT_CACHE".into(),
+        store.path().join("other").into_os_string(),
+    );
+    let in_faked = prepared_for(root, &faked, &check());
+    record_as(&in_faked, ProducerKind::Lane, &faked);
+    assert_eq!(lookup(&in_faked, &faked).status, Status::Miss);
+    record_as(&in_faked, ProducerKind::Ci, &faked);
+    // Any one marker is enough to tell the two apart.
+    for marker in [
+        "CI",
+        "ACT",
+        "GITHUB_ACTIONS",
+        "FORGEJO_ACTIONS",
+        "GITEA_ACTIONS",
+    ] {
+        let mut one = lane.clone();
+        one.insert(marker.into(), "true".into());
+        assert_ne!(prepared_for(root, &one, &check()).key, made.key, "{marker}");
+    }
+
+    let portable = crate::Check {
+        cache_portable: true,
+        ..check()
+    };
+    let made = prepared_for(root, &lane, &portable);
+    record_as(&made, ProducerKind::Lane, &lane);
+    let asked = prepared_for(root, &runner, &portable);
+    assert_ne!(asked.key, made.key);
+    assert_eq!(lookup(&asked, &runner).status, Status::Hit);
 }

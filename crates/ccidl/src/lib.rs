@@ -161,6 +161,10 @@ pub struct Check {
     pub cache_tools: Vec<Vec<String>>,
     pub cache_env: Vec<String>,
     pub cache_commit: bool,
+    /// The check computes the same on a runner and elsewhere: a runner may take over a pass made elsewhere. Without it
+    /// a runner reuses only what a runner ran.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cache_portable: bool,
     /// The check reads git history (a push range, signatures): `ccid job-run` fetches the full history of the commit
     /// and exports the push's previous tip as `CCID_PUSH_BEFORE` (never part of a key). Such a check is commit-keyed
     /// (`cache_commit = true`) or uncached (`cache = false`), because the range is not a property of the tree.

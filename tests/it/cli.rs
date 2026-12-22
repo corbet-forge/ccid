@@ -622,6 +622,74 @@ fn a_failing_direct_check_names_the_check_and_its_exit_code() {
 
 /// A failing `ccid cached` run through moon says `moon failed for checks <name>` with the
 /// exit code. Before, only the runner's bare "`moon` failed: exit status: 1" reached stderr.
+/// The executor's own result cache passes no runner marker on to a cargo check and keys none for it. What it is asked
+/// for must still differ between a runner and elsewhere, or a runner replays what was made elsewhere.
+#[test]
+#[cfg(unix)]
+fn the_result_cache_is_never_asked_for_the_same_work_on_a_runner_and_elsewhere() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::write(
+        root.join("ccid.toml"),
+        "schema=1\nproject='apart'\n[checks.mycheck]\nkind='commands'\ncommands=[['sh','-c','true']]\ncache_tools=[['sh','--version']]\n",
+    )
+    .unwrap();
+    // A fake moon that keeps the tasks it was given.
+    let bin = root.join("bin");
+    crate::write_program(
+        &bin.join("moon"),
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"moon 2.5.3\"; exit 0; fi\ncat moon.yml > asked\nexit 1\n",
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let store = TempDir::new().unwrap();
+    let asked = |marker: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+        command
+            .args(["cached", "--repo", ".", "--manifest", "ccid.toml"])
+            .args(["--check", "mycheck"])
+            .current_dir(&root)
+            .env("PATH", &path)
+            .env("CI_REPOSITORY_URL", "https://example.invalid/checks/apart")
+            .env("CI_CACHE_ROOT", root.join("targets"))
+            .env("CARGO_TARGET_DIR", root.join("targets"))
+            .env("CCID_RESULT_CACHE", store.path())
+            .env("CI_TIMEOUT", "60")
+            .env("CI_JOBS", "1")
+            .env_remove("CCID_REMOTE_CACHE")
+            .env_remove("CCID_PLACEMENT_FILE");
+        for name in [
+            "CI",
+            "ACT",
+            "GITHUB_ACTIONS",
+            "FORGEJO_ACTIONS",
+            "GITEA_ACTIONS",
+        ] {
+            command.env_remove(name);
+        }
+        if let Some(name) = marker {
+            command.env(name, "true");
+        }
+        command.output().unwrap();
+        let tasks = fs::read_to_string(root.join("asked")).expect("the executor asked moon");
+        fs::remove_file(root.join("asked")).unwrap();
+        tasks
+            .split("CCID_TOOL_IDENTITY\": \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("the identity of the task")
+            .to_owned()
+    };
+    let elsewhere = asked(None);
+    assert_eq!(asked(None), elsewhere);
+    // The executor keys neither of these forge variables itself.
+    assert_ne!(asked(Some("FORGEJO_ACTIONS")), elsewhere);
+    assert_ne!(asked(Some("GITHUB_ACTIONS")), elsewhere);
+}
+
 #[test]
 #[cfg(unix)]
 fn a_failing_cached_check_names_moon_the_check_and_its_exit_code() {

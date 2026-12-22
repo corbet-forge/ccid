@@ -482,7 +482,7 @@ pub(crate) fn run_cached_with_environment(
             plan: false,
             force,
             tool: "ccid".into(),
-            tool_revision: verdict_epoch_label(),
+            tool_revision: executor_semantics(&environment),
             environment: environment
                 .clone()
                 .into_iter()
@@ -799,7 +799,7 @@ fn prove_narrowed(
         plan: false,
         force: true,
         tool: "ccid".into(),
-        tool_revision: verdict_epoch_label(),
+        tool_revision: executor_semantics(&proving),
         environment: proving.into_iter().collect::<cmnp::Environment>(),
     });
     if let Err(error) = outcome {
@@ -1004,11 +1004,23 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
 /// ccid build that checks the same things the same way reuses every existing verdict, so a release does not invalidate the
 /// whole result cache. Raise it ONLY when the semantics of a check change (what a check runs, or what counts as passing),
 /// so older verdicts can no longer answer for the new meaning.
-pub const VERDICT_EPOCH: u32 = 2;
+pub const VERDICT_EPOCH: u32 = 3;
 
 /// What the result cache binds into every verdict key (cmnp's `tool_revision`, the caller's version of the semantics).
 pub(crate) fn verdict_epoch_label() -> String {
     format!("verdict-epoch-{VERDICT_EPOCH}")
+}
+
+/// What the executor's own result cache binds into its keys (cmnp's `tool_revision`): the epoch, and whether the run is on
+/// a runner. The executor passes no runner marker on to a cargo check and keys none for it, so without this a runner
+/// would replay a result made elsewhere and store it as its own.
+fn executor_semantics(environment: &Environment) -> String {
+    let epoch = verdict_epoch_label();
+    if cached_verdict::on_runner(environment) {
+        format!("{epoch} runner")
+    } else {
+        epoch
+    }
 }
 
 #[cfg(test)]

@@ -18,9 +18,9 @@ components, in this order:
 | `git_dependencies` | Every git-sourced package of every `Cargo.lock` (root and nested), keyed `<lock path>:<package>:<url>`, mapped to the commit the build resolves it to: the float's commit map when the run floated (see below), so it is the resolved commit, not the committed pin. |
 | `toolchain` | Stable role → SHA-256 of the tool's **semantic identity** (its release and target), never its installed bytes. See [Tool identity](#tool-identity). |
 | `profile` | SHA-256 of the shared build profile (`profiles/dev.toml`) compiled into the producing binary. |
-| `epoch` | `VERDICT_EPOCH`: what a verdict *means*. A release that checks the same things the same way keeps every verdict; only a semantic change raises it (`2`). |
+| `epoch` | `VERDICT_EPOCH`: what a verdict *means*. A release that checks the same things the same way keeps every verdict; only a semantic change raises it (`3`). |
 | `check` | The selected check's name. |
-| `check_identity` | SHA-256 of the check declaration plus the **declared** environment: the values of `SEMANTIC_ENV` and the check's `cache_env`, with producer-local path entries normalised away (see [Declared environment](#declared-environment)). An absent variable and an empty one differ. Ambient variables never enter the key. |
+| `check_identity` | SHA-256 of the check declaration plus the **declared** environment: the values of `SEMANTIC_ENV` and the check's `cache_env`, with producer-local path entries normalised away (see [Declared environment](#declared-environment)). An absent variable and an empty one differ. The [runner markers](#on-a-runner-and-elsewhere) are always among them. No other ambient variable enters the key. |
 | `read_set` | Present **only** on a narrowed key (`{inputs, layout, commands}`, three SHA-256 digests); absent otherwise, so a whole-tree key has exactly the components above. See [Narrowed keys](#narrowed-keys). |
 
 No path, URL, commit id, run id, timestamp or host name is part of the key. Two producers on
@@ -264,6 +264,28 @@ location (`CCID_FLEET_FILE`) and a runner's extra forge host spellings (`CCID_FO
 never keyed. A check without the field keys exactly as before;
 see [fleet data](fleet.md).
 
+### On a runner and elsewhere
+
+A test can read `CI`, `ACT`, `GITHUB_ACTIONS`, `FORGEJO_ACTIONS` or `GITEA_ACTIONS` and do something
+else where it is set. Every key therefore holds these five, declared or not: a pass made on a runner
+and one made elsewhere never share a key.
+
+A runner also reuses only what a runner ran. A check that computes the same in both places says so:
+
+```toml
+[checks.test]
+kind = "cargo"
+cache_portable = true
+```
+
+On a runner, such a check asks its own key and then the key that a run without the markers stores,
+and accepts a pass from a lane. The executor's own result cache is kept apart in the same way: it is
+asked for something else on a runner than elsewhere, portable or not, because it keys none of the
+markers for a cargo check.
+
+A manifest with `cache_portable` needs a ccid that knows the field, so it lands after the release
+channel names one.
+
 ## The record
 
 One JSON file per key: `<CCID_RESULT_CACHE>/verdicts/<key>.json`.
@@ -304,6 +326,9 @@ A lookup is a **hit** only when all of this holds:
 4. when the check declares `cache_outputs`, every declared output is present in the content store
    and restores byte-for-byte into its declared path (see [Outputs](#outputs)). A pass whose
    outputs cannot be restored is a **miss**, never a hit with missing artefacts.
+
+On a runner, a record whose `producer` is a lane counts only for a check with `cache_portable`
+([On a runner and elsewhere](#on-a-runner-and-elsewhere)).
 
 A lane accepts a fully matching record from the channel release it fetched. Anything else is a
 **miss** (recompute) or **invalid** (a tampered/foreign record; never a pass). The store alone

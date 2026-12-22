@@ -335,6 +335,10 @@ pub struct Prepared {
     store: Option<PathBuf>,
     /// The check's declared `cache_outputs`, normalized and validated.
     outputs: Vec<String>,
+    /// The check declares `cache_portable`: a pass made elsewhere counts on a runner.
+    portable: bool,
+    /// For a portable check keyed on a runner: the `check_identity` a run elsewhere keys, without the runner markers.
+    elsewhere: Option<String>,
 }
 
 impl Prepared {
@@ -1418,6 +1422,36 @@ fn value_os(environment: &Environment, name: &str) -> Option<std::ffi::OsString>
     environment.get(OsStr::new(name)).cloned()
 }
 
+/// The variables a runner sets and a test can read to behave differently there. Every key holds them, declared or not,
+/// so a pass made on a runner and one made elsewhere never share a key.
+const RUNNER_MARKERS: &[&str] = &[
+    "CI",
+    "ACT",
+    "GITHUB_ACTIONS",
+    "FORGEJO_ACTIONS",
+    "GITEA_ACTIONS",
+];
+
+/// Whether this run is on a runner.
+pub(crate) fn on_runner(environment: &Environment) -> bool {
+    RUNNER_MARKERS
+        .iter()
+        .any(|name| value(environment, name).is_some_and(|set| !set.is_empty()))
+}
+
+/// The digest of [`check_identity_payload`]: the `check_identity` of a key.
+fn check_identity_digest(
+    check: &crate::Check,
+    environment: &Environment,
+    root: &Path,
+) -> Result<String> {
+    let identity = check_identity_payload(check, environment, root)?;
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&identity)?)
+    ))
+}
+
 /// The check declaration plus the exact values of the environment variables it declares
 /// (`SEMANTIC_ENV` plus `cache_env`). An empty declared variable and an absent one are different
 /// inputs, as they are for the ordinary result cache. Ambient environment never enters the key.
@@ -1447,6 +1481,7 @@ fn check_identity_payload(
         .iter()
         .copied()
         .filter(|name| !PRESENTATION.contains(name))
+        .chain(RUNNER_MARKERS.iter().copied())
         .chain(check.cache_env.iter().map(String::as_str))
         .filter(|name| !NEVER_SEMANTIC.contains(name))
     {
@@ -1746,8 +1781,19 @@ pub(crate) fn prepare_resolved(
             "toolchain": components.toolchain,
         }));
     }
+    let elsewhere = if check.cache_portable && on_runner(environment) {
+        let mut without = environment.clone();
+        for name in RUNNER_MARKERS {
+            without.remove(OsStr::new(name));
+        }
+        Some(check_identity_digest(check, &without, root)?)
+    } else {
+        None
+    };
     Ok(Prepared {
         check: check_name.to_owned(),
+        portable: check.cache_portable,
+        elsewhere,
         key,
         components,
         commit: commit_id.to_owned(),
@@ -2159,7 +2205,41 @@ pub fn lookup(prepared: &Prepared, environment: &Environment) -> Lookup {
             reason: Some("CCID_RESULT_CACHE is not provisioned".into()),
         };
     };
-    let record = match read_record(directory, &prepared.key) {
+    let own = lookup_components(
+        prepared,
+        directory,
+        &prepared.key,
+        &prepared.components,
+        environment,
+    );
+    let Some(check_identity) = &prepared.elsewhere else {
+        return own;
+    };
+    if own.status == Status::Hit {
+        return own;
+    }
+    // The check declares that a pass made elsewhere counts here: ask the key such a run stores.
+    let mut components = prepared.components.clone();
+    components.check_identity = check_identity.clone();
+    let Ok(key) = components.key_hex() else {
+        return own;
+    };
+    let elsewhere = lookup_components(prepared, directory, &key, &components, environment);
+    if elsewhere.status == Status::Hit {
+        elsewhere
+    } else {
+        own
+    }
+}
+
+fn lookup_components(
+    prepared: &Prepared,
+    directory: &Path,
+    key: &str,
+    components: &KeyComponents,
+    environment: &Environment,
+) -> Lookup {
+    let record = match read_record(directory, key) {
         Ok(Some(record)) => record,
         Ok(None) => {
             return Lookup {
@@ -2174,7 +2254,7 @@ pub fn lookup(prepared: &Prepared, environment: &Environment) -> Lookup {
             }
         }
     };
-    if record.key != prepared.key || record.components != prepared.components {
+    if record.key != key || record.components != *components {
         return Lookup {
             status: Status::Invalid,
             reason: Some("verdict record does not match every key component".into()),
@@ -2190,6 +2270,14 @@ pub fn lookup(prepared: &Prepared, environment: &Environment) -> Lookup {
         return Lookup {
             status: Status::Invalid,
             reason: Some(reason),
+        };
+    }
+    if on_runner(environment) && record.producer.kind == ProducerKind::Lane && !prepared.portable {
+        return Lookup {
+            status: Status::Miss,
+            reason: Some(
+                "the pass was made elsewhere and the check does not declare cache_portable".into(),
+            ),
         };
     }
     Lookup {
