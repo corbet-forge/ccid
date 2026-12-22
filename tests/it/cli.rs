@@ -620,8 +620,6 @@ fn a_failing_direct_check_names_the_check_and_its_exit_code() {
     );
 }
 
-/// A failing `ccid cached` run through moon says `moon failed for checks <name>` with the
-/// exit code. Before, only the runner's bare "`moon` failed: exit status: 1" reached stderr.
 /// The executor's own result cache passes no runner marker on to a cargo check and keys none for it. What it is asked
 /// for must still differ between a runner and elsewhere, or a runner replays what was made elsewhere.
 #[test]
@@ -690,6 +688,95 @@ fn the_result_cache_is_never_asked_for_the_same_work_on_a_runner_and_elsewhere()
     assert_ne!(asked(Some("GITHUB_ACTIONS")), elsewhere);
 }
 
+/// Two fresh checkouts of one commit and one store: the second is answered by the executor's replay, and the restored
+/// receipt says a test was skipped, so the check runs. No checkout holds a receipt before its run.
+#[test]
+#[cfg(unix)]
+fn a_replayed_run_that_skipped_runs_again_in_a_fresh_checkout() {
+    let temp = TempDir::new().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (origin, stash, runs) = (base.join("origin"), base.join("stash"), base.join("runs"));
+    fs::create_dir_all(&origin).unwrap();
+    fs::create_dir_all(&stash).unwrap();
+    fs::write(origin.join(".gitignore"), ".ccid/\n.moon/\nmoon.yml\n").unwrap();
+    fs::write(
+        origin.join("ccid.toml"),
+        format!(
+            "schema=1\nproject='replay'\n[checks.mycheck]\nkind='commands'\ncommands=[['sh','-c','echo ran >> {}; echo \"SKIPPED: no key\"']]\ncache_tools=[['sh','--version']]\n",
+            runs.display()
+        ),
+    )
+    .unwrap();
+    // A fake moon: it runs a task once, keeps the receipt, and restores it as a replay the next time.
+    let bin = base.join("bin");
+    crate::write_program(
+        &bin.join("moon"),
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'moon 2.5.3'; exit 0; fi\ntarget=$2 check=${{2#*:}}\nmkdir -p .moon/cache .ccid/results\nif [ -f '{stash}'/\"$check\" ]; then status=cached; cp '{stash}'/\"$check\" .ccid/results/\"$check\".jsonl\nelse status=passed; CCID_RECEIPT=\"$PWD/.ccid/results/$check.jsonl\" ccid check --repo . --manifest ccid.toml --check \"$check\" || exit 1; cp .ccid/results/\"$check\".jsonl '{stash}'/\"$check\"; fi\nprintf '{{\"context\":{{\"targetStates\":{{\"%s\":{{\"state\":\"passed\",\"hash\":\"%064d\"}}}}}},\"actions\":[{{\"node\":{{\"action\":\"run-task\",\"params\":{{\"target\":\"%s\"}}}},\"status\":\"%s\"}}]}}' \"$target\" 0 \"$target\" \"$status\" > .moon/cache/runReport.json\n",
+            stash = stash.display()
+        ),
+    );
+    let git = |directory: &std::path::Path, arguments: &[&str]| {
+        assert!(Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main"
+            ])
+            .args(arguments)
+            .current_dir(directory)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    };
+    git(&origin, &["init", "-q"]);
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-qm", "one"]);
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let store = TempDir::new().unwrap();
+    for clone in ["first", "second"] {
+        git(&base, &["clone", "-q", "origin", clone]);
+        let root = base.join(clone);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+        command
+            .args(["cached", "--repo", ".", "--manifest", "ccid.toml"])
+            .args(["--check", "mycheck"])
+            .current_dir(&root)
+            .env("PATH", &path)
+            .env("CI_REPOSITORY_URL", "https://example.invalid/checks/replay")
+            .env("CI_CACHE_ROOT", base.join("targets"))
+            .env("CARGO_TARGET_DIR", base.join("targets"))
+            .env("CCID_RESULT_CACHE", store.path())
+            .env("CI_TIMEOUT", "60")
+            .env("CI_JOBS", "1")
+            .env("CCID_SKIPS", base.join(format!("told-{clone}")))
+            .env_remove("CCID_REMOTE_CACHE")
+            .env_remove("CCID_PLACEMENT_FILE");
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{clone}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let said = String::from_utf8_lossy(&output.stdout).contains("replay-refused");
+        assert_eq!(said, clone == "second", "{clone}");
+        // The caller's file hears of the skip either way: from the run, and from the run made again.
+        let told = fs::read_to_string(base.join(format!("told-{clone}"))).unwrap();
+        assert!(told.contains("SKIPPED: no key"), "{clone}: {told}");
+    }
+    assert_eq!(fs::read_to_string(runs).unwrap(), "ran\nran\n");
+}
+
+/// A failing `ccid cached` run through moon says `moon failed for checks <name>` with the
+/// exit code. Before, only the runner's bare "`moon` failed: exit status: 1" reached stderr.
 #[test]
 #[cfg(unix)]
 fn a_failing_cached_check_names_moon_the_check_and_its_exit_code() {

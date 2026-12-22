@@ -150,6 +150,68 @@ fn write_hit_receipt(
     Ok(())
 }
 
+/// A check the executor answered from its cache ran nothing. Where the receipt it restored says that a test was
+/// skipped, or does not say, that answer is the pass nobody may reuse, and the check runs now. Only the restored receipt
+/// can tell: a fresh checkout holds none before the run.
+fn run_doubtful_replays(request: &cmnp::executor::Request) -> cmnp::Result<()> {
+    let path = request.repo.join(".ccid/cache-metrics.json");
+    let measured = |path: &Path| -> cmnp::Result<serde_json::Value> {
+        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    };
+    let mut first = measured(&path)?;
+    let doubtful: Vec<String> = request
+        .selected
+        .iter()
+        .filter(|name| {
+            first["checks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|one| one["check"] == name.as_str() && one["computed"] == 0)
+                && crate::skips::refusal(&request.repo, name).is_some()
+        })
+        .cloned()
+        .collect();
+    if doubtful.is_empty() {
+        return Ok(());
+    }
+    event(json!({
+        "event": "replay-refused",
+        "checks": doubtful,
+        "reason": "the stored run says that a test was skipped, or does not say",
+    }));
+    let mut again = request.clone();
+    again.selected.clone_from(&doubtful);
+    again.force = true;
+    cmnp::executor::execute(&again)?;
+    // One account of the whole selection: what stood, and what ran again.
+    let second = measured(&path)?;
+    let replaced =
+        |one: &serde_json::Value| doubtful.iter().any(|name| one["check"] == name.as_str());
+    let mut checks: Vec<serde_json::Value> = first["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|one| !replaced(one))
+        .cloned()
+        .collect();
+    checks.extend(second["checks"].as_array().into_iter().flatten().cloned());
+    let mut bypassed: Vec<serde_json::Value> =
+        first["bypassed"].as_array().cloned().unwrap_or_default();
+    bypassed.extend(second["bypassed"].as_array().into_iter().flatten().cloned());
+    let hits = checks.iter().filter(|one| one["computed"] == 0).count();
+    let requests = checks.len();
+    first["result"] = json!({
+        "hits": hits,
+        "requests": requests,
+        "hit_rate": if requests == 0 { None } else { Some(hits as f64 / requests as f64) },
+    });
+    first["checks"] = json!(checks);
+    first["bypassed"] = json!(bypassed);
+    std::fs::write(&path, serde_json::to_vec_pretty(&first)?)?;
+    Ok(())
+}
+
 /// Merge the verdict hits in front of the ordinary cache measurements, so both `ccid cached`
 /// and a nested `ccid check` see one complete selection.
 fn write_metrics(
@@ -202,8 +264,46 @@ pub(crate) fn run_cached_with_environment(
     plan_only: bool,
     force: bool,
     require_hit: bool,
+    environment: Environment,
+) -> Result<()> {
+    // A caller's file for skipped tests ([`crate::skips::VARIABLE`]) hears of every check, however it was answered.
+    let caller = environment
+        .get(std::ffi::OsStr::new(crate::skips::VARIABLE))
+        .cloned();
+    run_selection(
+        repo,
+        manifest,
+        selectors,
+        plan_only,
+        force,
+        require_hit,
+        environment,
+    )?;
+    let Some(file) = caller.filter(|_| !plan_only) else {
+        return Ok(());
+    };
+    let root = repo.canonicalize()?;
+    let (parsed, _) = load_manifest(&root, manifest)?;
+    for name in select_checks(&parsed, selectors)? {
+        // The other checks ran directly and told the caller themselves.
+        if checks::cache_eligible(&parsed.checks[&name]) {
+            let skipped = crate::skips::answered(&root, &name);
+            crate::skips::tell(Path::new(&file), &name, skipped.as_deref())?;
+        }
+    }
+    Ok(())
+}
+
+fn run_selection(
+    repo: &Path,
+    manifest: &Path,
+    selectors: &[String],
+    plan_only: bool,
+    force: bool,
+    require_hit: bool,
     mut environment: Environment,
 ) -> Result<()> {
+    let caller = environment.remove(std::ffi::OsStr::new(crate::skips::VARIABLE));
     // Adapters legitimately invoke the verified runtime by absolute path.
     // Re-enter that same executable for cache misses even if PATH has no ccid
     // (or an older one). Keep the task command logical; tool bytes are hashed.
@@ -392,7 +492,11 @@ pub(crate) fn run_cached_with_environment(
         .partition(|name| checks::cache_eligible(&parsed.checks[name]));
     // They build this run's float too (the hand-over is in `environment`), never a second one.
     for name in &direct {
-        crate::run_checks_in(&root, manifest, std::slice::from_ref(name), &environment)?;
+        let mut own = environment.clone();
+        if let Some(file) = &caller {
+            own.insert(crate::skips::VARIABLE.into(), file.clone());
+        }
+        crate::run_checks_in(&root, manifest, std::slice::from_ref(name), &own)?;
     }
     if runnable.is_empty() {
         if use_verdicts {
@@ -469,16 +573,11 @@ pub(crate) fn run_cached_with_environment(
         }
     }
     let executor_ran = !remaining.is_empty();
-    // A replay of a run in which a test was skipped would be that pass reused: such a check runs again.
-    let force = force
-        || remaining.iter().any(|name| {
-            crate::skips::from_receipt(&root, name).is_some_and(|skipped| !skipped.is_empty())
-        });
     let remaining_names = remaining.join(", ");
     let outcome = if remaining.is_empty() {
         Ok(())
     } else {
-        cmnp::executor::execute(&cmnp::executor::Request {
+        let request = cmnp::executor::Request {
             repo: root.clone(),
             project,
             manifest_arg: manifest_arg.to_owned(),
@@ -492,7 +591,8 @@ pub(crate) fn run_cached_with_environment(
                 .clone()
                 .into_iter()
                 .collect::<cmnp::Environment>(),
-        })
+        };
+        cmnp::executor::execute(&request).and_then(|()| run_doubtful_replays(&request))
     };
     // Only the executor's run decides what ran uncached: without one, the metrics file in the
     // checkout is a previous invocation's.

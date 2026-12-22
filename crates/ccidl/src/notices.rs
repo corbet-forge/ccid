@@ -31,50 +31,73 @@ fn plain(line: &str) -> String {
     text
 }
 
-/// Whether `text` begins with `word` as a whole word.
-fn begins_with_word(text: &str, word: &str) -> bool {
-    text.strip_prefix(word)
-        .is_some_and(|rest| !rest.starts_with(|next: char| next.is_alphanumeric()))
+/// Whether the word at `at` stands alone, not as a part of a name, a path, a flag or a quotation: `skip_empty`,
+/// `skip-reconcile`, `--skip`, `skip.rs` and `` `skipped` `` say nothing about a test.
+fn stands_alone(text: &str, at: usize, length: usize) -> bool {
+    let joined = |next: char| next.is_alphanumeric() || "_-`/'\"".contains(next);
+    if text[..at]
+        .chars()
+        .next_back()
+        .is_some_and(|previous| joined(previous) || previous == '.')
+    {
+        return false;
+    }
+    let mut after = text[at + length..].chars();
+    match after.next() {
+        Some('.') => !after.next().is_some_and(char::is_alphanumeric),
+        next => !next.is_some_and(joined),
+    }
 }
 
-/// Whether a line says that a test was skipped: a line that begins with "skip", "skipped" or "skipping" (also after
-/// libtest's "test name ... "), "skipped:", "... skipped", "skipped=N" or "N skipped" with N above zero. The summary of
-/// cargo-nextest does not count: what it calls skipped are tests left out on purpose (ignored or filtered).
+/// Whether the word at `at` counts nothing: `0 skipped`, `0 tests skipped`, `skipped=0`, `skipped: 0`.
+fn counts_none(text: &str, at: usize, length: usize) -> bool {
+    let before = text[..at].trim_end();
+    let before = before
+        .strip_suffix(" tests")
+        .or_else(|| before.strip_suffix(" test"))
+        .unwrap_or(before);
+    let number = &before[before.trim_end_matches(|c: char| c.is_ascii_digit()).len()..];
+    if !number.is_empty() && number.bytes().all(|digit| digit == b'0') {
+        return true;
+    }
+    text[at + length..]
+        .trim_start_matches([' ', '=', ':', '('])
+        .strip_prefix('0')
+        .is_some_and(|rest| !rest.starts_with(|next: char| next.is_ascii_digit()))
+}
+
+/// Lines in which a tool uses the word for something else: a structured event, cargo-nextest's opening and closing
+/// lines (what it calls skipped there are tests left out on purpose), two warnings of cargo about a dependency, and the
+/// source lines a compiler quotes.
+fn is_about_something_else(lower: &str) -> bool {
+    lower.starts_with('{')
+        || lower.starts_with("summary [")
+        || (lower.starts_with("starting ") && lower.contains(" tests across "))
+        || lower.starts_with("warning: skipping duplicate package")
+        || lower.starts_with("skipping git submodule")
+        || lower
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .trim_start()
+            .starts_with('|')
+}
+
+/// Whether a line says that a test was skipped: it holds "skip", "skipped" or "skipping" as a word of its own, wherever
+/// in the line (`SKIP: no key`, `CRATE_URL unset: skipping the live test`, `no grim: skipped`, `OK (skipped=2)`). The
+/// rule leans wide on purpose: a line taken for a notice costs a run, one that is missed makes a pass out of nothing. Of
+/// a libtest result line only what follows the name counts.
 pub fn is_skip_notice(line: &str) -> bool {
     let line = plain(line);
     let lower = line.trim().to_ascii_lowercase();
-    if lower.starts_with('{') || lower.starts_with("summary [") {
+    if is_about_something_else(&lower) {
         return false;
     }
-    let after_name = lower
+    let said = lower
         .strip_prefix("test ")
         .and_then(|rest| rest.split_once(" ... "))
         .map_or(lower.as_str(), |(_, said)| said);
-    if ["skip", "skipped", "skipping"]
-        .iter()
-        .any(|word| begins_with_word(after_name, word))
-    {
-        return true;
-    }
-    if lower.contains("skipped:") || lower.contains("... skipped") {
-        return true;
-    }
-    lower.match_indices("skipped").any(|(at, word)| {
-        let (before, after) = (&lower[..at], &lower[at + word.len()..]);
-        if let Some(count) = after.strip_prefix('=') {
-            return count.starts_with(|digit: char| ('1'..='9').contains(&digit));
-        }
-        if after.starts_with(|next: char| next.is_alphanumeric()) {
-            return false;
-        }
-        let Some(before) = before.strip_suffix(' ') else {
-            return false;
-        };
-        let digits = before.len()
-            - before
-                .trim_end_matches(|digit: char| digit.is_ascii_digit())
-                .len();
-        digits > 0 && !before[before.len() - digits..].starts_with('0')
+    ["skip", "skipped", "skipping"].iter().any(|word| {
+        said.match_indices(word)
+            .any(|(at, _)| stands_alone(said, at, word.len()) && !counts_none(said, at, word.len()))
     })
 }
 
@@ -154,6 +177,20 @@ mod tests {
             "3 passed, 1 skipped in 0.2s",
             "      Tests  12 passed | 1 skipped (13)",
             "\u{1b}[33mSKIPPED\u{1b}[0m needs a real server",
+            "SPORE_IT_CRATE_URL unset: skipping the real CrateDB test",
+            "CVST_CCVL_DIR unset; skipping",
+            "CNVG_LIVE_MOTIS not set: skipping the live MOTIS test",
+            "no grim: skipped",
+            "node not found: web tests skipped",
+            "model de not in models/, skipped",
+            "CCID_TOOL_URL is not set: published-digest check skipped",
+            "bump-genai: missing a wheel \u{2014} skipping",
+            "wasm32-unknown-unknown is not installed on this runner: wasm build skipped",
+            "git init failed or git is not installed; skipped.",
+            "browser tests skipped: chromedriver or ccid not available",
+            "land: TESTS SKIPPED by --no-test: asked",
+            "--- SKIP: TestLive (0.00s)",
+            "test live ... CRATE_URL unset: skipping",
         ] {
             assert!(is_skip_notice(line), "{line}");
         }
@@ -172,6 +209,16 @@ mod tests {
             "   Compiling skipmap v1.0.0",
             "{\"event\":\"check-success\",\"skips\":{\"skipped\":[]}}",
             "warning: unused variable: `skipped`",
+            "0 tests skipped",
+            "skipped: 0",
+            "   Running `target/debug/it --skip slow`",
+            "    Checking crate::skip.rs",
+            "note: the guard does skip-reconcile now",
+            "    Skipping git submodule `https://example.invalid/x` due to update = none",
+            "warning: skipping duplicate package `a` found at `/x`",
+            "    Starting 10 tests across 3 binaries (2 tests skipped)",
+            "12 |     let skipped = 0;",
+            "test skip::basic ... ok",
         ] {
             assert!(!is_skip_notice(line), "{line}");
         }

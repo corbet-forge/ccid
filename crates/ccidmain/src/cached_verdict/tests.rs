@@ -17,6 +17,7 @@ fn environment() -> Environment {
         "CXX",
         "CI_LINKER",
         "RUSTC_WRAPPER",
+        "CCID_SKIPS",
     ] {
         env.remove(OsStr::new(name));
     }

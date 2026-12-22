@@ -491,8 +491,13 @@ fn run_checks_inner(
         // environment. It is orchestration context, never a check input.
         environment.retain(|key, _| !key.to_string_lossy().starts_with("MOON_"));
     }
-    // A run that leaves a receipt may be kept as a pass: what its tests print is watched for skip notices.
-    let recording = environment.contains_key(std::ffi::OsStr::new("CCID_RECEIPT"));
+    // A run that leaves a receipt may be kept as a pass, and so may one whose caller names a file for skipped tests:
+    // what their tests print is watched for skip notices.
+    let caller_skips = environment
+        .get(std::ffi::OsStr::new(skips::VARIABLE))
+        .cloned();
+    let watching =
+        caller_skips.is_some() || environment.contains_key(std::ffi::OsStr::new("CCID_RECEIPT"));
     // ccid records its receipt from the process environment. Checked
     // programs must not inherit it: nested command libraries could write
     // generated receipt files into the otherwise immutable source tree.
@@ -516,6 +521,13 @@ fn run_checks_inner(
         None
     } else {
         float::establish(&root, &mut environment, cache_child)?
+    };
+    // The environment of an inner run, which tells the same caller.
+    let telling = |mut inner: Environment| {
+        if let Some(file) = &caller_skips {
+            inner.insert(skips::VARIABLE.into(), file.clone());
+        }
+        inner
     };
     if !cache_child && value(&environment, "CCID_RESULT_CACHE").is_some() {
         let requested = Instant::now()
@@ -541,7 +553,7 @@ fn run_checks_inner(
                     plan,
                     false,
                     false,
-                    environment.clone(),
+                    telling(environment.clone()),
                 )?;
                 if !plan {
                     let metrics: serde_json::Value =
@@ -576,7 +588,7 @@ fn run_checks_inner(
                     plan,
                     CheckContext {
                         verified_commit,
-                        base_environment: Some(direct),
+                        base_environment: Some(telling(direct)),
                         enclosing_deadline: Some(deadline),
                         stable_archive,
                     },
@@ -791,7 +803,7 @@ fn run_checks_inner(
         let mut active = fixtures::start(&runner, &manifest.fixtures, &check.fixtures, None)?;
         active.apply(&mut runner.environment);
         let skips_file = skips::file(scratch_for_profile.as_deref().unwrap_or(&target), name);
-        if recording {
+        if watching {
             skips::begin(&skips_file)?;
             set(
                 &mut runner.environment,
@@ -891,11 +903,15 @@ fn run_checks_inner(
                 "check {name} failed while stopping its fixtures: {error}"
             ))
         })?;
+        let report = skips::report(&skips_file, runner.notices.as_ref());
+        if let Some(file) = &caller_skips {
+            skips::tell(Path::new(file), name, skips::said(&report).as_deref())?;
+        }
         event(json!({
             "event": "check-success",
             "check": name,
             "seconds": started.elapsed().as_secs_f64(),
-            "skips": skips::report(&skips_file, runner.notices.as_ref()),
+            "skips": report,
         }));
     }
     if INTERRUPTED.load(Ordering::SeqCst) {

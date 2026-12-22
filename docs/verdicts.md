@@ -301,7 +301,9 @@ neither holds:
 
 The default needs cargo checks run in a declared package set or image whose identity is in the key,
 with the network off and only the tree and the caches mounted, and a scheduled full run. A
-repository that declares a check portable vouches for these itself.
+repository that declares a check portable vouches for these itself. A gate that shares such a pass runs the check with none
+of the five markers, or with the ones the runner sets: a pass made with only some of them (`CI=true` alone) is kept
+under a key no runner asks for.
 
 What helps without it is on one machine. A gate that runs the jobs there may keep its own record of a
 pass and not run them again while everything the run rests on is unchanged. Such a record belongs to
@@ -312,15 +314,23 @@ that gate: it is no verdict, ccid neither writes nor reads it, and it counts now
 A test that finds something missing and returns early ends as passed. A stored pass would then stand
 for a run that tested nothing, so **a run in which a test was skipped is never kept as a verdict**
 (`verdict-skipped` says why and lists the lines, a `CCID_SKIPS` line naming its test), and the
-executor cache does not replay it: the next run executes. ccid
+executor cache does not answer with it: a replay whose restored receipt names a skip, or does not say, is refused
+(`replay-refused`) and the check runs, in the same checkout or a fresh one. ccid
 learns of a skip in two ways:
 
 * the check is given `CCID_SKIPS`, a file to which a test appends one line, `<test>: <why>`;
-* the lines of the check's output that say so are collected: a line that begins with `skip`,
-  `skipped` or `skipping` (also after libtest's `test <name> ... `), or holds `skipped:`,
-  `... skipped`, `skipped=N` or `N skipped` with `N` above zero. In a run that is recorded, libtest
-  and cargo-nextest are told to show what passing tests print (`RUST_TEST_NOCAPTURE`,
-  `NEXTEST_SUCCESS_OUTPUT`), or the line would be lost.
+* the lines of the check's output that say so are collected: a line that holds `skip`, `skipped` or `skipping` as a
+  word of its own, wherever in the line (`SKIP: no key`, `CRATE_URL unset: skipping the live test`, `no grim: skipped`,
+  `OK (skipped=2)`). A count of nothing (`0 skipped`), a name, path or flag that holds the word, cargo-nextest's
+  summary and the source lines a compiler quotes are not notices; of a libtest result line only what follows the test's
+  name counts. The rule leans wide: a line taken for a notice costs a run, a missed one makes a pass out of nothing. In
+  a run that is recorded, libtest and cargo-nextest are told to show what passing tests print
+  (`RUST_TEST_NOCAPTURE`, `NEXTEST_SUCCESS_OUTPUT`), or the line would be lost.
+
+A caller that keeps its own record of passes (a gate that runs the jobs itself) sets `CCID_SKIPS` to a file of its own.
+Its run is watched like a recorded one, the checks still get ccid's file, and every line that says a test was skipped is
+added to the caller's, however the check was answered; a check that cannot say is added as such. The caller's path has
+to be a plain file.
 
 Output is watched on unix only, so a run elsewhere leaves a verdict for none of its checks.
 The `check-success` event carries `skips: {known, skipped}`. A run that cannot say (`known` is false
