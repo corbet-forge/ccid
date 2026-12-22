@@ -15,6 +15,12 @@ admission inputs, not a replacement for the worker's enclosing memory limit.
 `CI_TIMEOUT` is the total selected-check deadline in seconds, default 2700.
 Expired commands receive TERM then KILL as a process group.
 
+`job-run` fetches a cargo workspace (a `Cargo.lock` at its root) with `cargo fetch --locked` before a job that
+declares checks. That fetch has a limit of its own, `CCID_FETCH_TIMEOUT` seconds (default 600); reaching it ends the
+job with `time limit, waiting for a lock that another build holds` (or `waiting for the network or for cargo`) and no
+check run. A fetch that fails otherwise is reported and left to the checks. The job does not go offline for it, so a
+check may still fetch (a floated dependency) and may still wait for the lock of a `CARGO_HOME` that jobs share.
+
 Package settings including `CARGO_HOME`, `UV_CACHE_DIR`, `BUN_INSTALL_CACHE_DIR`,
 and `npm_config_cache` are inherited unchanged. An explicit `CARGO_TARGET_DIR`
 (or `CARGO_BUILD_TARGET_DIR`) selects existing compiled outputs. Otherwise targets

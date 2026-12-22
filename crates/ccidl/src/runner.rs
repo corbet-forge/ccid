@@ -328,9 +328,14 @@ impl Runner {
                 }
                 let _ = child.0.start_kill();
                 let _ = child.0.wait();
-                return Err(failure(
-                    "Check interrupted or timed out; its owned process group/job was terminated",
-                ));
+                let why = if INTERRUPTED.load(Ordering::SeqCst) {
+                    "interrupted"
+                } else {
+                    "time limit: it did not end within CI_TIMEOUT, which is no failed assertion"
+                };
+                return Err(failure(format!(
+                    "Check interrupted or timed out; its owned process group/job was terminated ({why})"
+                )));
             }
             if prefix.is_some() {
                 if let Some(Ok(output)) = reader.as_ref().map(|reader| reader.try_recv()) {

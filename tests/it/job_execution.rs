@@ -622,6 +622,109 @@ fn job_run_fetches_with_the_job_token_and_rewrites_git_addresses_in_the_fetch_on
     assert!(leaked.is_empty(), "the job command sees {leaked:?}");
 }
 
+/// A repository whose job runs a cargo workspace's checks, and a cargo home that another build holds the lock of.
+#[cfg(unix)]
+fn locked_cargo_home(root: &Path) -> (PathBuf, PathBuf, fs::File) {
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".ci")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = 'fixture'\nversion = '0.1.0'\nedition = '2021'\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        repo.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".ci/ccid.toml"),
+        "schema = 1\nproject = 'fixture'\n[render]\nrender_schema = 2\n\
+         [checks.test]\nkind = 'commands'\ncommands = [['true']]\n\
+         [jobs.verify]\nscheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\n\
+         command = ['sh', '.ci/run.sh']\n",
+    )
+    .unwrap();
+    fs::write(repo.join(".ci/run.sh"), "echo ran >> \"$OUT\"\n").unwrap();
+    crate::render_with_fixture(&repo, Path::new(".ci/ccid.toml"), false).unwrap();
+    let home = root.join("cargo-home");
+    fs::create_dir_all(&home).unwrap();
+    // The lock cargo takes before it downloads.
+    let lock = fs::File::create(home.join(".package-cache")).unwrap();
+    lock.lock().unwrap();
+    (repo, home, lock)
+}
+
+#[cfg(unix)]
+fn verify_job(repo: &Path, home: &Path, out: &Path, fetch_timeout: &str) -> std::process::Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+    command
+        .current_dir(repo)
+        .args(["job-run", "--local", "--source"])
+        .arg(repo)
+        .args(["--sha", &"0".repeat(40), "--job", "verify"])
+        .args(["--repository", "owner/repo", "--owner", "owner"])
+        .args(["--server-url", "https://forge.example.invalid"])
+        .env("OUT", out)
+        .env("CARGO_HOME", home)
+        .env("CCID_FETCH_TIMEOUT", fetch_timeout)
+        .env_remove("CCID_CARGO_HOME")
+        .env_remove("CARGO_NET_OFFLINE")
+        .env_remove("CCID_SANDBOX")
+        .stderr(std::process::Stdio::piped());
+    command.spawn().unwrap()
+}
+
+/// The dependencies are fetched before the job, with a limit of their own: a fetch that waits for the lock of a shared
+/// cargo home says so and is not taken for a failed check.
+#[test]
+#[cfg(unix)]
+fn a_fetch_that_waits_for_a_held_lock_ends_at_its_own_limit_and_says_so() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (repo, home, lock) = locked_cargo_home(&root);
+    let out = root.join("out");
+    let output = verify_job(&repo, &home, &out, "3")
+        .wait_with_output()
+        .unwrap();
+    drop(lock);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("time limit, waiting for a lock that another build holds"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("no check was run"), "{stderr}");
+    assert!(!out.exists(), "the job command ran");
+}
+
+/// Two jobs on one cargo home, both held up by a third holder of its lock: both go on once it lets go.
+#[test]
+#[cfg(unix)]
+fn two_jobs_sharing_a_cargo_home_both_run_once_its_lock_is_free() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (repo, home, lock) = locked_cargo_home(&root);
+    let outs = [root.join("out1"), root.join("out2")];
+    let jobs: Vec<_> = outs
+        .iter()
+        .map(|out| verify_job(&repo, &home, out, "120"))
+        .collect();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(
+        outs.iter().all(|out| !out.exists()),
+        "a job ran while the lock was held"
+    );
+    drop(lock);
+    for (job, out) in jobs.into_iter().zip(&outs) {
+        let output = job.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(fs::read_to_string(out).unwrap(), "ran\n");
+    }
+}
+
 /// `ccid job-run --local` with a command that cannot be started: the failure names the job and
 /// says the command could not be started, instead of a bare OS error.
 #[test]

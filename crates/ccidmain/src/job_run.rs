@@ -1033,6 +1033,102 @@ fn refuse_credential_programs(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Seconds the dependency fetch before a job may take, unless `CCID_FETCH_TIMEOUT` names another number. Its own, short
+/// limit: a fetch that hangs must not spend the time of the checks.
+const FETCH_TIMEOUT: u64 = 600;
+
+/// How a dependency fetch ended.
+enum Fetched {
+    Done,
+    Failed(std::process::ExitStatus),
+    /// Ended by its time limit; `locked` when cargo's last word was that it waited for a file lock.
+    TimedOut {
+        seconds: u64,
+        locked: bool,
+    },
+}
+
+/// Run `command` (`cargo fetch --locked`) to its end or to the fetch time limit, its error output passed on as it comes.
+fn bounded_fetch(command: &mut Command) -> Result<Fetched> {
+    use std::io::{BufRead, Write};
+    let seconds = std::env::var("CCID_FETCH_TIMEOUT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(FETCH_TIMEOUT);
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut child = command
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| failure(format!("cannot start the dependency fetch: {error}")))?;
+    let locked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = child.stderr.take().map(|output| {
+        let locked = locked.clone();
+        std::thread::spawn(move || {
+            let mut lines = std::io::BufReader::new(output);
+            let mut line = Vec::new();
+            while matches!(lines.read_until(b'\n', &mut line), Ok(length) if length > 0) {
+                locked.store(
+                    String::from_utf8_lossy(&line).contains("waiting for file lock"),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                let _ = io::stderr().write_all(&line);
+                line.clear();
+            }
+        })
+    });
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            // Not joined: a program cargo started may still hold the pipe.
+            return Ok(Fetched::TimedOut {
+                seconds,
+                locked: locked.load(std::sync::atomic::Ordering::SeqCst),
+            });
+        }
+        sleep(Duration::from_millis(20));
+    };
+    if let Some(reader) = reader {
+        let _ = reader.join();
+    }
+    Ok(if status.success() {
+        Fetched::Done
+    } else {
+        Fetched::Failed(status)
+    })
+}
+
+/// What to say of a fetch that its time limit ended: no check ran, so it is no failed check.
+fn fetch_time_limit(seconds: u64, locked: bool) -> String {
+    let waiting = if locked {
+        "waiting for a lock that another build holds"
+    } else {
+        "waiting for the network or for cargo"
+    };
+    format!(
+        "time limit, {waiting}: the dependency fetch did not end in {seconds} s; no check was run"
+    )
+}
+
+/// `cargo fetch --locked` for the checkout, in its check shell where it has one.
+fn locked_fetch() -> Result<Command> {
+    let argv: Vec<std::ffi::OsString> = ["cargo", "fetch", "--locked"]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    Ok(match crate::check_shell::command(Path::new("."), &argv)? {
+        Some(command) => command,
+        None => {
+            let mut command = Command::new("cargo");
+            command.args(["fetch", "--locked"]);
+            command
+        }
+    })
+}
+
 /// Fetch first, with the token: `command` (`cargo fetch --locked`) runs once with each `CARGO_REGISTRIES_<NAME>_TOKEN` in its
 /// environment and nowhere else; the secrets the shim handed to job-run are removed from it. The job that follows runs
 /// offline and without the token.
@@ -1043,15 +1139,44 @@ fn run_token_fetch(
 ) -> Result<()> {
     command.envs(extra).envs(tokens.iter().cloned());
     remove_fetch_key_variables(&mut command, extra);
-    let status = command
-        .status()
-        .map_err(|error| failure(format!("cannot start the dependency fetch: {error}")))?;
-    if !status.success() {
-        return Err(failure(format!(
+    match bounded_fetch(&mut command)? {
+        Fetched::Done => Ok(()),
+        Fetched::Failed(status) => Err(failure(format!(
             "the dependency fetch with the declared registry token failed ({status}); the job does not run"
-        )));
+        ))),
+        Fetched::TimedOut { seconds, locked } => Err(failure(fetch_time_limit(seconds, locked))),
     }
-    Ok(())
+}
+
+/// Fetch a cargo workspace's locked dependencies before its checks, so that the wait for the network, or for the lock on a
+/// cargo home that several jobs share, has its own limit. A fetch that fails for another reason is left to the checks to
+/// report: they may build another lock than the committed one (a float).
+fn fetch_before_checks(extra: &BTreeMap<String, String>) -> Result<()> {
+    let mut command = locked_fetch()?;
+    // The homes the checks use.
+    let mut environment: crate::Environment = std::env::vars_os().collect();
+    ccidb::cache::apply_canonical_rust_homes(&mut environment);
+    for name in ["CARGO_HOME", "RUSTUP_HOME"] {
+        if let Some(value) = environment.get(std::ffi::OsStr::new(name)) {
+            command.env(name, value);
+        }
+    }
+    command.envs(extra);
+    remove_fetch_key_variables(&mut command, extra);
+    match bounded_fetch(&mut command) {
+        Ok(Fetched::Done) => Ok(()),
+        Ok(Fetched::TimedOut { seconds, locked }) => {
+            Err(failure(fetch_time_limit(seconds, locked)))
+        }
+        Ok(Fetched::Failed(status)) => {
+            eprintln!("ccid job-run: the dependency fetch before the checks failed ({status}); the checks fetch for themselves");
+            Ok(())
+        }
+        Err(error) => {
+            eprintln!("ccid job-run: {error}; the checks fetch for themselves");
+            Ok(())
+        }
+    }
 }
 
 /// Decode each declared `CCID_FETCH_KEY_<NAME>` secret into a 0600 file in a
@@ -1943,20 +2068,10 @@ fn execute_job(
             refuse_credential_programs(Path::new("."))?;
         }
         secret_environment.extend(rewrite_environment(&plan, &extra));
-        let fetch_argv: Vec<std::ffi::OsString> = ["cargo", "fetch", "--locked"]
-            .into_iter()
-            .map(Into::into)
-            .collect();
-        let fetch = match crate::check_shell::command(Path::new("."), &fetch_argv)? {
-            Some(command) => command,
-            None => {
-                let mut command = Command::new("cargo");
-                command.args(["fetch", "--locked"]);
-                command
-            }
-        };
-        run_token_fetch(fetch, &extra, &secret_environment)?;
+        run_token_fetch(locked_fetch()?, &extra, &secret_environment)?;
         extra.insert("CARGO_NET_OFFLINE".into(), "true".into());
+    } else if !plan.checks.is_empty() && Path::new("Cargo.lock").is_file() {
+        fetch_before_checks(&extra)?;
     }
     // The job command as one argv, so the rendered check-shell can run it as a
     // whole. Without a generated shell this is byte-identical to before.

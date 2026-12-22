@@ -6,6 +6,7 @@
 - A run in which a test was skipped is no longer kept as a reusable pass: tests report it in the file `CCID_SKIPS`, or ccid reads it from their output; recorded runs show what passing tests print. A replay of such a run by the executor's cache is refused and the check runs. A caller that sets `CCID_SKIPS` to a file of its own is told there. See `docs/verdicts.md`.
 - `CARGO_PROFILE_*` variables are part of a verdict's key, so a pass made with overflow checks or debug assertions switched off is not taken for the check without them. `verdict-skipped` lists the lines that say a test was skipped (the first 50).
 - `VERDICT_EPOCH` is 3: every stored verdict misses once.
+- `job-run` fetches a cargo workspace's locked dependencies before a job's checks, with its own limit (`CCID_FETCH_TIMEOUT`, default 600 s), and a fetch that reaches it says that it was a time limit and whether it waited for a lock; the fetch with a registry token has the same limit. A check ended by its time limit says that it was the time limit.
 
 ## 0.1.1 — 2026-12-20
 
