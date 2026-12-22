@@ -688,11 +688,10 @@ fn the_result_cache_is_never_asked_for_the_same_work_on_a_runner_and_elsewhere()
     assert_ne!(asked(Some("GITHUB_ACTIONS")), elsewhere);
 }
 
-/// Two fresh checkouts of one commit and one store: the second is answered by the executor's replay, and the restored
-/// receipt says a test was skipped, so the check runs. No checkout holds a receipt before its run.
-#[test]
+/// What each of `clones` fresh checkouts of one commit printed and told its `CCID_SKIPS` file, over one store and one
+/// executor cache, for a check that appends to a list of runs and then does `after` (`$runs` names the list).
 #[cfg(unix)]
-fn a_replayed_run_that_skipped_runs_again_in_a_fresh_checkout() {
+fn fresh_checkouts(clones: usize, after: &str) -> (Vec<(String, String)>, usize) {
     let temp = TempDir::new().unwrap();
     let base = temp.path().canonicalize().unwrap();
     let (origin, stash, runs) = (base.join("origin"), base.join("stash"), base.join("runs"));
@@ -702,17 +701,17 @@ fn a_replayed_run_that_skipped_runs_again_in_a_fresh_checkout() {
     fs::write(
         origin.join("ccid.toml"),
         format!(
-            "schema=1\nproject='replay'\n[checks.mycheck]\nkind='commands'\ncommands=[['sh','-c','echo ran >> {}; echo \"SKIPPED: no key\"']]\ncache_tools=[['sh','--version']]\n",
+            "schema=1\nproject='replay'\n[checks.mycheck]\nkind='commands'\ncommands=[['sh','-c','runs={}; echo ran >> $runs; {after}']]\ncache_tools=[['sh','--version']]\n",
             runs.display()
         ),
     )
     .unwrap();
-    // A fake moon: it runs a task once, keeps the receipt, and restores it as a replay the next time.
+    // A fake moon: it runs a task once per identity, keeps the receipt, and restores it as a replay the next time.
     let bin = base.join("bin");
     crate::write_program(
         &bin.join("moon"),
         format!(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'moon 2.5.3'; exit 0; fi\ntarget=$2 check=${{2#*:}}\nmkdir -p .moon/cache .ccid/results\nif [ -f '{stash}'/\"$check\" ]; then status=cached; cp '{stash}'/\"$check\" .ccid/results/\"$check\".jsonl\nelse status=passed; CCID_RECEIPT=\"$PWD/.ccid/results/$check.jsonl\" ccid check --repo . --manifest ccid.toml --check \"$check\" || exit 1; cp .ccid/results/\"$check\".jsonl '{stash}'/\"$check\"; fi\nprintf '{{\"context\":{{\"targetStates\":{{\"%s\":{{\"state\":\"passed\",\"hash\":\"%064d\"}}}}}},\"actions\":[{{\"node\":{{\"action\":\"run-task\",\"params\":{{\"target\":\"%s\"}}}},\"status\":\"%s\"}}]}}' \"$target\" 0 \"$target\" \"$status\" > .moon/cache/runReport.json\n",
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'moon 2.5.3'; exit 0; fi\ntarget=$2 check=${{2#*:}}\nmkdir -p .moon/cache .ccid/results\nkept=$check-$(grep -o 'CCID_TOOL_IDENTITY\": \"[0-9a-f]*' moon.yml | grep -o '[0-9a-f]*$')\nif [ -f '{stash}'/\"$kept\" ]; then status=cached; cp '{stash}'/\"$kept\" .ccid/results/\"$check\".jsonl\nelse status=passed; CCID_RECEIPT=\"$PWD/.ccid/results/$check.jsonl\" ccid check --repo . --manifest ccid.toml --check \"$check\" || exit 1; cp .ccid/results/\"$check\".jsonl '{stash}'/\"$kept\"; fi\nprintf '{{\"context\":{{\"targetStates\":{{\"%s\":{{\"state\":\"passed\",\"hash\":\"%064d\"}}}}}},\"actions\":[{{\"node\":{{\"action\":\"run-task\",\"params\":{{\"target\":\"%s\"}}}},\"status\":\"%s\"}}]}}' \"$target\" 0 \"$target\" \"$status\" > .moon/cache/runReport.json\n",
             stash = stash.display()
         ),
     );
@@ -741,38 +740,72 @@ fn a_replayed_run_that_skipped_runs_again_in_a_fresh_checkout() {
         std::env::var("PATH").unwrap_or_default()
     );
     let store = TempDir::new().unwrap();
-    for clone in ["first", "second"] {
-        git(&base, &["clone", "-q", "origin", clone]);
-        let root = base.join(clone);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
-        command
-            .args(["cached", "--repo", ".", "--manifest", "ccid.toml"])
-            .args(["--check", "mycheck"])
-            .current_dir(&root)
-            .env("PATH", &path)
-            .env("CI_REPOSITORY_URL", "https://example.invalid/checks/replay")
-            .env("CI_CACHE_ROOT", base.join("targets"))
-            .env("CARGO_TARGET_DIR", base.join("targets"))
-            .env("CCID_RESULT_CACHE", store.path())
-            .env("CI_TIMEOUT", "60")
-            .env("CI_JOBS", "1")
-            .env("CCID_SKIPS", base.join(format!("told-{clone}")))
-            .env_remove("CCID_REMOTE_CACHE")
-            .env_remove("CCID_PLACEMENT_FILE");
-        let output = command.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{clone}: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let said = String::from_utf8_lossy(&output.stdout).contains("replay-refused");
-        assert_eq!(said, clone == "second", "{clone}");
+    let answers = (0..clones)
+        .map(|number| {
+            let clone = format!("clone-{number}");
+            git(&base, &["clone", "-q", "origin", &clone]);
+            let root = base.join(&clone);
+            let told = base.join(format!("told-{number}"));
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+            command
+                .args(["cached", "--repo", ".", "--manifest", "ccid.toml"])
+                .args(["--check", "mycheck"])
+                .current_dir(&root)
+                .env("PATH", &path)
+                .env("CI_REPOSITORY_URL", "https://example.invalid/checks/replay")
+                .env("CI_CACHE_ROOT", base.join("targets"))
+                .env("CARGO_TARGET_DIR", base.join("targets"))
+                .env("CCID_RESULT_CACHE", store.path())
+                .env("CI_TIMEOUT", "60")
+                .env("CI_JOBS", "1")
+                .env("CCID_SKIPS", &told)
+                .env_remove("CCID_REMOTE_CACHE")
+                .env_remove("CCID_PLACEMENT_FILE");
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{clone}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            (
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                fs::read_to_string(told).unwrap_or_default(),
+            )
+        })
+        .collect();
+    let ran = fs::read_to_string(runs).unwrap().lines().count();
+    (answers, ran)
+}
+
+/// Two fresh checkouts of one commit and one store: the second is answered by the executor's replay, and the restored
+/// receipt says a test was skipped, so the check runs. No checkout holds a receipt before its run.
+#[test]
+#[cfg(unix)]
+fn a_replayed_run_that_skipped_runs_again_in_a_fresh_checkout() {
+    let (answers, ran) = fresh_checkouts(2, "echo \"SKIPPED: no key\"");
+    for (number, (said, told)) in answers.iter().enumerate() {
+        assert_eq!(said.contains("replay-refused"), number == 1, "{number}");
         // The caller's file hears of the skip either way: from the run, and from the run made again.
-        let told = fs::read_to_string(base.join(format!("told-{clone}"))).unwrap();
-        assert!(told.contains("SKIPPED: no key"), "{clone}: {told}");
+        assert!(told.contains("SKIPPED: no key"), "{number}: {told}");
     }
-    assert_eq!(fs::read_to_string(runs).unwrap(), "ran\nran\n");
+    assert_eq!(ran, 2);
+}
+
+/// One run that skipped does not keep a check from ever being kept again: the run made again is clean, is stored, and
+/// the next checkout is answered by the store.
+#[test]
+#[cfg(unix)]
+fn a_clean_run_after_a_skipped_one_is_kept() {
+    let (answers, ran) =
+        fresh_checkouts(3, "[ $(wc -l < $runs) -gt 1 ] || echo \"SKIPPED: no key\"");
+    assert!(answers[1].0.contains("replay-refused"), "{}", answers[1].0);
+    assert!(answers[1].0.contains("verdict-record"), "{}", answers[1].0);
+    let (said, told) = &answers[2];
+    assert!(said.contains("\"verdict\":\"hit\""), "{said}");
+    // A stored pass is one in which nothing was skipped: its caller is told nothing.
+    assert_eq!(told, "");
+    assert_eq!(ran, 2);
 }
 
 /// A failing `ccid cached` run through moon says `moon failed for checks <name>` with the

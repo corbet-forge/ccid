@@ -459,6 +459,13 @@ impl Runner {
         // Do not let detached descendants retain the shared project cache or pipes.
         let _ = child.0.start_kill();
         drain(&watchers);
+        #[cfg(unix)]
+        if let Some(found) = watched.filter(|_| watchers.iter().any(|one| !one.is_finished())) {
+            found
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .incomplete = true;
+        }
         self.command_event(
             json!({"event":"command", "executable":Path::new(&argv[0]).file_name().map(|s|s.to_string_lossy()), "seconds":started.elapsed().as_secs_f64(), "exit_code":status.code()}),
         );

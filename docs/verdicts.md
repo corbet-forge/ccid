@@ -319,10 +319,11 @@ executor cache does not answer with it: a replay whose restored receipt names a 
 learns of a skip in two ways:
 
 * the check is given `CCID_SKIPS`, a file to which a test appends one line, `<test>: <why>`;
-* the lines of the check's output that say so are collected: a line that holds `skip`, `skipped` or `skipping` as a
-  word of its own, wherever in the line (`SKIP: no key`, `CRATE_URL unset: skipping the live test`, `no grim: skipped`,
-  `OK (skipped=2)`). A count of nothing (`0 skipped`), a name, path or flag that holds the word, cargo-nextest's
-  summary and the source lines a compiler quotes are not notices; of a libtest result line only what follows the test's
+* the lines of the check's output that say so are collected: a line that holds `skip`, `skips`, `skipped` or
+  `skipping` as a word of its own, wherever in the line (`SKIP: no key`, `CRATE_URL unset: skipping the live test`,
+  `no grim: skipped`, `OK (skipped=2)`). Not a notice: the exact reports of zero (`0 skipped`, `0 tests skipped`,
+  `skipped=0`, `skipped: 0`, node's `# skipped 0`), a name, path or flag that holds the word, ccid's own events,
+  cargo-nextest's summary and the source lines a compiler quotes; of a libtest result line only what follows the test's
   name counts. The rule leans wide: a line taken for a notice costs a run, a missed one makes a pass out of nothing. In
   a run that is recorded, libtest and cargo-nextest are told to show what passing tests print
   (`RUST_TEST_NOCAPTURE`, `NEXTEST_SUCCESS_OUTPUT`), or the line would be lost.
@@ -333,9 +334,14 @@ added to the caller's, however the check was answered; a check that cannot say i
 to be a plain file.
 
 Output is watched on unix only, so a run elsewhere leaves a verdict for none of its checks.
-The `check-success` event carries `skips: {known, skipped}`. A run that cannot say (`known` is false
-and nothing was said) leaves no verdict either. Tests left out on purpose, `#[ignore]` or a filter,
-are not skips. What ccid cannot see is a test that returns early and says nothing.
+The `check-success` event carries `skips: {known, skipped}`. A run cannot say when the file at
+`CCID_SKIPS` is gone or is no plain file at its end, when a line was longer than 64 KiB, or when a
+process left behind held the output open; with `known` false and nothing said it leaves no verdict
+either. A replay that was refused is run again as an ordinary run of the executor, so a clean run is
+stored like any other. Tests left out on purpose, `#[ignore]` or a filter, are not skips. What ccid
+cannot see is a test that returns early and says nothing, `go test` without `-v` (it prints no
+skip), and a `nix` check, which prints a build's log only when it builds: a second run of the same
+derivation says nothing.
 
 A repository that wants its passes reused gives such a test what it needs, or marks it `#[ignore]`
 and runs it where it has it.

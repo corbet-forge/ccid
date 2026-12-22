@@ -180,9 +180,15 @@ fn run_doubtful_replays(request: &cmnp::executor::Request) -> cmnp::Result<()> {
         "checks": doubtful,
         "reason": "the stored run says that a test was skipped, or does not say",
     }));
+    // The run made again is an ordinary run of the executor under an identity nothing was stored for: the same
+    // conditions as any computed check, so a clean one is kept, and a later checkout is not left to run it for ever. A
+    // forced run would see the whole environment of this process and could not be kept.
     let mut again = request.clone();
     again.selected.clone_from(&doubtful);
-    again.force = true;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    again.tool_revision = format!("{} again {nanos}", request.tool_revision);
     cmnp::executor::execute(&again)?;
     // One account of the whole selection: what stood, and what ran again.
     let second = measured(&path)?;

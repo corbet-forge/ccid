@@ -3440,6 +3440,7 @@ fn a_runner_never_takes_a_pass_made_elsewhere_unless_the_check_declares_it() {
         "CCID_RESULT_CACHE".into(),
         store.path().join("other").into_os_string(),
     );
+    fs::create_dir_all(store.path().join("other")).unwrap();
     let in_faked = prepared_for(root, &faked, &check());
     record_as(&in_faked, ProducerKind::Lane, &faked);
     assert_eq!(lookup(&in_faked, &faked).status, Status::Miss);

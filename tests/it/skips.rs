@@ -105,3 +105,67 @@ fn a_caller_that_names_a_file_for_skipped_tests_is_told_there() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("not a file"));
 }
+
+/// What a check can leave where its tests report: no file, and a pipe that nothing ever writes to. Neither says that
+/// nothing was skipped, and neither is waited for.
+#[test]
+fn a_report_that_is_gone_or_no_plain_file_cannot_say() {
+    for command in [
+        "rm \"$CCID_SKIPS\"",
+        "rm \"$CCID_SKIPS\" && mkfifo \"$CCID_SKIPS\"",
+    ] {
+        assert_eq!(
+            skips_of(command),
+            serde_json::json!({"known": false, "skipped": []}),
+            "{command}"
+        );
+    }
+}
+
+/// A passing test's output is kept by the test harness: a cargo check shows it and reads it, or its skip is lost.
+#[test]
+fn a_skip_printed_by_a_passing_test_of_a_cargo_check_is_in_the_receipt() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    for (file, content) in [
+        (
+            "Cargo.toml",
+            "[package]\nname='fixture'\nversion='0.0.0'\nedition='2021'\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n[[package]]\nname = \"fixture\"\nversion = \"0.0.0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "#[test]\nfn live() {\n    println!(\"SKIPPED: no key\");\n}\n",
+        ),
+        (
+            ".ci/ccid.toml",
+            "schema = 1\nproject = 'skips'\n[checks.test]\nkind = 'cargo'\nactions = ['test']\n",
+        ),
+    ] {
+        let file = root.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, content).unwrap();
+    }
+    let receipt = root.join("receipt.jsonl");
+    let target = tempfile::tempdir().unwrap();
+    let mut ccid = Command::new(env!("CARGO_BIN_EXE_ccid"));
+    ccid.args(["check", "--repo", ".", "--check", "test"])
+        .current_dir(root)
+        .env("CCID_RECEIPT", &receipt)
+        .env("CARGO_TARGET_DIR", target.path())
+        .env("CI_TIMEOUT", "300")
+        // The job that runs this test may have set them itself.
+        .env_remove("RUST_TEST_NOCAPTURE")
+        .env_remove("NEXTEST_SUCCESS_OUTPUT");
+    let output = ccid.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = fs::read_to_string(receipt).unwrap();
+    assert!(text.contains("\"skipped\":[\"SKIPPED: no key\"]"), "{text}");
+}

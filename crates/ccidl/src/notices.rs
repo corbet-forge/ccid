@@ -5,13 +5,24 @@
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
-/// The skip notices seen so far, shared by the two streams of a command.
-pub type Notices = Arc<Mutex<Vec<String>>>;
+/// What the watched output of a command said, shared by its two streams.
+#[derive(Debug, Default)]
+pub struct Seen {
+    /// The skip notices.
+    pub lines: Vec<String>,
+    /// Some output was not read: a run like that cannot say that nothing was skipped.
+    pub incomplete: bool,
+}
+
+pub type Notices = Arc<Mutex<Seen>>;
 
 /// Enough to name what skipped; one notice already decides.
 pub const MOST_NOTICES: usize = 50;
 #[cfg(unix)]
 const LONGEST_NOTICE: usize = 300;
+/// What is read of one line; a longer one is cut, and the run then cannot say.
+#[cfg(unix)]
+const LONGEST_LINE: usize = 64 * 1024;
 
 /// Without the terminal escapes a tool forced to colour puts around its words.
 fn plain(line: &str) -> String {
@@ -31,46 +42,73 @@ fn plain(line: &str) -> String {
     text
 }
 
-/// Whether the word at `at` stands alone, not as a part of a name, a path, a flag or a quotation: `skip_empty`,
-/// `skip-reconcile`, `--skip`, `skip.rs` and `` `skipped` `` say nothing about a test.
+/// Whether the word at `at` stands alone, not as a part of a name, a path, a flag or a quoted identifier: `skip_empty`,
+/// `skip-reconcile`, `--skip`, `skip.rs`, `parser.skip`, `skip::basic` and `` `skipped` `` say nothing about a test.
+/// Punctuation that only touches the word (`no docker...skipping`, `"action":"skip"`) does not hide it.
 fn stands_alone(text: &str, at: usize, length: usize) -> bool {
-    let joined = |next: char| next.is_alphanumeric() || "_-`/'\"".contains(next);
-    if text[..at]
-        .chars()
-        .next_back()
-        .is_some_and(|previous| joined(previous) || previous == '.')
-    {
+    let joined = |next: char| next.is_alphanumeric() || "_-`/".contains(next);
+    let (before, after) = (&text[..at], &text[at + length..]);
+    let mut previous = before.chars().rev();
+    let held_before = match previous.next() {
+        Some('.') => previous.next().is_some_and(char::is_alphanumeric),
+        next => next.is_some_and(joined),
+    };
+    let mut next = after.chars();
+    let held_after = match next.next() {
+        Some('.') => next.next().is_some_and(char::is_alphanumeric),
+        next => next.is_some_and(joined),
+    };
+    !held_before && !held_after && !before.ends_with("::") && !after.starts_with("::")
+}
+
+/// Whether the word at `at` is one of the few exact shapes in which a tool reports that nothing was skipped:
+/// `0 skipped`, `0 tests skipped`, `skipped=0`, `skipped: 0` and node's `# skipped 0`. Anything that only resembles one
+/// (`SKIP: 0 GPUs found`, `skipped: 0 free devices`, `tool 2.0 skipped`, `12:34:00 SKIP`) counts as a skip.
+fn reports_none(text: &str, at: usize, word: &str) -> bool {
+    if word == "skip" || word == "skipping" {
         return false;
     }
-    let mut after = text[at + length..].chars();
-    match after.next() {
-        Some('.') => !after.next().is_some_and(char::is_alphanumeric),
-        next => !next.is_some_and(joined),
-    }
-}
-
-/// Whether the word at `at` counts nothing: `0 skipped`, `0 tests skipped`, `skipped=0`, `skipped: 0`.
-fn counts_none(text: &str, at: usize, length: usize) -> bool {
-    let before = text[..at].trim_end();
-    let before = before
+    let (before, after) = (&text[..at], &text[at + word.len()..]);
+    let ends = |rest: &str| {
+        let rest = rest.trim_start();
+        rest.is_empty()
+            || rest == "."
+            || rest.starts_with(". ")
+            || rest.starts_with([',', ';', '|', ')', ']', '}'])
+    };
+    // `0 skipped`
+    let counted = before.trim_end();
+    let counted = counted
         .strip_suffix(" tests")
-        .or_else(|| before.strip_suffix(" test"))
-        .unwrap_or(before);
-    let number = &before[before.trim_end_matches(|c: char| c.is_ascii_digit()).len()..];
-    if !number.is_empty() && number.bytes().all(|digit| digit == b'0') {
+        .or_else(|| counted.strip_suffix(" test"))
+        .unwrap_or(counted);
+    let zero_before = before.ends_with(' ')
+        && counted
+            .strip_suffix('0')
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with([' ', '(', '[', ',', ';', '|']));
+    let rest = after.trim_start();
+    if zero_before
+        && (ends(after)
+            || rest.starts_with('(')
+            || rest
+                .strip_prefix("in ")
+                .is_some_and(|time| time.starts_with(|c: char| c.is_ascii_digit())))
+    {
         return true;
     }
-    text[at + length..]
-        .trim_start_matches([' ', '=', ':', '('])
-        .strip_prefix('0')
-        .is_some_and(|rest| !rest.starts_with(|next: char| next.is_ascii_digit()))
+    // `skipped=0`, `skipped: 0`, `"skipped":0`
+    let value = after.strip_prefix(['"', '\'']).unwrap_or(after);
+    if let Some(value) = value.strip_prefix(['=', ':']) {
+        return value.trim_start().strip_prefix('0').is_some_and(ends);
+    }
+    matches!(before, "# " | "\u{2139} ") && after == " 0"
 }
 
-/// Lines in which a tool uses the word for something else: a structured event, cargo-nextest's opening and closing
+/// Lines in which a tool uses the word for something else: an event of ccid's own, cargo-nextest's opening and closing
 /// lines (what it calls skipped there are tests left out on purpose), two warnings of cargo about a dependency, and the
 /// source lines a compiler quotes.
 fn is_about_something_else(lower: &str) -> bool {
-    lower.starts_with('{')
+    (lower.starts_with('{') && lower.contains("\"event\":\""))
         || lower.starts_with("summary [")
         || (lower.starts_with("starting ") && lower.contains(" tests across "))
         || lower.starts_with("warning: skipping duplicate package")
@@ -81,10 +119,11 @@ fn is_about_something_else(lower: &str) -> bool {
             .starts_with('|')
 }
 
-/// Whether a line says that a test was skipped: it holds "skip", "skipped" or "skipping" as a word of its own, wherever
-/// in the line (`SKIP: no key`, `CRATE_URL unset: skipping the live test`, `no grim: skipped`, `OK (skipped=2)`). The
-/// rule leans wide on purpose: a line taken for a notice costs a run, one that is missed makes a pass out of nothing. Of
-/// a libtest result line only what follows the name counts.
+/// Whether a line says that a test was skipped: it holds "skip", "skips", "skipped" or "skipping" as a word of its own,
+/// wherever in the line (`SKIP: no key`, `CRATE_URL unset: skipping the live test`, `no grim: skipped`,
+/// `OK (skipped=2)`), and is not one of the exact reports of zero. The rule leans wide on purpose: a line taken for a
+/// notice costs a run, one that is missed makes a pass out of nothing. Of a libtest result line only what follows the
+/// name counts.
 pub fn is_skip_notice(line: &str) -> bool {
     let line = plain(line);
     let lower = line.trim().to_ascii_lowercase();
@@ -95,9 +134,9 @@ pub fn is_skip_notice(line: &str) -> bool {
         .strip_prefix("test ")
         .and_then(|rest| rest.split_once(" ... "))
         .map_or(lower.as_str(), |(_, said)| said);
-    ["skip", "skipped", "skipping"].iter().any(|word| {
+    ["skip", "skips", "skipped", "skipping"].iter().any(|word| {
         said.match_indices(word)
-            .any(|(at, _)| stands_alone(said, at, word.len()) && !counts_none(said, at, word.len()))
+            .any(|(at, _)| stands_alone(said, at, word.len()) && !reports_none(said, at, word))
     })
 }
 
@@ -126,8 +165,10 @@ impl<W: Write> Watched<W> {
                 .found
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if found.len() < MOST_NOTICES {
-                found.push(line.trim().chars().take(LONGEST_NOTICE).collect());
+            if found.lines.len() < MOST_NOTICES {
+                found
+                    .lines
+                    .push(line.trim().chars().take(LONGEST_NOTICE).collect());
             }
         }
         self.line.clear();
@@ -142,8 +183,13 @@ impl<W: Write> Write for Watched<W> {
             // A carriage return ends a line that a progress display is about to overwrite.
             if *byte == b'\n' || *byte == b'\r' {
                 self.note();
-            } else if self.line.len() < 4 * LONGEST_NOTICE {
+            } else if self.line.len() < LONGEST_LINE {
                 self.line.push(*byte);
+            } else {
+                self.found
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .incomplete = true;
             }
         }
         Ok(bytes.len())
@@ -168,29 +214,45 @@ mod tests {
     #[test]
     fn a_line_that_says_a_test_was_skipped_is_a_notice() {
         for line in [
-            "SKIPPED: poorbox-tool is not here: nothing was tested",
+            "SKIPPED: the tool is not here: nothing was tested",
             "skipping: no sandbox on this machine",
             "  Skip the live test, no key",
             "test tests::needs_network ... skipped, offline",
-            "release_path/b_valid: the path was skipped: by asking",
+            "paths/valid: the path was skipped: by asking",
             "OK (skipped=2)",
             "3 passed, 1 skipped in 0.2s",
             "      Tests  12 passed | 1 skipped (13)",
             "\u{1b}[33mSKIPPED\u{1b}[0m needs a real server",
-            "SPORE_IT_CRATE_URL unset: skipping the real CrateDB test",
-            "CVST_CCVL_DIR unset; skipping",
-            "CNVG_LIVE_MOTIS not set: skipping the live MOTIS test",
+            "DB_URL unset: skipping the real database test",
+            "FIXTURE_DIR unset; skipping",
+            "LIVE_SERVER not set: skipping the live server test",
             "no grim: skipped",
             "node not found: web tests skipped",
             "model de not in models/, skipped",
             "CCID_TOOL_URL is not set: published-digest check skipped",
-            "bump-genai: missing a wheel \u{2014} skipping",
+            "bump: missing a wheel \u{2014} skipping",
             "wasm32-unknown-unknown is not installed on this runner: wasm build skipped",
             "git init failed or git is not installed; skipped.",
             "browser tests skipped: chromedriver or ccid not available",
             "land: TESTS SKIPPED by --no-test: asked",
             "--- SKIP: TestLive (0.00s)",
             "test live ... CRATE_URL unset: skipping",
+            "SKIP: 0 GPUs found, nothing tested",
+            "skipped: 0 free loop devices",
+            "needs tool 2.0 skipped",
+            "12:34:00 SKIP b: not mounted",
+            "12:00:00 skipped: not mounted",
+            "rc=0 skipped",
+            "0 skipped: no GPU",
+            "no docker...skipping",
+            "1 failed, 5 passed, 1 skipped",
+            "3 skipped",
+            "OK (expected failures=1, skipped=2)",
+            "ok 3 - live # SKIP",
+            "# skipped 2",
+            "the live test skips, no key",
+            "{\"Action\":\"skip\",\"Test\":\"TestLive\"}",
+            "'skip' is what the probe said",
         ] {
             assert!(is_skip_notice(line), "{line}");
         }
@@ -219,6 +281,16 @@ mod tests {
             "    Starting 10 tests across 3 binaries (2 tests skipped)",
             "12 |     let skipped = 0;",
             "test skip::basic ... ok",
+            "PASS [   0.004s] app skips::tests::reads_a_line",
+            "Tests: 0 skipped, 5 total",
+            "[0 skipped]",
+            "3 passed, 0 skipped in 0.2s",
+            "Tests run: 5, Failures: 0, Errors: 0, Skipped: 0",
+            "Skipped: 0, Time elapsed: 1 s",
+            "{\"skipped\":0,\"passed\":3}",
+            "# skipped 0",
+            "\u{2139} skipped 0",
+            "the parser.skip field",
         ] {
             assert!(!is_skip_notice(line), "{line}");
         }
@@ -244,8 +316,25 @@ mod tests {
             b"running 2 tests\nSKIPPED: no key\rdone\nskipping the last, unterminated"
         );
         assert_eq!(
-            *found.lock().unwrap(),
+            found.lock().unwrap().lines,
             ["SKIPPED: no key", "skipping the last, unterminated"]
         );
+        assert!(!found.lock().unwrap().incomplete);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_long_line_is_read_and_a_cut_one_is_told() {
+        let read = |line: String| {
+            let found = Notices::default();
+            Watched::new(Vec::new(), &found)
+                .write_all(line.as_bytes())
+                .unwrap();
+            let found = found.lock().unwrap();
+            (found.lines.len(), found.incomplete)
+        };
+        let behind = |bytes: usize| format!("{} skipped: no key\n", "x".repeat(bytes));
+        assert_eq!(read(behind(5000)), (1, false));
+        assert_eq!(read(behind(LONGEST_LINE)), (0, true));
     }
 }

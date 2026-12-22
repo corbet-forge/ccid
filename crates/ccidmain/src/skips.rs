@@ -18,48 +18,62 @@ use crate::{failure, Result};
 
 pub(crate) const VARIABLE: &str = "CCID_SKIPS";
 
+/// More than this is no list of skipped tests.
+const MOST_WRITTEN: u64 = 1 << 20;
+
 /// The file the tests of `check` report to, in the job's scratch directory. Never inside the source: a new entry there
 /// makes the source count as changed, and the next run would build everything again.
 pub(crate) fn file(scratch: &Path, check: &str) -> PathBuf {
     scratch.join("ccid-skips").join(check)
 }
 
-/// Before a recorded run: what an earlier run reported is gone.
+/// Before a recorded run: what an earlier run reported is gone, and an empty file stands there. A run that ends without
+/// one cannot say what its tests reported.
 pub(crate) fn begin(file: &Path) -> Result<()> {
     if let Some(directory) = file.parent() {
         fs::create_dir_all(directory)?;
     }
+    let refused =
+        |error: std::io::Error| failure(format!("cannot empty {}: {error}", file.display()));
     match fs::remove_file(file) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(failure(format!("cannot empty {}: {error}", file.display()))),
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(refused(error)),
     }
+    fs::File::create_new(file).map(drop).map_err(refused)
+}
+
+/// The lines of the file the tests wrote to; `None` when it is gone, too big or no plain file (a check can leave a pipe
+/// there, which would be waited for without end).
+fn written(file: &Path) -> Option<String> {
+    let found = fs::symlink_metadata(file).ok()?;
+    if !found.is_file() || found.len() > MOST_WRITTEN {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&fs::read(file).ok()?).into_owned())
 }
 
 /// What the `check-success` event says about skipped tests. `notices` is absent when the output was not watched: the
 /// run then cannot say that nothing was skipped.
 pub(crate) fn report(file: &Path, notices: Option<&Notices>) -> Value {
-    let (written, readable) = match fs::read(file) {
-        Ok(bytes) => (String::from_utf8_lossy(&bytes).into_owned(), true),
-        Err(error) => (String::new(), error.kind() == std::io::ErrorKind::NotFound),
-    };
-    let mut skipped: Vec<String> = written
+    let reported = written(file);
+    let mut known = reported.is_some() && notices.is_some();
+    let mut skipped: Vec<String> = reported
+        .unwrap_or_default()
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect();
     if let Some(found) = notices {
-        skipped.extend(
-            found
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .iter()
-                .cloned(),
-        );
+        let found = found
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        known &= !found.incomplete;
+        skipped.extend(found.lines.iter().cloned());
     }
     skipped.truncate(MOST_NOTICES);
-    json!({"known": readable && notices.is_some(), "skipped": skipped})
+    json!({"known": known, "skipped": skipped})
 }
 
 /// The skipped tests a [`report`] names; `None` when it cannot say that there were none.
@@ -148,4 +162,23 @@ pub(crate) fn answered(root: &Path, check: &str) -> Option<Vec<String>> {
         return Some(Vec::new());
     }
     from_receipt(root, check)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_that_cannot_say_does_not_say_that_nothing_was_skipped() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("skips");
+        let quiet = Notices::default();
+        // No file where `begin` left one, output that was not watched, output not read to its end.
+        assert_eq!(said(&report(&file, Some(&quiet))), None);
+        begin(&file).unwrap();
+        assert_eq!(said(&report(&file, Some(&quiet))), Some(Vec::new()));
+        assert_eq!(said(&report(&file, None)), None);
+        quiet.lock().unwrap().incomplete = true;
+        assert_eq!(said(&report(&file, Some(&quiet))), None);
+    }
 }
