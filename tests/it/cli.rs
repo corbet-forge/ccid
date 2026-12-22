@@ -759,6 +759,8 @@ fn fresh_checkouts(clones: usize, after: &str) -> (Vec<(String, String)>, usize)
                 .env("CI_TIMEOUT", "60")
                 .env("CI_JOBS", "1")
                 .env("CCID_SKIPS", &told)
+                // The revision of the job that runs these tests is no commit of the checkout under test.
+                .env_remove("CI_COMMIT_SHA")
                 .env_remove("CCID_REMOTE_CACHE")
                 .env_remove("CCID_PLACEMENT_FILE");
             let output = command.output().unwrap();
