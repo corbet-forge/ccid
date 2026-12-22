@@ -155,6 +155,7 @@ pub(crate) fn job_plan(
         _ => None,
     };
     Ok(Some(crate::jobs::Plan {
+        tools: manifest.tools.clone(),
         fold_portable_paths: None,
         submodules: true,
         job: name.to_owned(),

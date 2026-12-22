@@ -70,6 +70,7 @@ use ccidz::heavy_lock;
 pub use budget::{budget, Budget};
 pub use cached::run_cached;
 pub use ccidl::Runner;
+mod declared_tools;
 pub use checks::cargo_commands;
 use checks::{cargo_prefix, javascript_commands, nix_check, validate_check};
 pub use dependency::resolve_cargo;
@@ -151,6 +152,9 @@ struct Manifest {
     /// job declares `fetch_keys`; host keys are never accepted on first use.
     #[serde(default)]
     known_hosts: Vec<String>,
+    /// `[[tools]]`: released programs every job gets on its `PATH` (see `declared_tools`). An older ccid refuses the key.
+    #[serde(default)]
+    tools: Vec<declared_tools::Tool>,
     /// The persistent job environment `ccid job-run` sets up around the declared checks of a
     /// `ccid:run-declared-checks` job (see `runtime`). Absent: the job runs as before.
     #[serde(default)]
@@ -217,6 +221,7 @@ fn parse_manifest(bytes: &[u8]) -> Result<Manifest> {
     }
     runtime::validate(parsed.runtime.as_ref(), parsed.toolchain.as_ref())?;
     jobs::validate_known_hosts(&parsed.known_hosts)?;
+    declared_tools::validate(&parsed.tools)?;
     add_standard_checks(&mut parsed)?;
     let slug = &parsed.project;
     if parsed.schema != 1

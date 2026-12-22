@@ -158,6 +158,9 @@ pub struct Refresh {
 
 #[derive(Debug, Serialize)]
 pub struct Plan {
+    /// The manifest's `[[tools]]`; skipped when empty so old manifests render byte-identical.
+    #[serde(skip)]
+    pub(crate) tools: Vec<crate::declared_tools::Tool>,
     pub job: String,
     pub scheduler: Scheduler,
     pub checks: Vec<String>,
@@ -595,6 +598,7 @@ pub(crate) fn plan_parsed(
     let history = !modes.is_empty();
     let history_push_only = history && modes.iter().all(|mode| *mode == crate::HistoryMode::Push);
     Ok(Plan {
+        tools: manifest.tools.clone(),
         job: name.into(),
         scheduler: effective,
         history,

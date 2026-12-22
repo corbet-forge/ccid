@@ -2091,6 +2091,20 @@ fn execute_job(
     } else {
         argv.extend(plan.command.iter().map(Into::into));
     }
+    // `[[tools]]`, in front of whatever PATH the job has by now. Held until the command has ended.
+    let tools = crate::declared_tools::provide(&plan.tools)?;
+    if let Some(tools) = &tools {
+        let path = extra
+            .get("PATH")
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        let path = tools
+            .path(&path)?
+            .into_string()
+            .map_err(|_| failure("cannot put the tools on PATH: PATH is not valid UTF-8"))?;
+        extra.insert("PATH".into(), path);
+    }
     let mut command = match crate::check_shell::command(Path::new("."), &argv).map_err(|error| {
         failure(format!(
             "job {}: step to build the check-shell failed: {error}",

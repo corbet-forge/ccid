@@ -725,6 +725,99 @@ fn two_jobs_sharing_a_cargo_home_both_run_once_its_lock_is_free() {
     }
 }
 
+/// `[[tools]]`: the job finds the declared program on its `PATH` once its sha256 matches; other bytes are never run, and
+/// a kept copy is not fetched again.
+#[test]
+#[cfg(unix)]
+fn job_run_puts_a_declared_tool_on_path_only_when_its_digest_matches() {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let program = b"#!/bin/sh\necho declared-tool-ran >> \"$OUT\"\n";
+    let sha256: String = Sha256::digest(program)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let published = root.join("published");
+    fs::write(&published, program).unwrap();
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".ci")).unwrap();
+    let declare = |url: &str| {
+        fs::write(
+            repo.join(".ci/ccid.toml"),
+            format!(
+                "schema = 1\nproject = 'fixture'\n[render]\nrender_schema = 2\n\
+                 [[tools]]\nname = 'yardcheck'\nversion = '1.2.3'\nurl = '{url}'\nsha256 = '{sha256}'\n\
+                 [checks.test]\nkind = 'commands'\ncommands = [['true']]\n\
+                 [jobs.verify]\nscheduler = 'forgejo'\nchecks = ['test']\nworkflow = 'ci'\n\
+                 command = ['sh', '.ci/run.sh']\n"
+            ),
+        )
+        .unwrap();
+    };
+    declare("https://downloads.example.invalid/yardcheck");
+    fs::write(repo.join(".ci/run.sh"), "yardcheck\n").unwrap();
+    crate::render_with_fixture(&repo, Path::new(".ci/ccid.toml"), false).unwrap();
+    // A curl that hands out the file the test published, and counts.
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    crate::write_program(
+        &bin.join("curl"),
+        "#!/bin/sh\necho fetch >> \"$FETCHES\"\nwhile [ $# -gt 1 ]; do [ \"$1\" = --output ] && out=$2; shift; done\n\
+         exec cp \"$PUBLISHED\" \"$out\"\n",
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = root.join("out");
+    let fetches = root.join("fetches");
+    let run = |store: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ccid"))
+            .current_dir(&repo)
+            .args(["job-run", "--local", "--source"])
+            .arg(&repo)
+            .args(["--sha", &"0".repeat(40), "--job", "verify"])
+            .args(["--repository", "owner/repo", "--owner", "owner"])
+            .args(["--server-url", "https://forge.example.invalid"])
+            .env("PATH", &path)
+            .env("OUT", &out)
+            .env("FETCHES", &fetches)
+            .env("PUBLISHED", &published)
+            .env("CCID_TOOL_ROOT", root.join(store))
+            .env_remove("CCID_SANDBOX")
+            .output()
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let output = run("store");
+        assert!(output.status.success(), "{output:?}");
+    }
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "declared-tool-ran\ndeclared-tool-ran\n"
+    );
+    assert_eq!(fs::read_to_string(&fetches).unwrap(), "fetch\n");
+
+    fs::write(&published, "#!/bin/sh\necho other >> \"$OUT\"\n").unwrap();
+    let output = run("second-store");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("it is not run"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(&out).unwrap().lines().count(),
+        2,
+        "the job ran with other bytes"
+    );
+
+    declare("http://downloads.example.invalid/yardcheck");
+    let output = run("store");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("url must be an https://"), "{stderr}");
+}
+
 /// `ccid job-run --local` with a command that cannot be started: the failure names the job and
 /// says the command could not be started, instead of a bare OS error.
 #[test]
