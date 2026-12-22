@@ -44,27 +44,46 @@ fn plain(line: &str) -> String {
 
 /// Whether the word at `at` stands alone, not as a part of a name, a path, a flag or a quoted identifier: `skip_empty`,
 /// `skip-reconcile`, `--skip`, `skip.rs`, `parser.skip`, `skip::basic` and `` `skipped` `` say nothing about a test.
-/// Punctuation that only touches the word (`no docker...skipping`, `"action":"skip"`) does not hide it.
-fn stands_alone(text: &str, at: usize, length: usize) -> bool {
-    let joined = |next: char| next.is_alphanumeric() || "_-`/".contains(next);
+/// Punctuation that only touches the word does not hide it (`no docker...skipping`, `docker.Skipping`, `-skipped`,
+/// `<skipped/>`, `"action":"skip"`), and a word with a count behind it is one (`TESTS_SKIPPED=3`). `written` is the line
+/// as it was written, `text` the same in lower case.
+fn stands_alone(written: &str, text: &str, at: usize, length: usize) -> bool {
     let (before, after) = (&text[..at], &text[at + length..]);
+    if after
+        .strip_prefix('=')
+        .is_some_and(|count| count.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        return true;
+    }
     let mut previous = before.chars().rev();
     let held_before = match previous.next() {
-        Some('.') => previous.next().is_some_and(char::is_alphanumeric),
-        next => next.is_some_and(joined),
+        // A dot before a capital letter ends a sentence.
+        Some('.') => {
+            previous.next().is_some_and(char::is_alphanumeric)
+                && !written[at..].starts_with(|c: char| c.is_ascii_uppercase())
+        }
+        Some('-') => previous
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '-'),
+        next => next.is_some_and(|c| c.is_alphanumeric() || "_`/".contains(c)),
     };
     let mut next = after.chars();
     let held_after = match next.next() {
-        Some('.') => next.next().is_some_and(char::is_alphanumeric),
-        next => next.is_some_and(joined),
+        Some('.' | '/') => next.next().is_some_and(char::is_alphanumeric),
+        next => next.is_some_and(|c| c.is_alphanumeric() || "_-`".contains(c)),
     };
     !held_before && !held_after && !before.ends_with("::") && !after.starts_with("::")
 }
 
 /// Whether the word at `at` is one of the few exact shapes in which a tool reports that nothing was skipped:
-/// `0 skipped`, `0 tests skipped`, `skipped=0`, `skipped: 0` and node's `# skipped 0`. Anything that only resembles one
+/// `0 skipped`, `0 tests skipped`, `0 checks skipped`, `skipped=0`, `skipped: 0`, `skipped="0"` and node's
+/// `# skipped 0`. Anything that only resembles one
 /// (`SKIP: 0 GPUs found`, `skipped: 0 free devices`, `tool 2.0 skipped`, `12:34:00 SKIP`) counts as a skip.
 fn reports_none(text: &str, at: usize, word: &str) -> bool {
+    // bun's total.
+    if text.trim() == "0 skip" {
+        return true;
+    }
     if word == "skip" || word == "skipping" {
         return false;
     }
@@ -78,9 +97,9 @@ fn reports_none(text: &str, at: usize, word: &str) -> bool {
     };
     // `0 skipped`
     let counted = before.trim_end();
-    let counted = counted
-        .strip_suffix(" tests")
-        .or_else(|| counted.strip_suffix(" test"))
+    let counted = [" tests", " test", " checks", " check"]
+        .iter()
+        .find_map(|noun| counted.strip_suffix(noun))
         .unwrap_or(counted);
     let zero_before = before.ends_with(' ')
         && counted
@@ -99,9 +118,11 @@ fn reports_none(text: &str, at: usize, word: &str) -> bool {
     // `skipped=0`, `skipped: 0`, `"skipped":0`
     let value = after.strip_prefix(['"', '\'']).unwrap_or(after);
     if let Some(value) = value.strip_prefix(['=', ':']) {
-        return value.trim_start().strip_prefix('0').is_some_and(ends);
+        let value = value.trim_start();
+        return value.starts_with("\"0\"") || value.strip_prefix('0').is_some_and(ends);
     }
-    matches!(before, "# " | "\u{2139} ") && after == " 0"
+    (matches!(before, "# " | "\u{2139} ") && after == " 0")
+        || (before == "<!-- " && after == " 0 -->")
 }
 
 /// Lines in which a tool uses the word for something else: an event of ccid's own, cargo-nextest's opening and closing
@@ -119,14 +140,23 @@ fn is_about_something_else(lower: &str) -> bool {
             .starts_with('|')
 }
 
-/// Whether a line says that a test was skipped: it holds "skip", "skips", "skipped" or "skipping" as a word of its own,
+/// Whether a line says that a test was skipped: it holds "skip", "skipped" or "skipping" as a word of its own,
 /// wherever in the line (`SKIP: no key`, `CRATE_URL unset: skipping the live test`, `no grim: skipped`,
 /// `OK (skipped=2)`), and is not one of the exact reports of zero. The rule leans wide on purpose: a line taken for a
 /// notice costs a run, one that is missed makes a pass out of nothing. Of a libtest result line only what follows the
 /// name counts.
 pub fn is_skip_notice(line: &str) -> bool {
     let line = plain(line);
-    let lower = line.trim().to_ascii_lowercase();
+    let mut written = line.trim();
+    // libtest `-q` leaves its progress marks before what a test prints: `..iSKIP: no key`.
+    let glued = written.trim_start_matches(['.', 'i', 'F']);
+    if glued
+        .get(..4)
+        .is_some_and(|word| word.eq_ignore_ascii_case("skip"))
+    {
+        written = glued;
+    }
+    let lower = written.to_ascii_lowercase();
     if is_about_something_else(&lower) {
         return false;
     }
@@ -134,9 +164,11 @@ pub fn is_skip_notice(line: &str) -> bool {
         .strip_prefix("test ")
         .and_then(|rest| rest.split_once(" ... "))
         .map_or(lower.as_str(), |(_, said)| said);
-    ["skip", "skips", "skipped", "skipping"].iter().any(|word| {
-        said.match_indices(word)
-            .any(|(at, _)| stands_alone(said, at, word.len()) && !reports_none(said, at, word))
+    let written = &written[lower.len() - said.len()..];
+    ["skip", "skipped", "skipping"].iter().any(|word| {
+        said.match_indices(word).any(|(at, _)| {
+            stands_alone(written, said, at, word.len()) && !reports_none(said, at, word)
+        })
     })
 }
 
@@ -250,7 +282,12 @@ mod tests {
             "OK (expected failures=1, skipped=2)",
             "ok 3 - live # SKIP",
             "# skipped 2",
-            "the live test skips, no key",
+            "iSKIP: no key",
+            "..i.SKIP: no key",
+            "No docker.Skipping",
+            "live test -skipped",
+            "TESTS_SKIPPED=3",
+            "    <skipped/>",
             "{\"Action\":\"skip\",\"Test\":\"TestLive\"}",
             "'skip' is what the probe said",
         ] {
@@ -291,6 +328,11 @@ mod tests {
             "# skipped 0",
             "\u{2139} skipped 0",
             "the parser.skip field",
+            "0 checks skipped",
+            " 0 skip",
+            "<testsuite name=\"a\" skipped=\"0\" time=\"0.0\">",
+            "\t<!-- skipped 0 -->",
+            "\u{2714} parser skips blanks (0.1ms)",
         ] {
             assert!(!is_skip_notice(line), "{line}");
         }

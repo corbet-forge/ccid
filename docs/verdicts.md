@@ -319,10 +319,10 @@ executor cache does not answer with it: a replay whose restored receipt names a 
 learns of a skip in two ways:
 
 * the check is given `CCID_SKIPS`, a file to which a test appends one line, `<test>: <why>`;
-* the lines of the check's output that say so are collected: a line that holds `skip`, `skips`, `skipped` or
+* the lines of the check's output that say so are collected: a line that holds `skip`, `skipped` or
   `skipping` as a word of its own, wherever in the line (`SKIP: no key`, `CRATE_URL unset: skipping the live test`,
   `no grim: skipped`, `OK (skipped=2)`). Not a notice: the exact reports of zero (`0 skipped`, `0 tests skipped`,
-  `skipped=0`, `skipped: 0`, node's `# skipped 0`), a name, path or flag that holds the word, ccid's own events,
+  `skipped=0`, `skipped: 0`, `skipped="0"`, node's `# skipped 0`, bun's `0 skip`), a name, path or flag that holds the word, ccid's own events,
   cargo-nextest's summary and the source lines a compiler quotes; of a libtest result line only what follows the test's
   name counts. The rule leans wide: a line taken for a notice costs a run, a missed one makes a pass out of nothing. In
   a run that is recorded, libtest and cargo-nextest are told to show what passing tests print
@@ -339,8 +339,9 @@ The `check-success` event carries `skips: {known, skipped}`. A run cannot say wh
 process left behind held the output open; with `known` false and nothing said it leaves no verdict
 either. A replay that was refused is run again as an ordinary run of the executor, so a clean run is
 stored like any other. Tests left out on purpose, `#[ignore]` or a filter, are not skips. What ccid
-cannot see is a test that returns early and says nothing, `go test` without `-v` (it prints no
-skip), and a `nix` check, which prints a build's log only when it builds: a second run of the same
+cannot see is a test that returns early and says nothing, an output that does not name what it
+skips (`go test` without `-v`, `pytest -qq`, node's dot reporter, libtest without `--nocapture`; a
+test deno or libtest calls "ignored" was left out on purpose), and a `nix` check, which prints a build's log only when it builds: a second run of the same
 derivation says nothing.
 
 A repository that wants its passes reused gives such a test what it needs, or marks it `#[ignore]`
