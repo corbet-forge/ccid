@@ -140,7 +140,8 @@ One release table names every channel a program goes to: the forge release is ev
 kind (`crate` to crates.io, `npm` to npm, `pypi` to PyPI) is implied, and further destinations are a `channels = [...]` list of the
 program in `.ci/release.toml` (`jsr`, `typst`, `aur`, `deb`; a design key, the release tool refuses keys it does not know) and the
 program's tables `[program.homebrew]` / `[program.scoop]`. ccid reads and validates them (a crate does not go to PyPI; JSR and Typst
-Universe are for libraries, a Debian package and the taps for binaries; a library goes to `crates`, `npm`, `pypi`, `jsr`, `aur` or
+Universe are for libraries, a Debian package and the taps for binaries; a binary goes to `crates`, `npm` or `pypi` when it declares
+a package of that registry in `packages`, as the release tool takes it; a library goes to `crates`, `npm`, `pypi`, `jsr`, `aur` or
 `typst` and never to the taps or `deb`; an unknown name is refused with the known ones) and lists
 them in the workflow's header (`Declared channels: ...`), but renders no job for any of them: the unit publishes each one with a
 journal per destination.

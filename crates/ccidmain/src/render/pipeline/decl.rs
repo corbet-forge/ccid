@@ -171,6 +171,9 @@ struct RawProgram {
     /// The destinations besides the forge release (`channels = ["jsr"]`).
     #[serde(default)]
     channels: Vec<String>,
+    /// The package files of the package channels; read only for the `registry` each names (the rest is the release tool's).
+    #[serde(default)]
+    packages: Vec<toml::Value>,
     /// A tap is declared by its table (`[program.homebrew]`, `[program.scoop]`: what a formula or manifest needs besides the release).
     #[serde(default)]
     homebrew: Option<toml::Value>,
@@ -331,9 +334,22 @@ pub(crate) fn release(repo: &Path) -> Result<Option<Vec<Program>>> {
                 )));
             }
             if let Some(own) = channel.own_kind() {
-                // A library carries every registry's packages in one program; the single-kind
-                // kinds carry only their own.
-                if own != kind && kind != Kind::Library {
+                // A library carries every registry's packages in one program, and a binary goes to a registry it
+                // declares a package for, as the release tool takes it; the single-kind kinds carry only their own.
+                if kind == Kind::Binary {
+                    let packaged = program.packages.iter().any(|package| {
+                        package.get("registry").and_then(toml::Value::as_str)
+                            == Some(channel.name())
+                    });
+                    if !packaged {
+                        // The release tool's own words for it (`cidr release spool`).
+                        return Err(failure(format!(
+                            "{RELEASE_FILE}: program {} asks for the {name} channel and declares no package for it (packages = [{{ registry = \"{name}\", name = ..., file = ... }}])",
+                            program.name,
+                            name = channel.name()
+                        )));
+                    }
+                } else if own != kind && kind != Kind::Library {
                     return Err(failure(format!(
                         "{RELEASE_FILE}: program {} is not a {} package and cannot go to {}",
                         program.name,
@@ -561,6 +577,40 @@ mod tests {
                 && error.contains("crates, npm, pypi, jsr, aur, typst, deb, homebrew, scoop"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_binary_goes_to_a_registry_it_declares_a_package_for() {
+        let one = |channel: &str, packages: &str| {
+            let repo = repo_with(&[(
+                RELEASE_FILE,
+                &format!(
+                    "[[program]]\nname = \"tool\"\nkind = \"binary\"\nchannels = [\"{channel}\"]\n{packages}"
+                ),
+            )]);
+            release(repo.path())
+        };
+        let package = |registry: &str| {
+            format!("packages = [{{ registry = \"{registry}\", name = \"tool\", file = \"tool-{{version}}.pkg\" }}]\n")
+        };
+        for (name, channel) in [
+            ("crates", Channel::Crates),
+            ("npm", Channel::Npm),
+            ("pypi", Channel::Pypi),
+        ] {
+            let programs = one(name, &package(name)).unwrap().unwrap();
+            assert_eq!(programs[0].channels, [channel]);
+            // No package, or only another registry's.
+            for packages in [String::new(), package("aur")] {
+                let error = one(name, &packages).unwrap_err().to_string();
+                assert!(
+                    error.contains(&format!(
+                        "program tool asks for the {name} channel and declares no package for it (packages = [{{ registry = \"{name}\", name = ..., file = ... }}])"
+                    )),
+                    "{error}"
+                );
+            }
+        }
     }
 
     #[test]
