@@ -72,7 +72,7 @@ const PLACEMENT_FIXTURE: &str = concat!(
 /// a ccid child would otherwise wait for the host's memory or I/O pressure inside a test whose own
 /// `CI_TIMEOUT` is seconds (2026-12-19: seven deadline failures at load 190 to 200, each child held
 /// 30 s by the memory-pressure gate). A test that exercises a gate sets it itself, after `new`.
-const MACHINE_ADMISSION: [&str; 12] = [
+const MACHINE_ADMISSION: [&str; 11] = [
     "CI_MAX_MEMORY_PSI_AVG10",
     "CI_MAX_MEMORY_PSI_AVG60",
     "CI_MEMORY_GATE",
@@ -83,7 +83,6 @@ const MACHINE_ADMISSION: [&str; 12] = [
     "CI_MIN_AVAILABLE_MB",
     "CI_ADMISSION_DIR",
     "CCID_ADMISSION_HELD",
-    "CIDA_ADMIT_STATE",
     "CIDA_ADMIT_PRESSURE_AVG60_GATE",
 ];
 
@@ -151,7 +150,7 @@ fn isolate(command: &mut std::process::Command) {
     }
     command.env("CCID_PLACEMENT_FILE", PLACEMENT_FIXTURE);
     command.env("CIDA_ADMIT_SHARED_DIR", private_gate());
-    command.env("CIDA_ADMIT_STATE_DIR", private_gate());
+    command.env("CIDA_ADMIT_STATE", private_gate());
     // A child that names no target derives a pool under the cache root: this process's own, never the machine's.
     command.env("CI_CACHE_ROOT", private_cache_root());
 }
@@ -238,7 +237,7 @@ fn test_processes_never_inherit_the_machine_admission_or_memory_gate() {
         assert_eq!(envs.get(std::ffi::OsStr::new(name)), Some(&None), "{name}");
     }
     let gate = private_gate();
-    for name in ["CIDA_ADMIT_SHARED_DIR", "CIDA_ADMIT_STATE_DIR"] {
+    for name in ["CIDA_ADMIT_SHARED_DIR", "CIDA_ADMIT_STATE"] {
         assert_eq!(
             envs.get(std::ffi::OsStr::new(name)),
             Some(&Some(gate.as_os_str())),
