@@ -339,6 +339,13 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         });
     }
+    // Started under the name the `ccmp` library links it (`kind = "ccmp"`, Apple rows): be the zig shim, not ccid.
+    let mut arguments = std::env::args_os();
+    if ccid::ccmp_shim::invoked_as_shim(&arguments.next().unwrap_or_default()) {
+        let error = ccid::ccmp_shim::exec(&arguments.collect::<Vec<_>>());
+        eprintln!("ccid: {error}");
+        return ExitCode::from(2);
+    }
     if let Some(result) = ccid::compile_cache::dispatch() {
         return result.unwrap_or_else(|error| {
             eprintln!("ccid: compiler execution failed: {error}");

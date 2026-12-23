@@ -31,13 +31,23 @@ use crate::{failure, value, Check, Result, Runner};
 pub(crate) const KIND: &str = "ccmp";
 
 /// The row of `platform`: the declared `rows` override wins, else the table's row for the platform id or one
-/// of its aliases. An unknown platform is refused by name.
+/// of its aliases. A `rows` key applies to every spelling of its row (`linux-x64` and `linux-x86_64`), so an
+/// override is never passed over for the other spelling. An unknown platform is refused by name.
 fn resolve<'a>(
     table: &'a ccmp::table::Table,
     rows: &BTreeMap<String, String>,
     platform: &str,
 ) -> Result<&'a ccmp::table::Row> {
-    let id = rows.get(platform).map(String::as_str).unwrap_or(platform);
+    let id = rows
+        .get(platform)
+        .or_else(|| {
+            let row = &table.row(platform).ok()?.id;
+            rows.iter()
+                .find(|(key, _)| table.row(key).is_ok_and(|k| &k.id == row))
+                .map(|(_, value)| value)
+        })
+        .map(String::as_str)
+        .unwrap_or(platform);
     table.row(id).map_err(|error| {
         failure(format!(
             "kind = \"ccmp\": platform {platform:?} names no row of the ccmp table ({error})"
@@ -53,7 +63,20 @@ pub(crate) fn validate(check: &Check) -> Result<()> {
         ));
     }
     let table = ccmp::table::Table::builtin();
+    let mut named: BTreeMap<String, &str> = BTreeMap::new();
     for (platform, row) in &check.rows {
+        // A key nobody asks for would be passed over, and the platform's own row (another libc) would ship.
+        let key = table.row(platform).map_err(|error| {
+            failure(format!(
+                "kind = \"ccmp\": the key {platform:?} of rows is no row or alias of the ccmp table ({error})"
+            ))
+        })?;
+        if let Some(other) = named.insert(key.id.clone(), platform) {
+            return Err(failure(format!(
+                "kind = \"ccmp\": rows names the row {:?} twice ({other:?} and {platform:?})",
+                key.id
+            )));
+        }
         // A row value is an id of the table (an alias names the row; it is never what ships).
         table.row(row).map_err(|error| {
             failure(format!(
@@ -102,10 +125,9 @@ pub(crate) fn run(check: &Check, runner: &Runner) -> Result<()> {
         value(&runner.environment, name)
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
-                failure(
-                    "kind = \"ccmp\" runs only inside a release build (CIDR_RELEASE_DIR is not set)"
-                        .to_owned(),
-                )
+                failure(format!(
+                    "kind = \"ccmp\" runs only inside a release build ({name} is not set)"
+                ))
             })
     };
     // All three marks are required; the message names the missing one (the release tool sets all three).
@@ -251,6 +273,22 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_secs(60),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_rows_key_that_names_no_row_is_refused_and_every_spelling_applies() {
+        let musl = "linux-x64-musl";
+        let e = validate(&check(&["ccmp"], &[("linux-x86-64", musl)], None))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("linux-x86-64"), "{e}");
+        let twice = [("linux-x64", musl), ("linux-x86_64", musl)];
+        assert!(validate(&check(&["ccmp"], &twice, None)).is_err());
+        let table = ccmp::table::Table::builtin();
+        for (key, platform) in [("linux-x86_64", "linux-x64"), ("linux-x64", "linux-x86_64")] {
+            let rows = BTreeMap::from([(key.to_owned(), musl.to_owned())]);
+            assert_eq!(resolve(&table, &rows, platform).unwrap().id, musl);
+        }
     }
 
     #[test]

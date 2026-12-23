@@ -17,6 +17,8 @@
 mod advisories;
 mod cache_acceptance;
 mod cargo_target;
+#[cfg(unix)]
+mod ccmp_shim;
 mod channel;
 mod cli;
 mod content_pins;

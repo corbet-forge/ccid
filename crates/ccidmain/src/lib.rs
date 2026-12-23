@@ -67,6 +67,8 @@ pub use ccidx::security;
 use ccidz::admission;
 use ccidz::budget::{self};
 use ccidz::heavy_lock;
+/// The role of `ccmp-zig`: the `ccmp` library links the running program under that name for its Apple rows.
+pub use ccmp::shim as ccmp_shim;
 
 pub use budget::{budget, Budget};
 pub use cached::run_cached;
