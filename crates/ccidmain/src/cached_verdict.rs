@@ -1424,7 +1424,7 @@ fn value_os(environment: &Environment, name: &str) -> Option<std::ffi::OsString>
 
 /// The variables a runner sets and a test can read to behave differently there. Every key holds them, declared or not,
 /// so a pass made on a runner and one made elsewhere never share a key.
-const RUNNER_MARKERS: &[&str] = &[
+pub(crate) const RUNNER_MARKERS: &[&str] = &[
     "CI",
     "ACT",
     "GITHUB_ACTIONS",

@@ -68,14 +68,22 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 fn environment(cache: &Path) -> Environment {
-    let mut env: Environment = std::env::vars_os().collect();
-    for name in [
-        "CI",
-        "CI_COMMIT_SHA",
-        "CI_REPOSITORY_URL",
-        "CCID_CHANNEL_FILE",
-        "CI_COMMIT_BRANCH",
-    ] {
+    environment_from(std::env::vars_os().collect(), cache)
+}
+
+/// `process` without what says where the tests run: on a runner a lane's verdict is not taken over
+/// (`cached_verdict::on_runner`), and these tests record and read as a lane does.
+fn environment_from(mut env: Environment, cache: &Path) -> Environment {
+    for name in crate::cached_verdict::RUNNER_MARKERS
+        .iter()
+        .copied()
+        .chain([
+            "CI_COMMIT_SHA",
+            "CI_REPOSITORY_URL",
+            "CCID_CHANNEL_FILE",
+            "CI_COMMIT_BRANCH",
+        ])
+    {
         env.remove(std::ffi::OsStr::new(name));
     }
     env.insert("CCID_RESULT_CACHE".into(), cache.as_os_str().to_owned());
@@ -412,9 +420,12 @@ fn a_verdict_is_published_only_after_every_declared_output_is_stored() {
     )
     .unwrap();
     assert!(record_path.is_file());
+    let found = crate::cached_verdict::lookup_ready(&prepared, &env);
     assert_eq!(
-        crate::cached_verdict::lookup_ready(&prepared, &env).status,
-        crate::cached_verdict::Status::Hit
+        found.status,
+        crate::cached_verdict::Status::Hit,
+        "{:?}",
+        found.reason
     );
     fs::remove_file(root.join("coverage.txt")).unwrap();
     crate::cached_verdict::restore_outputs(&prepared, &env).unwrap();
@@ -564,4 +575,14 @@ fn a_declared_output_left_in_the_checkout_does_not_disable_the_next_lookup() {
     // An undeclared file the check could read still refuses the key, fail closed.
     fs::write(root.join("stray.txt"), b"not an output\n").unwrap();
     assert!(crate::cached_verdict::prepare(root, "verify", &check, &env, &commit_id, &[]).is_err());
+}
+
+#[test]
+fn the_test_environment_is_never_on_a_runner() {
+    let process: Environment = crate::cached_verdict::RUNNER_MARKERS
+        .iter()
+        .map(|name| (name.into(), "true".into()))
+        .collect();
+    let env = environment_from(process, Path::new("/nonexistent"));
+    assert!(!crate::cached_verdict::on_runner(&env), "{env:?}");
 }
