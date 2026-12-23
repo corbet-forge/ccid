@@ -17,6 +17,7 @@ ccid = [
   "crates/ccidmain/src/checks.rs",
   "crates/ccidmain/src/lib.rs",
   "crates/ccidl/src/lib.rs",
+  "crates/ccidl/src/copy.rs",
   "crates/ccidl/src/runner.rs",
   "crates/ccidl/src/windows.rs",
   "crates/ccidb/src/cache.rs",
