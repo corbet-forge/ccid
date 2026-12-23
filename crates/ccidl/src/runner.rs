@@ -617,7 +617,19 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let tools = tempfile::tempdir().unwrap();
         let script = tools.path().join("ccid-broken-interpreter");
-        std::fs::write(&script, "#!/ccid/no/such/interpreter\necho hi\n").unwrap();
+        // Written by a child process: a test that starts a program while this process holds the file open for writing lends
+        // that descriptor to its child, and starting the file in that moment fails with "Text file busy" instead.
+        std::fs::write(
+            tools.path().join("text"),
+            "#!/ccid/no/such/interpreter\necho hi\n",
+        )
+        .unwrap();
+        assert!(std::process::Command::new("cp")
+            .arg(tools.path().join("text"))
+            .arg(&script)
+            .status()
+            .unwrap()
+            .success());
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let runner = runner_with_path(directory.path(), tools.path());
         let error = runner
