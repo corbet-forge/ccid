@@ -13,12 +13,13 @@
 //! * the root is `--root`, else `$CI_RETAINED_ROOT`, else `$CI_CACHE_ROOT/retained` (`ccid job-run` exports the variable).
 
 use crate::{failure, Result};
+use ccidl::copy::copy_file;
 use clap::{Args, Subcommand};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
-    io::Read,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -184,15 +185,17 @@ fn content_path(entry: &Path) -> PathBuf {
     entry.join("content")
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+/// Copy a tree, each file by `file`: `fs::copy` for the store's own entries, which are never written again (the file
+/// system may share their blocks), `copy_file` for what is handed out to be written.
+fn copy_tree(from: &Path, to: &Path, file: fn(&Path, &Path) -> io::Result<u64>) -> Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
         if fs::symlink_metadata(entry.path())?.file_type().is_dir() {
-            copy_tree(&entry.path(), &target)?;
+            copy_tree(&entry.path(), &target, file)?;
         } else {
-            fs::copy(entry.path(), &target)?;
+            file(&entry.path(), &target)?;
         }
     }
     Ok(())
@@ -257,7 +260,7 @@ pub fn put(root: &Path, kind: &str, path: &Path) -> Result<String> {
     fs::create_dir_all(&staging)?;
     let content = content_path(&staging);
     if fs::symlink_metadata(path)?.file_type().is_dir() {
-        copy_tree(path, &content)?;
+        copy_tree(path, &content, |from, to| fs::copy(from, to))?;
     } else {
         fs::copy(path, &content)?;
     }
@@ -390,12 +393,12 @@ pub fn run(options: &Options) -> Result<u8> {
                 None => println!("{}", content.display()),
                 Some(destination) => {
                     if fs::symlink_metadata(&content)?.file_type().is_dir() {
-                        copy_tree(&content, destination)?;
+                        copy_tree(&content, destination, copy_file)?;
                     } else {
                         if let Some(parent) = destination.parent() {
                             fs::create_dir_all(parent)?;
                         }
-                        fs::copy(&content, destination)?;
+                        copy_file(&content, destination)?;
                     }
                     #[cfg(unix)]
                     {
@@ -504,7 +507,7 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let dest = out.path().join("copy");
         let content = get(store.path(), "proof", &digest).unwrap();
-        copy_tree(&content, &dest).unwrap();
+        copy_tree(&content, &dest, copy_file).unwrap();
         assert_eq!(digest_of(&dest).unwrap(), digest);
     }
 

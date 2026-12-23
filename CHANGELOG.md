@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Copies that are written to afterwards (declared outputs and receipts moved into the checkout, the copy a check runs in, the TypeScript state, Tor evidence, `retained get --into`) are no longer made by the kernel: the bytes go into a new file that is then renamed over the destination. On ZFS a copy that shared its blocks and was written again could fail with an input/output error. Those copies take the space of their content.
 - A new check kind `ccmp`: a release build ships cargo binaries built by the `ccmp` library, one row of its target table per platform. It runs only inside a release build; a repository that declares none renders as before (see `docs/release.md`).
 
 ## 0.1.2 — 2026-12-23

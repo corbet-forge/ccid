@@ -1008,7 +1008,7 @@ pub fn copy_source(source: &Path, destination: &Path, cached: bool) -> Result<()
             at(fs::create_dir(&to), "create", &to)?;
             copy_source(&from, &to, cached)?;
         } else if kind.is_file() {
-            at2(fs::copy(&from, &to), "copy", &from, &to)?;
+            at2(ccidl::copy::copy_file(&from, &to), "copy", &from, &to)?;
         } else if kind.is_symlink() {
             #[cfg(unix)]
             {

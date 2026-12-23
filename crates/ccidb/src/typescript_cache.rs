@@ -251,7 +251,8 @@ fn prepare_state(
     let destination = config.cache.join(format!("{key}.tsbuildinfo"));
     let restored = destination.is_file();
     if restored {
-        fs::copy(&destination, &state)?;
+        // tsc rewrites the state in place.
+        ccidl::copy::copy_file(&destination, &state)?;
     } else if state.is_file() {
         fs::remove_file(&state)?;
     }

@@ -852,7 +852,7 @@ mod run {
             if meta.file_type().is_symlink() {
                 std::os::unix::fs::symlink(fs::read_link(&source)?, &destination)?;
             } else if meta.is_file() {
-                fs::copy(&source, &destination)?;
+                ccidl::copy::copy_file(&source, &destination)?;
             } else {
                 continue;
             }

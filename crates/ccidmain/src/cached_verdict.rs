@@ -515,7 +515,7 @@ impl Prepared {
             if meta.file_type().is_symlink() {
                 symlink(fs::read_link(&source)?, &destination)?;
             } else if chosen.contains(&index) || crate::narrowing::is_plumbing(&entry.path) {
-                fs::copy(&source, &destination)?;
+                ccidl::copy::copy_file(&source, &destination)?;
                 files += 1;
             } else {
                 fs::write(&destination, crate::narrowing::PLACEHOLDER)?;

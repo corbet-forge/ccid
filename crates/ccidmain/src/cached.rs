@@ -1102,7 +1102,7 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::copy(source, destination)?;
+        ccidl::copy::copy_file(source, destination)?;
     } else {
         return Err(failure(
             "A proving run left a link or special file as output",

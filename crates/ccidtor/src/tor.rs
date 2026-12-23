@@ -515,7 +515,7 @@ fn persist_private_network_evidence(
             entry.map_err(|error| failure(format!("Tor job cannot list artifact: {error}")))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if artifact_kept(&name) {
-            fs::copy(entry.path(), destination.join(&name))?;
+            ccidl::copy::copy_file(&entry.path(), &destination.join(&name))?;
             kept.push(name);
         }
     }
@@ -534,7 +534,7 @@ fn copy_coverage(repo: &Path, evidence: &Path, strict: bool) -> Result<Vec<Strin
     for file in ["coverage.json", "coverage.lcov", "coverage.txt"] {
         let source = repo.join(file);
         if source.is_file() {
-            fs::copy(&source, evidence.join(file))?;
+            ccidl::copy::copy_file(&source, &evidence.join(file))?;
             kept.push(file.to_owned());
         } else if strict {
             return Err(failure(format!("Tor job coverage report missing: {file}")));
@@ -1879,7 +1879,7 @@ fn snowflake_browser(repo: &Path, env: &Environment) -> Result<()> {
         for file in ["tor-js-Cargo.lock", "tor-js-lock.diff"] {
             let source = scratch.path().join(file);
             if source.is_file() {
-                let _ = fs::copy(&source, evidence.join(file));
+                let _ = ccidl::copy::copy_file(&source, &evidence.join(file));
             }
         }
     }
@@ -2064,7 +2064,7 @@ fn snowflake_browser_inner(
     for file in ["tor-js-Cargo.lock", "tor-js-lock.diff"] {
         let source = scratch.path().join(file);
         if source.is_file() {
-            fs::copy(&source, evidence.join(file))?;
+            ccidl::copy::copy_file(&source, &evidence.join(file))?;
         }
     }
     let key = scratch.path().join("https.key");

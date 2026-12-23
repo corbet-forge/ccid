@@ -973,7 +973,7 @@ fn copy_output(source: &Path, destination: &Path) -> Result<()> {
             copy_output(&child.path(), &destination.join(child.file_name()))?;
         }
     } else if meta.is_file() {
-        fs::copy(source, destination)?;
+        ccidl::copy::copy_file(source, destination)?;
     } else {
         return Err(failure(format!(
             "Declared output {} is neither a file nor a directory",
