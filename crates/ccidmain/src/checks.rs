@@ -126,13 +126,14 @@ pub(crate) fn apply_config_file(commands: &mut [Vec<String>], prefix: usize, fil
         }
     }
 }
-/// The machine's heavy-eval lock; this crate's unit tests take their private one instead (heavy_lock's
-/// `acquire_for_unit_tests`: `cfg(test)` of ccidz does not hold when ccidmain's tests run).
-fn heavy_lock(what: &str) -> Result<crate::heavy_lock::HeavyLock> {
+/// One of the heavy whole-flake steps as the machine's memory gate starts it (memory_gate.rs). This
+/// crate's unit tests drive these steps with stand-ins and never ask the machine's gate (`cfg(test)`
+/// of ccidz does not hold when ccidmain's tests run).
+fn heavy_step(command: Vec<String>) -> Result<Vec<String>> {
     #[cfg(test)]
-    return crate::heavy_lock::HeavyLock::acquire_for_unit_tests(what);
+    return Ok(command);
     #[cfg(not(test))]
-    crate::heavy_lock::HeavyLock::acquire(what)
+    ccidz::memory_gate::gated("ccid-nix-check", command)
 }
 
 pub(crate) fn nix_check(check: &Check, runner: &mut Runner) -> Result<()> {
@@ -142,8 +143,6 @@ pub(crate) fn nix_check(check: &Check, runner: &mut Runner) -> Result<()> {
         ));
     }
     let mode = nix_mode(check)?;
-    // The inventory evaluation and the flake check are the heavy whole-flake steps: serialised per machine (heavy_lock.rs), held until this function returns.
-    let _heavy_lock = heavy_lock("nix flake check")?;
     if runner.nix_inventory.is_none() {
         let system = runner.run(
             &strings(&[
@@ -156,8 +155,9 @@ pub(crate) fn nix_check(check: &Check, runner: &mut Runner) -> Result<()> {
             ]),
             true,
         )?;
+        // The inventory evaluation and the flake check are the heavy whole-flake steps.
         let inventory = runner.run(
-            &strings(&[
+            &heavy_step(strings(&[
                 "nix",
                 "eval",
                 "--no-update-lock-file",
@@ -165,7 +165,7 @@ pub(crate) fn nix_check(check: &Check, runner: &mut Runner) -> Result<()> {
                 &format!(".#checks.{system}"),
                 "--apply",
                 "builtins.attrNames",
-            ]),
+            ]))?,
             true,
         )?;
         runner.nix_inventory = Some((system, serde_json::from_str(&inventory)?));
@@ -223,7 +223,7 @@ pub(crate) fn nix_check(check: &Check, runner: &mut Runner) -> Result<()> {
         }
         _ => return Err(failure("Unknown Nix mode")),
     }
-    runner.run(&command, false)?;
+    runner.run(&heavy_step(command)?, false)?;
     Ok(())
 }
 pub(crate) fn javascript_executable(manager: &str, windows: bool) -> &str {
@@ -565,21 +565,5 @@ mod tests {
         assert!(encoded.get("cache_pure").is_none());
         let parsed: Check = toml::from_str("kind = 'commands'\ncache_pure = false").unwrap();
         assert_eq!(parsed.cache_pure, Some(false));
-    }
-
-    /// `cfg(test)` of ccidz does not hold here: without this crate's own choice the unit tests that drive
-    /// `nix_check` would queue on the machine's declared heavy-eval lock (2026-12-19).
-    #[cfg(unix)]
-    #[test]
-    fn unit_tests_take_their_private_heavy_lock() {
-        let guard = super::heavy_lock("unit test").unwrap();
-        let path = guard.path().expect("the private lock is always taken");
-        assert_eq!(
-            path,
-            std::env::temp_dir().join(format!(
-                "ccid-unit-test-{}.heavy-eval.lock",
-                std::process::id()
-            ))
-        );
     }
 }
