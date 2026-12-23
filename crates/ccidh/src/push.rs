@@ -2408,7 +2408,7 @@ fn run_gates(planned: &PlannedBuild, frozen_lock: &[u8]) -> Result<()> {
     // otherwise the standard cache derivation), then hold its lock across
     // every gate command.
     let target = gate_target_dir(planned)?;
-    let (target, _target_lock) = crate::cache::lock_target(&target, planned.deadline)?;
+    let (target, target_lock) = crate::cache::lock_target(&target, planned.deadline)?;
     // Gate environment mirrors the standard check allocation (budget-bound
     // parallelism, shared locked target) without re-locking per gate.
     let gate_env = gate_execution_env(planned, &target)?;
@@ -2424,6 +2424,7 @@ fn run_gates(planned: &PlannedBuild, frozen_lock: &[u8]) -> Result<()> {
             )));
         }
     }
+    target_lock.succeeded();
     Ok(())
 }
 

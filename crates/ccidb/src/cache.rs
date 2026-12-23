@@ -154,6 +154,111 @@ fn target_lock_file(target: &Path) -> Result<(PathBuf, File)> {
     Ok((target, lock))
 }
 
+/// Where Linux names this boot. macOS and Windows have no such file: no mark is kept there.
+const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
+
+/// A held target directory. While it is held, `.ccid/boot` says which boot the build in it began in; the
+/// mark goes with the lock, however the job ends. A mark of an earlier boot that is still there therefore
+/// names a build the machine cut off (crash, power loss): its files can have their length and hold only
+/// zero bytes, and Cargo, which compares times, would take them as finished on every later run.
+#[derive(Debug)]
+pub struct TargetLock {
+    // Declared before the lock: the mark is removed while the directory is still ours.
+    _mark: Option<BootMark>,
+    _lock: File,
+    aside: PathBuf,
+}
+
+#[derive(Debug)]
+struct BootMark(PathBuf);
+
+impl Drop for BootMark {
+    fn drop(&mut self) {
+        // A mark that stays costs one fresh build after the next boot, nothing else.
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+impl TargetLock {
+    /// The holder succeeded: whatever an earlier cut-off build left aside is not needed any more.
+    pub fn succeeded(&self) {
+        if self.aside.exists() {
+            if let Err(error) = fs::remove_dir_all(&self.aside) {
+                event(
+                    serde_json::json!({"event":"target-cut-off-kept","path":self.aside,"error":error.to_string()}),
+                );
+            }
+        }
+    }
+}
+
+/// Files Cargo keeps at the top of a build directory. It writes `CACHEDIR.TAG` only into a directory it
+/// creates itself, which one that ccid locked first is not.
+const CARGO_FILES: [&str; 2] = [".rustc_info.json", "CACHEDIR.TAG"];
+
+/// Take over a locked target directory: set aside what a cut-off build of an earlier boot left, then mark
+/// this boot.
+fn take_target(target: &Path, lock: File) -> Result<TargetLock> {
+    let metadata = target.join(".ccid");
+    let aside = metadata.join("cut-off");
+    let mark = metadata.join("boot");
+    let boot = fs::read_to_string(BOOT_ID).ok();
+    let Some(boot) = boot.as_deref().map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(TargetLock {
+            _mark: None,
+            _lock: lock,
+            aside,
+        });
+    };
+    let earlier = match fs::read(&mark) {
+        // The crash can leave the mark itself empty or zeroed: anything but this boot is an earlier one.
+        Ok(held) => held != boot.as_bytes(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return at(Err(error), "read", &mark),
+    };
+    // Only a directory Cargo has built in is ever moved: a caller may name one that holds other things.
+    if earlier && CARGO_FILES.iter().any(|name| target.join(name).exists()) {
+        set_aside(target, &aside)?;
+        event(
+            serde_json::json!({"event":"target-cut-off","target_directory":target,"reason":"a build of an earlier boot never ended and its files may be empty: set aside, building fresh"}),
+        );
+    }
+    at(fs::write(&mark, boot), "write", &mark)?;
+    Ok(TargetLock {
+        _mark: Some(BootMark(mark)),
+        _lock: lock,
+        aside,
+    })
+}
+
+/// Move every build product below `aside`; the lock and the other state of `.ccid` stay where they are.
+fn set_aside(target: &Path, aside: &Path) -> Result<()> {
+    if aside.exists() {
+        at(fs::remove_dir_all(aside), "remove", aside)?;
+    }
+    at(fs::create_dir(aside), "create", aside)?;
+    let mut products = Vec::new();
+    for entry in at(fs::read_dir(target), "read", target)? {
+        let entry = at(entry, "read", target)?;
+        if entry.file_name() != ".ccid" {
+            products.push((entry.path(), aside.join(entry.file_name())));
+        }
+    }
+    // The TypeScript build state and the record of what was built from which sources are products too.
+    for name in ["typescript", "source-state.json"] {
+        let from = target.join(".ccid").join(name);
+        if from.exists() {
+            products.push((from, aside.join(format!("ccid-{name}"))));
+        }
+    }
+    // Cargo's own files last: while one is there, an interrupted move is taken up again.
+    products.sort_by_key(|(from, _)| CARGO_FILES.iter().any(|n| from.ends_with(n)));
+    for (from, to) in products {
+        at2(fs::rename(&from, &to), "move", &from, &to)?;
+    }
+    Ok(())
+}
+
 /// Instance `n` of a derived target directory: instance 0 is the directory itself (the only one
 /// before instances existed, so its compiled state carries over), instance `n` is `<directory>.<n>`
 /// beside it. A derived directory ends in a 64-hex digest, so no instance name is another
@@ -174,7 +279,7 @@ pub(crate) fn target_instance(base: &Path, instance: usize) -> PathBuf {
 /// number of checks of the repository that ever ran at once on this cache root. Nothing here removes
 /// an instance. Its compiled state is its own (Cargo locks a build directory for one build); the
 /// compile cache restores what another instance compiled, its keys name no target path. Taking an instance stamps its `.ccid/lock` mtime.
-pub fn lock_target_pool(base: &Path) -> Result<(PathBuf, File, usize)> {
+pub fn lock_target_pool(base: &Path) -> Result<(PathBuf, TargetLock, usize)> {
     let mut instance = 0;
     loop {
         let (target, lock) = target_lock_file(&target_instance(base, instance))?;
@@ -183,6 +288,7 @@ pub fn lock_target_pool(base: &Path) -> Result<(PathBuf, File, usize)> {
                 // The last-use stamp: the mtime of the lock file. A directory that was only read (everything cached) writes nothing else, and the
                 // host's sweep of unused target directories (infra tools/runner-dispatch/ci-target-gc) reads this to tell it from an abandoned one.
                 let _ = lock.set_modified(SystemTime::now());
+                let lock = take_target(&target, lock)?;
                 return Ok((target, lock, instance));
             }
             Err(TryLockError::WouldBlock) => instance += 1,
@@ -193,14 +299,17 @@ pub fn lock_target_pool(base: &Path) -> Result<(PathBuf, File, usize)> {
 
 /// A target directory the caller named (`CARGO_TARGET_DIR`): exactly that directory, waiting for
 /// another holder up to `overall_deadline`.
-pub fn lock_target(target: &Path, overall_deadline: Instant) -> Result<(PathBuf, File)> {
+pub fn lock_target(target: &Path, overall_deadline: Instant) -> Result<(PathBuf, TargetLock)> {
     let (target, lock) = target_lock_file(target)?;
     // The wait is bounded by the check's own deadline, not by a fixed minute: another run of the same repository (a queue batch beside a push) holds this lock for as long as its
     // check runs (a Nix evaluation takes minutes), and giving up after 60 s made the later run red for a collision, not for a fault (infra shadow run, 2026-11-14).
     let lock_deadline = overall_deadline;
     loop {
         match lock.try_lock() {
-            Ok(()) => return Ok((target, lock)),
+            Ok(()) => {
+                let lock = take_target(&target, lock)?;
+                return Ok((target, lock));
+            }
             Err(TryLockError::WouldBlock)
                 if Instant::now() < lock_deadline && !INTERRUPTED.load(Ordering::SeqCst) =>
             {

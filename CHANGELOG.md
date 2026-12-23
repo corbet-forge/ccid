@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A build that an earlier boot cut off is no longer reused. While a job holds a target directory it keeps the boot id in `.ccid/boot`; a later boot that finds it sets the directory's content aside, builds afresh and removes the old content after a successful run (Linux; see `docs/execution.md`).
 - A runner no longer reuses a result made elsewhere unless the check says it may. Every verdict key now holds `CI`, `ACT`, `GITHUB_ACTIONS`, `FORGEJO_ACTIONS` and `GITEA_ACTIONS`, the executor's own cache is asked for something else on a runner, and on a runner a lane's verdict counts only for a check with the new field `cache_portable = true`. Before this, a test that read one of these variables could be taken as passed on a runner without ever having run there.
 - A run in which a test was skipped is no longer kept as a reusable pass: tests report it in the file `CCID_SKIPS`, or ccid reads it from their output; recorded runs show what passing tests print. A run that cannot say (the file gone or not a plain file, a line over 64 KiB, output left open) is not kept either. A replay of such a run by the executor's cache is refused and the check runs. A caller that sets `CCID_SKIPS` to a file of its own is told there. See `docs/verdicts.md`.
 - `CARGO_PROFILE_*` variables are part of a verdict's key, so a pass made with overflow checks or debug assertions switched off is not taken for the check without them. `verdict-skipped` lists the lines that say a test was skipped (the first 50).

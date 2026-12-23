@@ -647,7 +647,7 @@ fn run_checks_inner(
     }
     // A target directory the caller named is that directory, waited for; the derived one is a pool, so
     // concurrent checks of one repository each get an instance instead of waiting for each other.
-    let (target, _lock) = if caller_target {
+    let (target, lock) = if caller_target {
         cache::lock_target(&target, deadline)?
     } else {
         let (target, lock, instance) = cache::lock_target_pool(&target)?;
@@ -949,6 +949,7 @@ fn run_checks_inner(
             }
         }
     }
+    lock.succeeded();
     Ok(())
 }
 

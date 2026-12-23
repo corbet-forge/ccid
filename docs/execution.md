@@ -53,6 +53,19 @@ that lock. It is cooperative:
 shared writable caches and a shared worker UID are not a security boundary.
 Repository scripts that internally change target paths need their own review.
 
+A crash or a power loss can leave build products at their full length that hold
+only zero bytes; Cargo compares times and reuses them on every later run. So the
+holder of a target directory writes the boot id to `.ccid/boot` and removes it
+when it lets go, however the job ends. A mark of another boot means the build in
+it never ended: the content is moved to `.ccid/cut-off` (only in a directory
+Cargo has built in: it holds `.rustc_info.json` or `CACHEDIR.TAG`), the run reports `target-cut-off` and builds
+afresh, and a successful run removes what was set aside. A job that fails or is
+killed within one boot keeps its cache. One that was killed outright (no chance to
+remove the mark) and is followed by a restart before any other job held the
+directory is taken for cut off too: that costs one fresh build. Linux only. Not covered: a crash within
+moments after a job ended, before the system has written that job's products
+out; the mark is already gone then.
+
 Each invocation owns temporary verification/command directories beneath inherited
 `TMPDIR` (or the platform temporary directory), plus the marked stable source
 directory under its target. It removes only its own contents on handled exit.
