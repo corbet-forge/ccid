@@ -1,6 +1,6 @@
 [package]
 name = "ccidtor"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license-file = "../../LICENSE.md"
 description = "ccid tor: the Tor pieces"

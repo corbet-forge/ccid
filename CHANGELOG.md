@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.2 — 2026-12-23
+
 - The jobs of a release fetch the whole history of the commit and every tag (the tags from the forge itself), and fail when they cannot; before, they had one commit, so a repository's check of its version against the history was passed over. Re-render to get it.
 - The pipeline render accepts the channels `crates`, `npm` and `pypi` on a binary program that declares a package of that registry in `packages`, as the release tool does; without one it refuses in the release tool's words.
 - A build that an earlier boot cut off is no longer reused. While a job holds a target directory it keeps the boot id in `.ccid/boot`; a later boot that finds it sets the directory's content aside, builds afresh and removes the old content after a successful run (Linux; see `docs/execution.md`).

@@ -1,6 +1,6 @@
 [package]
 name = "ccidb"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license-file = "../../LICENSE.md"
 description = "ccid b: caches, toolchains, the check shell and the runtime"

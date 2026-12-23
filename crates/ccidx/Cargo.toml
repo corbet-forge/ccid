@@ -1,6 +1,6 @@
 [package]
 name = "ccidx"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license-file = "../../LICENSE.md"
 description = "ccid x: contributed projects and the security checks"

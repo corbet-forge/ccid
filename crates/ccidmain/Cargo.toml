@@ -1,6 +1,6 @@
 [package]
 name = "ccidmain"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license-file = "../../LICENSE.md"
 description = "ccid main: the manifest model, the check engine, jobs, render, release (until they reach their letters)"

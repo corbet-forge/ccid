@@ -1,6 +1,6 @@
 [package]
 name = "ccidt"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license-file = "../../LICENSE.md"
 description = "ccid t: floating dependencies and lock refresh"
