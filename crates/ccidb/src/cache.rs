@@ -183,7 +183,7 @@ impl TargetLock {
     /// The holder succeeded: whatever an earlier cut-off build left aside is not needed any more.
     pub fn succeeded(&self) {
         if self.aside.exists() {
-            if let Err(error) = fs::remove_dir_all(&self.aside) {
+            if let Err(error) = remove_owned_tree(&self.aside) {
                 event(
                     serde_json::json!({"event":"target-cut-off-kept","path":self.aside,"error":error.to_string()}),
                 );
@@ -234,7 +234,7 @@ fn take_target(target: &Path, lock: File) -> Result<TargetLock> {
 /// Move every build product below `aside`; the lock and the other state of `.ccid` stay where they are.
 fn set_aside(target: &Path, aside: &Path) -> Result<()> {
     if aside.exists() {
-        at(fs::remove_dir_all(aside), "remove", aside)?;
+        at(remove_owned_tree(aside), "remove", aside)?;
     }
     at(fs::create_dir(aside), "create", aside)?;
     let mut products = Vec::new();
@@ -254,7 +254,15 @@ fn set_aside(target: &Path, aside: &Path) -> Result<()> {
     // Cargo's own files last: while one is there, an interrupted move is taken up again.
     products.sort_by_key(|(from, _)| CARGO_FILES.iter().any(|n| from.ends_with(n)));
     for (from, to) in products {
-        at2(fs::rename(&from, &to), "move", &from, &to)?;
+        let moved = match fs::rename(&from, &to) {
+            // Moving a directory rewrites its `..`: a read-only one a job left has to be writable for that.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                writable_for_owner(&from);
+                fs::rename(&from, &to)
+            }
+            result => result,
+        };
+        at2(moved, "move", &from, &to)?;
     }
     Ok(())
 }
@@ -2231,6 +2239,36 @@ mod tests {
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         drop(scratch);
         assert!(!root.exists());
+    }
+
+    /// Read-only directories in a cut-off target, at its top or deeper, stop neither the move nor the removal, also not
+    /// when the next build is cut off too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cut_off_target_with_read_only_directories_is_set_aside() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::TempDir::new().unwrap();
+        let target = temp.path().join("target");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        drop(lock_target(&target, deadline).unwrap());
+        let aside = target.join(".ccid/cut-off");
+        for _ in 0..2 {
+            read_only_store(&target.join("tmp"));
+            fs::create_dir(target.join("top")).unwrap();
+            fs::set_permissions(target.join("top"), fs::Permissions::from_mode(0o555)).unwrap();
+            fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+            fs::write(target.join(".ccid/boot"), "an-earlier-boot").unwrap();
+            // This job fails: what was set aside stays.
+            drop(lock_target(&target, deadline).unwrap());
+            assert!(!target.join("tmp").exists() && !target.join("top").exists());
+            assert!(aside.join("tmp").exists() && aside.join("top").exists());
+        }
+        let (_, held) = lock_target(&target, deadline).unwrap();
+        held.succeeded();
+        assert!(!aside.exists());
     }
 
     /// `<dir>/.tmpX/k/<digest>/content`, every directory 0o555, as the retained store leaves its entries.
