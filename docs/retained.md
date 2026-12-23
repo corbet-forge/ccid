@@ -28,3 +28,15 @@ ccid retained verify [--kind record-fixture]                 # every entry still
 * `put --alias <old digest>` lets an existing consumer keep asking for the digest it already pins; an alias names one
   entry only.
 * Seeding from the old namespaces is a COPY: `put` never moves or deletes its source.
+
+## Getting a capture in from outside
+
+A capture that was made elsewhere comes in by one of two routes.
+
+* **Small, and needed by a repository's own tests:** commit it to that repository as a fixture, and write down beside it
+  where it came from, its sha256 and why it cannot be made again. No store is needed.
+* **Large:** a job fetches it by checksum (for instance from a release of the repository that produced it) and runs
+  `ccid retained put`. Readers use `ccid retained get --kind <kind> --digest <digest>`, never a path in another
+  repository's namespace. A consumer that pins an old digest keeps working when the job adds `--alias <old digest>`.
+
+Neither route ever carries a secret or a private key.
