@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The jobs of a release fetch the whole history of the commit and every tag (the tags from the forge itself), and fail when they cannot; before, they had one commit, so a repository's check of its version against the history was passed over. Re-render to get it.
 - The pipeline render accepts the channels `crates`, `npm` and `pypi` on a binary program that declares a package of that registry in `packages`, as the release tool does; without one it refuses in the release tool's words.
 - A build that an earlier boot cut off is no longer reused. While a job holds a target directory it keeps the boot id in `.ccid/boot`; a later boot that finds it sets the directory's content aside, builds afresh and removes the old content after a successful run (Linux; see `docs/execution.md`).
 - A runner no longer reuses a result made elsewhere unless the check says it may. Every verdict key now holds `CI`, `ACT`, `GITHUB_ACTIONS`, `FORGEJO_ACTIONS` and `GITEA_ACTIONS`, the executor's own cache is asked for something else on a runner, and on a runner a lane's verdict counts only for a check with the new field `cache_portable = true`. Before this, a test that read one of these variables could be taken as passed on a runner without ever having run there.

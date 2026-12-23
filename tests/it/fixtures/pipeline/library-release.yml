@@ -103,7 +103,7 @@ jobs:
           set -eu
           git init --quiet .
           git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
-          fetch() { git -c "http.extraHeader=Authorization: token $CCID_FORGE_TOKEN" fetch --quiet --depth 1 origin "${{ github.sha }}"; }
+          fetch() { git -c "http.extraHeader=Authorization: token $CCID_FORGE_TOKEN" fetch --quiet origin "${{ github.sha }}"; }
           # A runner may route the fetch to a local copy of the repository (its own git configuration); the copy can lag the push, or not hold a new repository yet. Ask it again, then the forge itself (same commit id, so the same verification).
           fetched=
           for attempt in 1 2 3; do
@@ -118,8 +118,17 @@ jobs:
             done
           fi
           [ -n "$fetched" ] || { echo "cannot fetch ${{ github.sha }}" >&2; exit 2; }
-          GIT_LFS_SKIP_SMUDGE=1 git checkout --quiet --force --detach FETCH_HEAD
-          if git show FETCH_HEAD:.gitattributes 2>/dev/null | grep -q 'filter=lfs'; then
+          forge() { GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=0 git -c "http.extraHeader=Authorization: token $CCID_FORGE_TOKEN" fetch --quiet "$@" origin "${{ github.sha }}" '+refs/tags/*:refs/tags/*'; }
+          unshallow=
+          [ "$(git rev-parse --is-shallow-repository)" = false ] || unshallow=--unshallow
+          tagged=
+          for attempt in 1 2 3; do
+            if forge $unshallow; then tagged=1; break; fi
+            [ "$attempt" -lt 3 ] && sleep 5
+          done
+          [ -n "$tagged" ] && [ "$(git rev-parse --is-shallow-repository)" = false ] || { echo "cannot fetch the whole history and the tags of ${{ github.sha }}: a release does not go on without them" >&2; exit 2; }
+          GIT_LFS_SKIP_SMUDGE=1 git checkout --quiet --force --detach ${{ github.sha }}
+          if git show ${{ github.sha }}:.gitattributes 2>/dev/null | grep -q 'filter=lfs'; then
             git lfs install --local --skip-smudge
             git -c 'credential.helper=!f() { echo username=x-access-token; echo "password=$CCID_FORGE_TOKEN"; }; f' lfs pull origin
           fi
@@ -224,7 +233,7 @@ jobs:
           set -eu
           git init --quiet .
           git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
-          fetch() { git -c "http.extraHeader=Authorization: token $CCID_FORGE_TOKEN" fetch --quiet --depth 1 origin "${{ github.sha }}"; }
+          fetch() { git -c "http.extraHeader=Authorization: token $CCID_FORGE_TOKEN" fetch --quiet origin "${{ github.sha }}"; }
           # A runner may route the fetch to a local copy of the repository (its own git configuration); the copy can lag the push, or not hold a new repository yet. Ask it again, then the forge itself (same commit id, so the same verification).
           fetched=
           for attempt in 1 2 3; do
@@ -239,8 +248,17 @@ jobs:
             done
           fi
           [ -n "$fetched" ] || { echo "cannot fetch ${{ github.sha }}" >&2; exit 2; }
-          GIT_LFS_SKIP_SMUDGE=1 git checkout --quiet --force --detach FETCH_HEAD
-          if git show FETCH_HEAD:.gitattributes 2>/dev/null | grep -q 'filter=lfs'; then
+          forge() { GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=0 git -c "http.extraHeader=Authorization: token $CCID_FORGE_TOKEN" fetch --quiet "$@" origin "${{ github.sha }}" '+refs/tags/*:refs/tags/*'; }
+          unshallow=
+          [ "$(git rev-parse --is-shallow-repository)" = false ] || unshallow=--unshallow
+          tagged=
+          for attempt in 1 2 3; do
+            if forge $unshallow; then tagged=1; break; fi
+            [ "$attempt" -lt 3 ] && sleep 5
+          done
+          [ -n "$tagged" ] && [ "$(git rev-parse --is-shallow-repository)" = false ] || { echo "cannot fetch the whole history and the tags of ${{ github.sha }}: a release does not go on without them" >&2; exit 2; }
+          GIT_LFS_SKIP_SMUDGE=1 git checkout --quiet --force --detach ${{ github.sha }}
+          if git show ${{ github.sha }}:.gitattributes 2>/dev/null | grep -q 'filter=lfs'; then
             git lfs install --local --skip-smudge
             git -c 'credential.helper=!f() { echo username=x-access-token; echo "password=$CCID_FORGE_TOKEN"; }; f' lfs pull origin
           fi
@@ -356,7 +374,7 @@ jobs:
           set -eu
           git init --quiet .
           git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
-          fetch() { git -c "http.extraHeader=Authorization: token $CCID_FORGE_TOKEN" fetch --quiet --depth 1 origin "${{ github.sha }}"; }
+          fetch() { git -c "http.extraHeader=Authorization: token $CCID_FORGE_TOKEN" fetch --quiet origin "${{ github.sha }}"; }
           # A runner may route the fetch to a local copy of the repository (its own git configuration); the copy can lag the push, or not hold a new repository yet. Ask it again, then the forge itself (same commit id, so the same verification).
           fetched=
           for attempt in 1 2 3; do
@@ -371,8 +389,17 @@ jobs:
             done
           fi
           [ -n "$fetched" ] || { echo "cannot fetch ${{ github.sha }}" >&2; exit 2; }
-          GIT_LFS_SKIP_SMUDGE=1 git checkout --quiet --force --detach FETCH_HEAD
-          if git show FETCH_HEAD:.gitattributes 2>/dev/null | grep -q 'filter=lfs'; then
+          forge() { GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=0 git -c "http.extraHeader=Authorization: token $CCID_FORGE_TOKEN" fetch --quiet "$@" origin "${{ github.sha }}" '+refs/tags/*:refs/tags/*'; }
+          unshallow=
+          [ "$(git rev-parse --is-shallow-repository)" = false ] || unshallow=--unshallow
+          tagged=
+          for attempt in 1 2 3; do
+            if forge $unshallow; then tagged=1; break; fi
+            [ "$attempt" -lt 3 ] && sleep 5
+          done
+          [ -n "$tagged" ] && [ "$(git rev-parse --is-shallow-repository)" = false ] || { echo "cannot fetch the whole history and the tags of ${{ github.sha }}: a release does not go on without them" >&2; exit 2; }
+          GIT_LFS_SKIP_SMUDGE=1 git checkout --quiet --force --detach ${{ github.sha }}
+          if git show ${{ github.sha }}:.gitattributes 2>/dev/null | grep -q 'filter=lfs'; then
             git lfs install --local --skip-smudge
             git -c 'credential.helper=!f() { echo username=x-access-token; echo "password=$CCID_FORGE_TOKEN"; }; f' lfs pull origin
           fi
@@ -481,7 +508,7 @@ jobs:
           set -eu
           git init --quiet .
           git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
-          fetch() { git -c "http.extraHeader=Authorization: token $CCID_FORGE_TOKEN" fetch --quiet --depth 1 origin "${{ github.sha }}"; }
+          fetch() { git -c "http.extraHeader=Authorization: token $CCID_FORGE_TOKEN" fetch --quiet origin "${{ github.sha }}"; }
           # A runner may route the fetch to a local copy of the repository (its own git configuration); the copy can lag the push, or not hold a new repository yet. Ask it again, then the forge itself (same commit id, so the same verification).
           fetched=
           for attempt in 1 2 3; do
@@ -496,8 +523,17 @@ jobs:
             done
           fi
           [ -n "$fetched" ] || { echo "cannot fetch ${{ github.sha }}" >&2; exit 2; }
-          GIT_LFS_SKIP_SMUDGE=1 git checkout --quiet --force --detach FETCH_HEAD
-          if git show FETCH_HEAD:.gitattributes 2>/dev/null | grep -q 'filter=lfs'; then
+          forge() { GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=0 git -c "http.extraHeader=Authorization: token $CCID_FORGE_TOKEN" fetch --quiet "$@" origin "${{ github.sha }}" '+refs/tags/*:refs/tags/*'; }
+          unshallow=
+          [ "$(git rev-parse --is-shallow-repository)" = false ] || unshallow=--unshallow
+          tagged=
+          for attempt in 1 2 3; do
+            if forge $unshallow; then tagged=1; break; fi
+            [ "$attempt" -lt 3 ] && sleep 5
+          done
+          [ -n "$tagged" ] && [ "$(git rev-parse --is-shallow-repository)" = false ] || { echo "cannot fetch the whole history and the tags of ${{ github.sha }}: a release does not go on without them" >&2; exit 2; }
+          GIT_LFS_SKIP_SMUDGE=1 git checkout --quiet --force --detach ${{ github.sha }}
+          if git show ${{ github.sha }}:.gitattributes 2>/dev/null | grep -q 'filter=lfs'; then
             git lfs install --local --skip-smudge
             git -c 'credential.helper=!f() { echo username=x-access-token; echo "password=$CCID_FORGE_TOKEN"; }; f' lfs pull origin
           fi

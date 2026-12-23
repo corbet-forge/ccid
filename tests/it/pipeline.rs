@@ -1670,6 +1670,104 @@ fn the_source_step_asks_the_forge_itself_when_the_runners_local_copy_lacks_the_c
 }
 
 #[test]
+#[cfg(unix)]
+fn a_release_job_has_the_whole_history_and_the_tags_or_fails() {
+    // A version named or checked from the history was passed over in a shallow checkout (cimx would have published a wrong number).
+    let root = releasing(BINARY_TOML);
+    render(root.path(), false).unwrap();
+    let workflow = read(root.path(), ".forgejo/workflows/release.yml");
+    let (forge, first) = forge_with_one_commit();
+    let bare = forge.path().join("o/r.git");
+    let git = |dir: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let work = forge.path().join("work");
+    git(&work, &["commit", "-q", "--allow-empty", "-m", "feat: two"]);
+    let second = git(&work, &["rev-parse", "HEAD"]);
+    git(
+        &work,
+        &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+    // A local copy that lags: shallow, and taken before the tag existed.
+    let copies = tempfile::tempdir().unwrap();
+    git(
+        copies.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            "--depth",
+            "1",
+            &format!("file://{}", bare.display()),
+            "o/r.git",
+        ],
+    );
+    git(&bare, &["tag", "v1.0.0", &first]);
+    let server = format!("file://{}", forge.path().display());
+    let run = |server: &str, copy: Option<&Path>| {
+        let source = script(
+            &workflow,
+            "build",
+            "Fetch the source without keeping a credential",
+        )
+        .replace("${{ github.server_url }}", server)
+        .replace("${{ github.repository }}", "o/r")
+        .replace("${{ github.sha }}", &second);
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut command = Command::new("bash");
+        command
+            .args(["-ec", &source])
+            .env_clear()
+            .current_dir(workspace.path())
+            .env("PATH", std::env::var("PATH").unwrap())
+            .env("HOME", home.path())
+            .env("CCID_FORGE_TOKEN", "t")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        if let Some(copy) = copy {
+            command
+                .env("GIT_CONFIG_COUNT", "1")
+                .env(
+                    "GIT_CONFIG_KEY_0",
+                    format!("url.file://{}/.insteadOf", copy.display()),
+                )
+                .env("GIT_CONFIG_VALUE_0", format!("{server}/"));
+        }
+        (command.output().unwrap(), workspace)
+    };
+    for copy in [None, Some(copies.path())] {
+        let (output, workspace) = run(&server, copy);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let at = workspace.path();
+        assert_eq!(git(at, &["rev-parse", "--is-shallow-repository"]), "false");
+        assert_eq!(git(at, &["rev-list", "--count", "HEAD"]), "2");
+        assert_eq!(git(at, &["tag", "--list"]), "v1.0.0");
+        assert_eq!(git(at, &["rev-parse", "HEAD"]), second);
+    }
+    // The copy holds the commit and the forge does not answer: no tags, no release.
+    let (output, _workspace) = run("file:///nonexistent-forge", Some(copies.path()));
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("cannot fetch the whole history and the tags"));
+}
+
+#[test]
 fn every_command_and_flag_of_the_release_tool_a_workflow_calls_exists_in_the_tool() {
     // The commands of cidr at dfc5207 (`cidr release ...` and `cidr worker build`). A job that calls anything else could only fail
     // at run time (`release publish` and the taps belong to the host unit): ccid renders none. The flags are checked against the

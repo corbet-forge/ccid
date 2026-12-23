@@ -134,6 +134,12 @@ Every step of the tool runs with the run's commit in `CI_COMMIT_SHA`. The legs f
 release cycle more. The read-only credential the release tool uses for the draft is the runner's own
 (`$CREDENTIALS_DIRECTORY/forgejo-ci-read`, or the guest's on the macOS and Windows clones), never a workflow secret.
 
+### A release job has the whole history
+
+Every job of a release workflow fetches the commit with its whole history and every tag (the tags from the forge itself, a
+runner's local copy can lag) and fails when it cannot: a repository may name its version from them or check it against them.
+The delivery and check jobs fetch the one commit.
+
 ### The channels are declared, and published by the unit
 
 One release table names every channel a program goes to: the forge release is every program's, the registry of the program's own

@@ -22,7 +22,7 @@
 //! the hand-off is a CI check of the release, never the authority for what goes out: the unit verifies the commit itself.
 
 use super::decl::Program;
-use super::steps::{download, source_step, strip_credentials, upload};
+use super::steps::{download, release_source_step, strip_credentials, upload};
 use super::yaml::{self, Job, Role, Step, Workflow};
 use super::{quote, tools_step_with, Publish, RUNNER};
 use crate::{failure, Result};
@@ -101,7 +101,7 @@ fn workflow(
     // Every later job needs it, so a dispatch on another branch stops here and the release jobs below are skipped.
     preflight.condition = Some(format!("${{{{ {MAIN_ONLY} }}}}"));
     preflight.steps.push(tool(RUNNER));
-    preflight.steps.push(source_step());
+    preflight.steps.push(release_source_step());
     preflight.steps.push(token_step(
         "Preflight",
         &format!("\"$CIDR_BIN\" release preflight --repo . {which}"),
@@ -112,7 +112,7 @@ fn workflow(
     let mut build = base_job("build", RUNNER, false);
     build.needs = vec!["preflight".into()];
     build.steps.extend(code_tools(RUNNER));
-    build.steps.push(source_step());
+    build.steps.push(release_source_step());
     if !program.legs.is_empty() {
         let mut plan =
             format!("platforms=$(\"$CIDR_BIN\" release platforms --repo . {which})\nlegs=\n");
@@ -147,7 +147,7 @@ fn workflow(
     // Its own condition, so the job token's release write never runs off main even if a later edit drops a `needs`.
     draft.condition = Some(format!("${{{{ {MAIN_ONLY} }}}}"));
     draft.steps.push(tool(RUNNER));
-    draft.steps.push(source_step());
+    draft.steps.push(release_source_step());
     draft.steps.push(download(
         "Take the build of this run",
         "release-build",
@@ -183,7 +183,7 @@ fn workflow(
             earlier.concat()
         ));
         job.steps.extend(code_tools(os));
-        job.steps.push(source_step());
+        job.steps.push(release_source_step());
         let leg = format!("{os} --repo . {which} --work \"$RUNNER_TEMP/leg\"");
         job.steps.push(token_step(
             &format!("Fetch the draft for the {os} leg"),
@@ -222,7 +222,7 @@ fn workflow(
     } else {
         promote.steps.push(tool(RUNNER));
     }
-    promote.steps.push(source_step());
+    promote.steps.push(release_source_step());
     let work = format!("--repo . {which} --work \"$RUNNER_TEMP/promote\"");
     promote.steps.push(token_step(
         "Stage the draft",
