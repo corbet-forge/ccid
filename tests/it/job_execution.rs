@@ -659,6 +659,13 @@ fn locked_cargo_home(root: &Path) -> (PathBuf, PathBuf, fs::File) {
 
 #[cfg(unix)]
 fn verify_job(repo: &Path, home: &Path, out: &Path, fetch_timeout: &str) -> std::process::Child {
+    verify_job_command(repo, home, out, fetch_timeout)
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn verify_job_command(repo: &Path, home: &Path, out: &Path, fetch_timeout: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
     command
         .current_dir(repo)
@@ -674,7 +681,7 @@ fn verify_job(repo: &Path, home: &Path, out: &Path, fetch_timeout: &str) -> std:
         .env_remove("CARGO_NET_OFFLINE")
         .env_remove("CCID_SANDBOX")
         .stderr(std::process::Stdio::piped());
-    command.spawn().unwrap()
+    command
 }
 
 /// The dependencies are fetched before the job, with a limit of their own: a fetch that waits for the lock of a shared
@@ -723,6 +730,70 @@ fn two_jobs_sharing_a_cargo_home_both_run_once_its_lock_is_free() {
         assert!(output.status.success(), "{output:?}");
         assert_eq!(fs::read_to_string(out).unwrap(), "ran\n");
     }
+}
+
+/// The fetch before the checks runs programs the checkout names, so it runs in the sandbox like the job command.
+#[test]
+#[cfg(unix)]
+fn the_fetch_before_the_checks_runs_in_the_sandbox() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (repo, _, lock) = locked_cargo_home(&root);
+    drop(lock);
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    crate::write_program(
+        &bin.join("cargo"),
+        "#!/bin/sh\necho \"fetch sandboxed=${SANDBOXED:-no}\" >> \"$OUT\"\n",
+    );
+    crate::write_program(
+        &bin.join("wrapper"),
+        "#!/bin/sh\nSANDBOXED=yes exec \"$@\"\n",
+    );
+    let out = root.join("out");
+    let output = verify_job_command(&repo, &root.join("cargo-home"), &out, "60")
+        .env("PATH", with_front(&bin))
+        .env("CCID_SANDBOX", bin.join("wrapper"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "fetch sandboxed=yes\nran\n"
+    );
+}
+
+/// A program the fetch leaves behind may hold its output open: the job goes on without waiting for it.
+#[test]
+#[cfg(unix)]
+fn a_program_the_fetch_leaves_behind_does_not_hold_the_job() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (repo, _, lock) = locked_cargo_home(&root);
+    drop(lock);
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    crate::write_program(
+        &bin.join("cargo"),
+        "#!/bin/sh\n(exec sleep 40 >/dev/null) &\n",
+    );
+    let out = root.join("out");
+    let started = std::time::Instant::now();
+    let status = verify_job_command(&repo, &root.join("cargo-home"), &out, "60")
+        .env("PATH", with_front(&bin))
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    assert_eq!(fs::read_to_string(&out).unwrap(), "ran\n");
+}
+
+#[cfg(unix)]
+fn with_front(bin: &Path) -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(bin.to_owned()).chain(std::env::split_paths(&path)))
+        .unwrap()
 }
 
 /// `[[tools]]`: the job finds the declared program on its `PATH` once its sha256 matches; other bytes are never run, and
@@ -786,6 +857,7 @@ fn job_run_puts_a_declared_tool_on_path_only_when_its_digest_matches() {
             .env("FETCHES", &fetches)
             .env("PUBLISHED", &published)
             .env("CCID_TOOL_ROOT", root.join(store))
+            .env("XDG_CACHE_HOME", root.join("cache"))
             .env_remove("CCID_SANDBOX")
             .output()
             .unwrap()
@@ -799,6 +871,16 @@ fn job_run_puts_a_declared_tool_on_path_only_when_its_digest_matches() {
         "declared-tool-ran\ndeclared-tool-ran\n"
     );
     assert_eq!(fs::read_to_string(&fetches).unwrap(), "fetch\n");
+
+    // A tool root the job may not write, as a runner's is: the tool is kept in the cache instead.
+    let sealed = root.join("sealed");
+    fs::write(&sealed, "").unwrap();
+    let output = run("sealed");
+    assert!(output.status.success(), "{output:?}");
+    fs::remove_file(&out).unwrap();
+    for _ in 0..2 {
+        assert!(run("store").status.success());
+    }
 
     fs::write(&published, "#!/bin/sh\necho other >> \"$OUT\"\n").unwrap();
     let output = run("second-store");

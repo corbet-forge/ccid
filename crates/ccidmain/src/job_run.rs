@@ -1091,8 +1091,10 @@ fn bounded_fetch(command: &mut Command) -> Result<Fetched> {
         }
         sleep(Duration::from_millis(20));
     };
-    if let Some(reader) = reader {
-        let _ = reader.join();
+    // What cargo said last is still on its way; a program it left behind may hold the pipe, so the wait is bounded.
+    let drained = Instant::now() + ccidl::tee::READER_GRACE;
+    while reader.as_ref().is_some_and(|reader| !reader.is_finished()) && Instant::now() < drained {
+        sleep(Duration::from_millis(20));
     }
     Ok(if status.success() {
         Fetched::Done
@@ -1148,11 +1150,26 @@ fn run_token_fetch(
     }
 }
 
+/// `CCID_SANDBOX=<program>`: what runs the checkout's code (not ccid's own git and checkout steps) runs as
+/// `<program> <command...>`, e.g. the csandbox wrapper that hides this account's credentials from build and test code.
+/// Unset: the command as it is.
+fn sandboxed(command: Command) -> Command {
+    match std::env::var_os("CCID_SANDBOX").filter(|value| !value.is_empty()) {
+        Some(wrapper) => {
+            let mut wrapped = Command::new(wrapper);
+            wrapped.arg(command.get_program()).args(command.get_args());
+            wrapped
+        }
+        None => command,
+    }
+}
+
 /// Fetch a cargo workspace's locked dependencies before its checks, so that the wait for the network, or for the lock on a
 /// cargo home that several jobs share, has its own limit. A fetch that fails for another reason is left to the checks to
 /// report: they may build another lock than the committed one (a float).
 fn fetch_before_checks(extra: &BTreeMap<String, String>) -> Result<()> {
-    let mut command = locked_fetch()?;
+    // Cargo runs programs the checkout names (`rustc-wrapper`, a toolchain of its own): in the sandbox, as the checks do.
+    let mut command = sandboxed(locked_fetch()?);
     // The homes the checks use.
     let mut environment: crate::Environment = std::env::vars_os().collect();
     ccidb::cache::apply_canonical_rust_homes(&mut environment);
@@ -2121,13 +2138,7 @@ fn execute_job(
             command
         }
     };
-    // `CCID_SANDBOX=<program>`: the job command (not ccid's own git and checkout steps) runs as `<program> <command...>`, e.g. the
-    // csandbox wrapper that hides this account's credentials from build and test code. Unset: byte-identical to before.
-    if let Some(wrapper) = std::env::var_os("CCID_SANDBOX").filter(|value| !value.is_empty()) {
-        let mut wrapped = Command::new(wrapper);
-        wrapped.arg(command.get_program()).args(command.get_args());
-        command = wrapped;
-    }
+    command = sandboxed(command);
     command
         .envs(&extra)
         .env("CCID_SOURCE_REVISION", &options.sha);

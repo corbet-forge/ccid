@@ -46,7 +46,7 @@ sha256 = "<64 hex digits>"
 `job-run` fetches the file (with `curl`, without any token, so the address has to be readable anonymously), runs it only
 when its sha256 is the declared one and puts it on the job's `PATH` under `name`. It is the program itself, not an
 archive, and one file is for one platform. Nothing is built. Fetched files are kept by digest under `CCID_TOOL_ROOT`
-(else the user's cache), and each job gets its own verified copy. `ccid check` on a workstation fetches nothing. An
+where the job may write there (else in the user's cache), and each job gets its own verified copy. `ccid check` on a workstation fetches nothing. An
 older ccid refuses the key, so a repository declares it only once the ccid its runners use knows it.
 
 ## Exact-version tools

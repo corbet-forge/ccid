@@ -66,16 +66,21 @@ pub(crate) fn validate(tools: &[Tool]) -> Result<()> {
     Ok(())
 }
 
-/// Where fetched tools are kept between jobs: under the runner's tool root, else the user's cache. Entries are named by
-/// their digest, so two jobs never want different bytes under one name.
+/// Where fetched tools are kept between jobs: under the runner's tool root where a job may write there (a runner's own is
+/// often read-only to its jobs), else the user's cache. Entries are named by their digest, so two jobs never want
+/// different bytes under one name.
 fn store() -> PathBuf {
     let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-    set("CCID_TOOL_ROOT")
-        .map(PathBuf::from)
-        .or_else(|| set("XDG_CACHE_HOME").map(PathBuf::from))
-        .or_else(|| set("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("ccid-declared-tools")
+    [
+        set("CCID_TOOL_ROOT").map(PathBuf::from),
+        set("XDG_CACHE_HOME").map(PathBuf::from),
+        set("HOME").map(|home| PathBuf::from(home).join(".cache")),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|root| root.join("ccid-declared-tools"))
+    .find(|store| fs::create_dir_all(store).is_ok() && tempfile::tempfile_in(store).is_ok())
+    .unwrap_or_else(|| std::env::temp_dir().join("ccid-declared-tools"))
 }
 
 fn digest(path: &Path) -> Option<String> {
@@ -98,8 +103,15 @@ fn kept(tool: &Tool, store: &Path) -> Result<PathBuf> {
     if digest(&file).as_deref() == Some(&tool.sha256) {
         return Ok(file);
     }
-    fs::create_dir_all(&directory)?;
-    let part = tempfile::NamedTempFile::new_in(&directory)?;
+    let unwritable = |error: std::io::Error| {
+        failure(format!(
+            "cannot keep tool {} in {}: {error}",
+            tool.name,
+            directory.display()
+        ))
+    };
+    fs::create_dir_all(&directory).map_err(unwritable)?;
+    let part = tempfile::NamedTempFile::new_in(&directory).map_err(unwritable)?;
     let status = Command::new("curl")
         .args(["-q", "--fail", "--silent", "--show-error", "--location"])
         .args(["--proto", "=https", "--proto-redir", "=https"])
