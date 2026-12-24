@@ -565,3 +565,174 @@ fn lock_paths_must_stay_inside_the_directory_they_are_written_to() {
         );
     }
 }
+
+/// A float whose branches are local repositories: git rewrites the forge address of the locks to
+/// them (no network), and Cargo is a stand-in that records what it is asked to do.
+#[cfg(unix)]
+mod heads {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Forge {
+        directory: tempfile::TempDir,
+        environment: Environment,
+    }
+
+    impl Forge {
+        /// `cargo` is the body of the stand-in.
+        fn new(cargo: &str) -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let bin = directory.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            fs::write(bin.join("cargo"), format!("#!/bin/sh\n{cargo}\n")).unwrap();
+            fs::set_permissions(bin.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+            let file = channel(directory.path());
+            let mut environment = environment(Some(&file));
+            let mut paths = vec![bin];
+            paths.extend(std::env::split_paths(&environment[OsStr::new("PATH")]));
+            environment.insert("PATH".into(), std::env::join_paths(paths).unwrap());
+            for (name, value) in [
+                ("GIT_CONFIG_COUNT", "1".to_owned()),
+                (
+                    "GIT_CONFIG_KEY_0",
+                    format!("url.file://{}/.insteadOf", directory.path().display()),
+                ),
+                (
+                    "GIT_CONFIG_VALUE_0",
+                    "https://forge.example/org/".to_owned(),
+                ),
+            ] {
+                environment.insert(name.into(), value.into());
+            }
+            Self {
+                directory,
+                environment,
+            }
+        }
+
+        /// A repository `name` with one commit on `branch`; its commit.
+        fn publish(&self, name: &str, branch: &str) -> String {
+            let root = self.directory.path().join(name);
+            fs::create_dir(&root).unwrap();
+            git(&root, &["init", "-q"]);
+            git(&root, &["commit", "-q", "--allow-empty", "-m", "one"]);
+            git(&root, &["branch", "-q", "-M", branch]);
+            git(&root, &["rev-parse", "HEAD"])
+        }
+
+        fn float(&self, root: &Path) -> (Resolution, Report, tempfile::TempDir) {
+            resolve_in(root, &self.environment, || Ok(tempfile::tempdir()?))
+                .unwrap()
+                .unwrap()
+        }
+
+        fn asked(&self) -> String {
+            fs::read_to_string(self.directory.path().join("asked")).unwrap_or_default()
+        }
+    }
+
+    const NO_CARGO: &str = "echo cargo was started >&2; exit 1";
+
+    /// A stand-in that writes `<directory> <arguments>` beside the repositories.
+    fn recording() -> Forge {
+        let mut forge = Forge::new("echo \"$(basename \"$PWD\") $*\" >> \"$ASKED\"");
+        let asked = forge.directory.path().join("asked");
+        forge.environment.insert("ASKED".into(), asked.into());
+        forge
+    }
+
+    fn pin(name: &str, branch: &str, commit: &str) -> String {
+        package(
+            name,
+            &format!("git+https://forge.example/org/{name}?branch={branch}#{commit}"),
+        )
+    }
+
+    #[test]
+    fn unmoved_heads_give_the_committed_locks_without_cargo() {
+        let forge = Forge::new(NO_CARGO);
+        let dep = forge.publish("dep", "main");
+        // The branch name is percent-encoded in a version 4 lock.
+        let other = forge.publish("other", "release/1.x");
+        let committed = lock(&[
+            pin("dep", "main", &dep),
+            pin("other", "release%2F1.x", &other),
+        ]);
+        let repo = repository(&committed);
+        let (resolution, report, scratch) = forge.float(repo.path());
+        assert_eq!(resolution.locks["Cargo.lock"], committed);
+        assert_eq!(
+            (report.packages, report.heads_asked, report.heads_moved),
+            (2, 2, 0)
+        );
+        assert!(report.third_party.is_empty());
+        assert!(!scratch.path().join("resolution").exists(), "no copy");
+    }
+
+    #[test]
+    fn only_the_packages_of_moved_heads_reach_cargo() {
+        let forge = recording();
+        let kept = forge.publish("kept", "main");
+        forge.publish("moved", "main");
+        let repo = repository(&lock(&[
+            pin("kept", "main", &kept),
+            pin("moved", "main", &commit('1')),
+        ]));
+        let (_, report, _scratch) = forge.float(repo.path());
+        assert_eq!(
+            forge.asked(),
+            "resolution update -p git+https://forge.example/org/moved?branch=main#moved@0.1.0\n"
+        );
+        assert_eq!(
+            (report.packages, report.heads_asked, report.heads_moved),
+            (2, 2, 1)
+        );
+    }
+
+    #[test]
+    fn a_question_without_an_answer_is_left_to_cargo() {
+        let forge = recording();
+        let kept = forge.publish("kept", "main");
+        // No repository, and a repository without the branch (only a longer name ending alike).
+        forge.publish("elsewhere", "nested/refs/heads/main");
+        let repo = repository(&lock(&[
+            pin("kept", "main", &kept),
+            pin("absent", "main", &commit('1')),
+            pin("elsewhere", "main", &commit('2')),
+        ]));
+        let (_, report, _scratch) = forge.float(repo.path());
+        let asked = forge.asked();
+        assert!(
+            asked.contains("#absent@") && asked.contains("#elsewhere@"),
+            "{asked}"
+        );
+        assert!(!asked.contains("#kept@"), "{asked}");
+        assert_eq!((report.heads_asked, report.heads_moved), (3, 2));
+    }
+
+    #[test]
+    fn each_lock_directory_is_resolved_only_for_its_own_moved_packages() {
+        let forge = recording();
+        let kept = forge.publish("kept", "main");
+        forge.publish("moved", "main");
+        let repo = repository(&lock(&[pin("kept", "main", &kept)]));
+        fs::create_dir_all(repo.path().join("tools")).unwrap();
+        let nested = lock(&[
+            pin("kept", "main", &kept),
+            pin("moved", "main", &commit('1')),
+        ]);
+        fs::write(repo.path().join("tools/Cargo.lock"), &nested).unwrap();
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", "tools"]);
+        let (resolution, report, _scratch) = forge.float(repo.path());
+        assert_eq!(
+            forge.asked(),
+            "tools update -p git+https://forge.example/org/moved?branch=main#moved@0.1.0\n"
+        );
+        assert_eq!(resolution.locks.len(), 2);
+        assert_eq!(
+            (report.packages, report.heads_asked, report.heads_moved),
+            (3, 2, 1)
+        );
+    }
+}

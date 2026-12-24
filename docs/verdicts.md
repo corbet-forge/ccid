@@ -429,10 +429,17 @@ more: a check that rewrites its own lock is exactly what makes both caches skip.
   no fleet data is available is an error (exit 2, naming `CCID_FLEET_FILE`), never a silent
   "nothing to float". A repository without a branch-tracking git package floats nothing, needs
   no fleet data, and keys and runs exactly as before.
+- **Heads first.** Before anything is copied, ccid asks every distinct address and branch of the
+  selected packages for its head (`git ls-remote`, side by side, in the environment Cargo gets,
+  never prompting). A package whose lock pins that head has nothing to float. When that holds for
+  all of them, the committed locks are the resolution: no copy, no Cargo, no package-cache lock.
+  A question that gets no answer counts as a moved head, so Cargo decides and reports its own
+  error. The `float-resolve` event and `ccid float` name `heads_asked` and `heads_moved`. A
+  committed lock that no longer fits its manifests is repaired only when a head has moved.
 - **Resolution in a copy.** The checkout's content (the files a stable source copies) is copied
   into a fresh resolution stage under ccid's scratch, and there, per lock directory, Cargo runs
-  exactly `cargo update -p <git+url?branch=…#name@version>` for the selected packages, with the
-  lock's own URL spelling: never a bare `cargo update`, never `-p` of a third-party package. A
+  exactly `cargo update -p <git+url?branch=…#name@version>` for the packages whose head moved,
+  with the lock's own URL spelling: never a bare `cargo update`, never `-p` of a third-party package. A
   third-party entry that differs afterwards was forced by a moved first-party crate's own
   requirements; the `float-resolve` event lists every one (`third_party`). Cargo comes from
   `PATH`, the network and any `url.*.insteadOf` routing from the environment, as before.
@@ -465,7 +472,7 @@ more: a check that rewrites its own lock is exactly what makes both caches skip.
   way, so every CI job builds against the newest owned mains.
 - **Lanes and fixture builders** call `ccid float [--repo .] --into DIR`: the resolution only. It
   writes the resolved locks under `DIR` at their relative paths and prints one JSON line
-  `{"packages", "digest", "commits", "third_party"}`; it never writes the repository and refuses
+  `{"packages", "heads_asked", "heads_moved", "digest", "commits", "third_party"}`; it never writes the repository and refuses
   a `DIR` inside it.
 
 When keying is impossible — missing tools, a working tree modified outside `Cargo.lock`, an

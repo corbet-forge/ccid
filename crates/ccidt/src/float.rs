@@ -5,7 +5,9 @@
 //! (`?branch=`) that the release channel's fleet data classifies as first-party (a canonical
 //! owner prefix or a legacy alias, any spelling of the forge host). Resolution: exactly
 //! `cargo update -p <git+url#name@version>` of those packages, one invocation per lock
-//! directory, in a copy of the checkout under ccid's scratch. Nothing ccid does here writes the
+//! directory, in a copy of the checkout under ccid's scratch. Each branch is asked for its head
+//! first (`float/heads.rs`): Cargo is given only the packages whose lock does not pin it, and when
+//! there are none the committed locks are the resolution, without a copy. Nothing ccid does here writes the
 //! checkout: the content a verdict or a moon task is keyed on stays the committed content.
 //!
 //! The [`Resolution`] names the resolved locks, the commit of every git package they pin and a
@@ -159,11 +161,21 @@ struct Tracking {
     /// The lock's source URL without `git+` and without the `#<commit>` fragment.
     url: String,
     spec: String,
+    /// The commit the lock pins.
+    commit: String,
+    /// The repository address and branch name to ask for the head; none when the URL does not
+    /// state the branch.
+    question: Option<(String, String)>,
 }
 
 fn branch_tracking(lock: &str, text: &str) -> Result<Vec<Tracking>> {
     let value: toml::Value = toml::from_str(text)
         .map_err(|error| failure(format!("Lock {lock} is not TOML: {error}")))?;
+    // Lock version 4 writes the branch name percent-encoded.
+    let encoded = value
+        .get("version")
+        .and_then(|version| version.as_integer())
+        .is_some_and(|version| version >= 4);
     let mut found = Vec::new();
     for package in value
         .get("package")
@@ -181,7 +193,7 @@ fn branch_tracking(lock: &str, text: &str) -> Result<Vec<Tracking>> {
         let Some(rest) = source.strip_prefix("git+") else {
             continue;
         };
-        let Some((url, _)) = rest.split_once('#') else {
+        let Some((url, commit)) = rest.split_once('#') else {
             continue;
         };
         // Only branch-tracking packages move; a pinned `rev` or `tag` is committed content.
@@ -193,9 +205,35 @@ fn branch_tracking(lock: &str, text: &str) -> Result<Vec<Tracking>> {
             url: url.to_owned(),
             // The lock's own URL spelling: Cargo must find the package under the source it recorded.
             spec: locks::git_spec(url, name, version),
+            commit: commit.to_owned(),
+            question: question(url, encoded),
         });
     }
     Ok(found)
+}
+
+/// `(address, branch)` of a lock's git URL.
+fn question(url: &str, encoded: bool) -> Option<(String, String)> {
+    let (address, query) = url.split_once('?')?;
+    let branch = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("branch="))?;
+    let branch = if encoded {
+        percent_decode(branch)?
+    } else {
+        branch.to_owned()
+    };
+    Some((address.to_owned(), branch))
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let mut pieces = text.split('%');
+    let mut bytes = pieces.next().unwrap_or_default().as_bytes().to_vec();
+    for piece in pieces {
+        bytes.push(u8::from_str_radix(piece.get(..2)?, 16).ok()?);
+        bytes.extend_from_slice(&piece.as_bytes()[2..]);
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// The first-party specs to float, per lock path.
@@ -235,18 +273,22 @@ pub(crate) fn select(
     Ok((!selected.is_empty()).then_some((selected, fleet)))
 }
 
-/// What a float did besides the locks: how many packages it asked Cargo to move, and every
-/// third-party lock entry that differs from the committed lock (each one forced by a moved
-/// first-party package's own requirements; HR2: reported, never silent).
+/// What a float did besides the locks: how many packages it floated, how many branch heads it
+/// asked and how many of those had moved, and every third-party lock entry that differs from the
+/// committed lock (each one forced by a moved first-party package's own requirements; HR2:
+/// reported, never silent).
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
     pub packages: usize,
+    pub heads_asked: usize,
+    pub heads_moved: usize,
     pub third_party: Vec<serde_json::Value>,
 }
 
-/// One float in a fresh resolution stage under `scratch`: copy the checkout's content there, run
-/// `cargo update -p <spec>…` per lock directory, read the resolved locks back. `None` when
-/// nothing is selected. The checkout is only read.
+/// One float: ask the branches of the selected packages for their heads; where a lock does not pin
+/// one, copy the checkout's content into a fresh resolution stage under `scratch`, run
+/// `cargo update -p <spec>…` of those packages per lock directory and read the resolved locks
+/// back. `None` when nothing is selected. The checkout is only read.
 pub(crate) fn resolve_in(
     root: &Path,
     environment: &Environment,
@@ -262,15 +304,39 @@ pub(crate) fn resolve_in(
     let Some((selected, fleet)) = select(&committed, environment)? else {
         return Ok(None);
     };
-    // Only a run that floats something creates a resolution stage.
+    // Only a run that floats something creates a scratch.
     let scratch = scratch()?;
-    let stage = scratch.path().join("resolution");
+    let heads = heads::moved(&committed, &selected, environment)?;
+    let locks = if heads.packages.is_empty() {
+        committed.clone()
+    } else {
+        update(root, scratch.path(), &paths, &heads.packages, environment)?
+    };
+    let resolution = Resolution::from_locks(locks)?;
+    let report = Report {
+        packages: selected.values().map(BTreeSet::len).sum(),
+        heads_asked: heads.asked,
+        heads_moved: heads.moved,
+        third_party: third_party_changes(&committed, &resolution.locks, &fleet)?,
+    };
+    Ok(Some((resolution, report, scratch)))
+}
+
+/// `cargo update -p` of the moved packages in a copy of the checkout; every committed lock as it
+/// is there afterwards.
+fn update(
+    root: &Path,
+    scratch: &Path,
+    paths: &[String],
+    moved: &Selection,
+    environment: &Environment,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let stage = scratch.join("resolution");
     fs::create_dir(&stage)?;
     cache::copy_source(root, &stage, true)?;
     let cargo = compile_cache::executable(environment, "cargo")
         .ok_or_else(|| failure("Dependency float cannot find cargo on PATH"))?;
-    let mut packages = 0;
-    for (lock, specs) in &selected {
+    for (lock, specs) in moved {
         let file = stage.join(relative(lock)?);
         let meta = fs::symlink_metadata(&file)?;
         if !meta.is_file() {
@@ -298,19 +364,13 @@ pub(crate) fn resolve_in(
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
-        packages += specs.len();
     }
     let mut locks = BTreeMap::new();
-    for path in &paths {
+    for path in paths {
         locks.insert(path.clone(), fs::read(stage.join(relative(path)?))?);
     }
     fs::remove_dir_all(&stage)?;
-    let resolution = Resolution::from_locks(locks)?;
-    let report = Report {
-        packages,
-        third_party: third_party_changes(&committed, &resolution.locks, &fleet)?,
-    };
-    Ok(Some((resolution, report, scratch)))
+    Ok(locks)
 }
 
 /// Third-party entries (a source the fleet does not classify as first-party) of every lock that
@@ -431,6 +491,8 @@ pub fn establish(
     event(json!({
         "event": "float-resolve",
         "packages": report.packages,
+        "heads_asked": report.heads_asked,
+        "heads_moved": report.heads_moved,
         "digest": resolution.digest,
         "third_party": report.third_party,
     }));
@@ -677,6 +739,8 @@ pub fn run(repo: &Path, into: &Path) -> Result<u8> {
             resolution.write_into(&destination)?;
             json!({
                 "packages": report.packages,
+                "heads_asked": report.heads_asked,
+                "heads_moved": report.heads_moved,
                 "digest": resolution.digest,
                 "commits": resolution.commits,
                 "third_party": report.third_party,
@@ -687,6 +751,7 @@ pub fn run(repo: &Path, into: &Path) -> Result<u8> {
     Ok(0)
 }
 
+mod heads;
 pub mod locks;
 
 #[cfg(test)]

@@ -260,7 +260,8 @@ enum Action {
     /// Float the first-party branch-tracking git dependencies outside the repository: resolve
     /// them in a copy (`cargo update -p <spec>` of exactly those packages, selected by the fleet
     /// data CCID_FLEET_FILE names) and write the resolved locks under DIR at their relative paths.
-    /// Prints one JSON line {"packages","digest","commits","third_party"}; never writes the
+    /// Cargo runs only for branches whose head the committed lock does not pin. Prints one JSON
+    /// line {"packages","heads_asked","heads_moved","digest","commits","third_party"}; never writes the
     /// repository and refuses a DIR inside it.
     Float {
         #[arg(long, default_value = ".")]
