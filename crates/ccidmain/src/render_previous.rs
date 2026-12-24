@@ -24,7 +24,7 @@ use std::{
 
 const DRIFT: &str = "Generated job adapters have drifted";
 /// Older releases whose output is still accepted; further entries of the channel list are ignored.
-const MAX_PREVIOUS: usize = 4;
+pub const MAX_PREVIOUS: usize = 4;
 
 /// `render --check`, accepting the previous channel release's output as well.
 pub fn check(

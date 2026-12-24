@@ -32,6 +32,51 @@ fn channel_json_names_full_commit_ids_and_sha256_digests() {
     }
 }
 
+/// ccid reads only the newest `MAX_PREVIOUS` entries of `previous` and passes over the rest without a word: a
+/// repository rendered by one of those releases turns red when the channel lands. ccid's own CI refuses the list.
+fn ignored_previous(channel: &Value) -> Option<String> {
+    let max = ccidmain::render_previous::MAX_PREVIOUS;
+    let list = channel["previous"].as_array()?;
+    let ignored: Vec<&str> = list
+        .iter()
+        .skip(max)
+        .map(|entry| entry["default"]["revision"].as_str().unwrap_or("?"))
+        .collect();
+    (!ignored.is_empty()).then(|| {
+        format!(
+            "channel.json lists {} `previous` releases and ccid reads {max}: ignored: {}",
+            list.len(),
+            ignored.join(", ")
+        )
+    })
+}
+
+#[test]
+fn channel_json_lists_no_more_previous_releases_than_ccid_reads() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("channel.json");
+    let channel: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    if let Some(refusal) = ignored_previous(&channel) {
+        panic!("{refusal}");
+    }
+}
+
+#[test]
+fn a_previous_release_past_the_ones_ccid_reads_is_named() {
+    let max = ccidmain::render_previous::MAX_PREVIOUS;
+    let entry = |n: usize| serde_json::json!({"default": {"revision": format!("{n:040x}")}});
+    let full: Vec<Value> = (0..max).map(entry).collect();
+    assert_eq!(
+        ignored_previous(&serde_json::json!({"previous": full})),
+        None
+    );
+    let over: Vec<Value> = (0..=max).map(entry).collect();
+    let refusal = ignored_previous(&serde_json::json!({"previous": over})).unwrap();
+    assert!(
+        refusal.ends_with(&format!("ignored: {max:040x}")),
+        "{refusal}"
+    );
+}
+
 /// Where the runner serves releases (`CCID_TOOL_URL`, the package base): every channel entry must exist there with exactly the digest the channel names. Runs when the
 /// runner provides the base (CI on the heavy runner); a workstation without it only checks the format above.
 #[test]
