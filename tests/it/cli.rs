@@ -697,6 +697,312 @@ fn the_result_cache_is_never_asked_for_the_same_work_on_a_runner_and_elsewhere()
     assert_ne!(asked(Some("GITHUB_ACTIONS")), elsewhere);
 }
 
+/// Programs that stand in for a runner's: `nix`, whose flake check says when it runs and under what,
+/// and whatever the test adds. Nothing of this machine's PATH but what the run needs, so no `cida` of
+/// its own.
+#[cfg(target_os = "linux")]
+struct HeavyWorld {
+    _temp: TempDir,
+    base: std::path::PathBuf,
+    root: std::path::PathBuf,
+    bin: std::path::PathBuf,
+    path: String,
+}
+
+#[cfg(target_os = "linux")]
+impl HeavyWorld {
+    /// `check` is what `nix flake check` runs.
+    fn new(check: &str) -> Self {
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let (root, bin, tools) = (base.join("repo"), base.join("bin"), base.join("tools"));
+        for dir in [&root, &bin, &tools] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for name in [
+            "git", "sh", "cat", "flock", "mkdir", "rmdir", "sleep", "cp", "grep",
+        ] {
+            let found = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .map(|dir| dir.join(name))
+                .find(|path| path.is_file())
+                .unwrap();
+            std::os::unix::fs::symlink(found, tools.join(name)).unwrap();
+        }
+        crate::write_program(
+            &bin.join("nix"),
+            format!(
+                "#!/bin/sh\nB='{}'\ncase \"$*\" in\n*currentSystem*) printf x86_64-linux ;;\n*attrNames*) echo '[\"a\"]' ;;\n'flake check'*) {check} ;;\n*) echo 'nix 2.0' ;;\nesac\n",
+                base.display()
+            ),
+        );
+        fs::write(
+            root.join("ccid.toml"),
+            "schema=1\nproject='gate'\n[checks.flake]\nkind='nix'\nmode='native'\n",
+        )
+        .unwrap();
+        fs::write(root.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        fs::write(
+            root.join("flake.lock"),
+            "{\"nodes\":{\"root\":{}},\"root\":\"root\",\"version\":7}\n",
+        )
+        .unwrap();
+        fs::write(root.join(".gitignore"), ".ccid/\n.moon/\nmoon.yml\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "one",
+            ],
+        ] {
+            assert!(Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let path = format!("{}:{}", bin.display(), tools.display());
+        Self {
+            _temp: temp,
+            base,
+            root,
+            bin,
+            path,
+        }
+    }
+
+    /// `ccid` on a runner slot whose lock is `lock`.
+    fn ccid(&self, args: &[&str], lock: &std::path::Path) -> std::process::Command {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ccid"));
+        command
+            .args(args)
+            .current_dir(&self.root)
+            .env_clear()
+            .env("PATH", &self.path)
+            .env("HOME", &self.base)
+            .env("CI", "true")
+            .env("CCID_HEAVY_LOCK", lock)
+            .env("CI_REPOSITORY_URL", "https://example.invalid/checks/gate")
+            .env("CI_CACHE_ROOT", self.base.join("targets"))
+            .env("CARGO_TARGET_DIR", self.base.join("targets"))
+            .env("CI_TIMEOUT", "60")
+            .env("CI_JOBS", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        command
+    }
+}
+
+#[cfg(target_os = "linux")]
+const CHECK: [&str; 7] = [
+    "check",
+    "--repo",
+    ".",
+    "--manifest",
+    "ccid.toml",
+    "--check",
+    "flake",
+];
+
+/// Says whether the slot's lock is held while the check runs, and that a nested `heavy-lock` is told.
+#[cfg(target_os = "linux")]
+const UNDER_LOCK: &str = "flock -n \"$CCID_HEAVY_LOCK\" true && echo free >>\"$B/ran\" || echo \"held $HEAVY_LOCK_HELD\" >>\"$B/ran\"";
+
+/// The lock and then the gate: a usable gate runs the check while the lock is held; a gate that does not
+/// start the check leaves it under the lock alone and says so once. Below the result cache too, where
+/// the task's environment is filtered.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_unusable_memory_gate_leaves_the_nix_check_under_the_heavy_lock() {
+    let world = HeavyWorld::new(UNDER_LOCK);
+    let (base, ran) = (&world.base, world.base.join("ran"));
+    let (inner, code) = (base.join("inner"), base.join("code"));
+    // A moon that runs the one task, with the environment the executor gave it.
+    crate::write_program(
+        &world.bin.join("moon"),
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'moon 2.5.3'; exit 0; fi\n{ANSWERS_PROBE}ccid check --repo . --manifest ccid.toml --check flake >'{}' 2>&1\necho $? >'{}'\n",
+            inner.display(),
+            code.display()
+        ),
+    );
+    let cida = world.bin.join("cida");
+    let usable =
+        "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"\n".to_owned();
+    for (fault, script, executable) in [
+        ("usable", usable.clone(), true),
+        ("cida absent", usable.clone(), false),
+        ("cida refuses", "#!/bin/sh\nexit 3\n".to_owned(), true),
+        ("cida fails", "#!/bin/sh\nexit 1\n".to_owned(), true),
+    ] {
+        for cached in [false, true] {
+            let _ = fs::remove_file(&cida);
+            crate::write_program(&cida, &script);
+            if !executable {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&cida, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            // every case runs in a repository that no earlier case has left anything in
+            for left in [".ccid", ".moon", "moon.yml"] {
+                let left = world.root.join(left);
+                let _ = fs::remove_dir_all(&left);
+                let _ = fs::remove_file(&left);
+            }
+            for left in [&ran, &inner, &code] {
+                let _ = fs::remove_file(left);
+            }
+            let _ = fs::remove_dir_all(base.join("targets"));
+            let store = TempDir::new().unwrap();
+            let lock = base.join("slot-a.lock");
+            let (said, passed) = if cached {
+                let outer = world
+                    .ccid(
+                        &[
+                            "cached",
+                            "--repo",
+                            ".",
+                            "--manifest",
+                            "ccid.toml",
+                            "--check",
+                            "flake",
+                        ],
+                        &lock,
+                    )
+                    .env("CCID_RESULT_CACHE", store.path())
+                    .output()
+                    .unwrap();
+                let said = fs::read_to_string(&inner).unwrap_or_else(|_| {
+                    panic!(
+                        "{fault}: the task did not run: {}{}",
+                        String::from_utf8_lossy(&outer.stdout),
+                        String::from_utf8_lossy(&outer.stderr)
+                    )
+                });
+                (said, fs::read_to_string(&code).unwrap().trim() == "0")
+            } else {
+                let output = world.ccid(&CHECK, &lock).output().unwrap();
+                let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
+                said.push_str(&String::from_utf8_lossy(&output.stderr));
+                (said, output.status.success())
+            };
+            assert!(passed, "{fault}, cached {cached}: {said}");
+            assert_eq!(
+                fs::read_to_string(&ran).unwrap(),
+                "held 1\n",
+                "{fault}, cached {cached}: {said}"
+            );
+            assert_eq!(
+                said.matches("::warning title=memory gate::").count(),
+                usize::from(fault != "usable"),
+                "{fault}, cached {cached}: {said}"
+            );
+        }
+    }
+}
+
+/// Without a gate, two slot files let two checks run at once and no more: the third waits. A `ccid` of
+/// before the gate takes the same file the same way, which the lock held here stands for.
+#[test]
+#[cfg(target_os = "linux")]
+fn two_slot_locks_still_admit_two_checks_and_the_third_waits() {
+    let world = HeavyWorld::new(
+        "mkdir \"$CCID_HEAVY_LOCK.busy\" || echo overlap >>\"$B/bad\"; echo \"$CCID_HEAVY_LOCK\" >>\"$B/ran\"; sleep 1; rmdir \"$CCID_HEAVY_LOCK.busy\"",
+    );
+    crate::write_program(&world.bin.join("cida"), "#!/bin/sh\nexit 3\n");
+    let (a, b) = (
+        world.base.join("slot-a.lock"),
+        world.base.join("slot-b.lock"),
+    );
+    // the older ccid on slot a: a process of its own, not above the callers (a lock held above passes them)
+    let mut older = std::process::Command::new("flock")
+        .arg(&a)
+        .arg("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let probe = fs::File::create(&a).unwrap();
+    while probe.try_lock().is_ok() {
+        probe.unlock().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // a slot has a target of its own, as on a runner
+    let caller = |slot: &str, lock: &std::path::Path| {
+        let mut command = world.ccid(&CHECK, lock);
+        command
+            .env("CI_CACHE_ROOT", world.base.join(slot))
+            .env("CARGO_TARGET_DIR", world.base.join(slot));
+        command
+    };
+    let mut first = caller("one", &a).spawn().unwrap();
+    let second = caller("two", &a).spawn().unwrap();
+    let other = caller("three", &b).output().unwrap();
+    assert!(other.status.success(), "{other:?}");
+    let ran = fs::read_to_string(world.base.join("ran")).unwrap();
+    assert_eq!(ran, format!("{}\n", b.display()), "slot a is held");
+    assert!(first.try_wait().unwrap().is_none(), "it waits for slot a");
+    drop(older.stdin.take());
+    assert!(older.wait().unwrap().success());
+    assert!(first.wait().unwrap().success());
+    assert!(second.wait_with_output().unwrap().status.success());
+    let ran = fs::read_to_string(world.base.join("ran")).unwrap();
+    assert_eq!(ran.lines().count(), 3);
+    assert!(!world.base.join("bad").exists(), "two ran on one slot file");
+}
+
+/// A killed `ccid` leaves no lock behind, although what it started still runs.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_killed_ccid_frees_its_heavy_lock() {
+    let world = HeavyWorld::new("echo >\"$B/ran\"; sleep 20");
+    let lock = world.base.join("slot-a.lock");
+    let mut child = world.ccid(&CHECK, &lock).spawn().unwrap();
+    let ran = world.base.join("ran");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !ran.exists() {
+        assert!(std::time::Instant::now() < until, "the check never started");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let file = fs::File::open(&lock).unwrap();
+    assert!(file.try_lock().is_err(), "held while the check runs");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // the kernel may still be taking the process apart; the check it started runs much longer
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while file.try_lock().is_err() {
+        assert!(std::time::Instant::now() < until, "held after ccid is gone");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Below a caller that holds the lock already, none is taken again.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_nix_check_below_a_held_lock_does_not_wait_for_it() {
+    let world = HeavyWorld::new("echo \"held $HEAVY_LOCK_HELD\" >>\"$B/ran\"");
+    crate::write_program(&world.bin.join("cida"), "#!/bin/sh\nexit 3\n");
+    let lock = world.base.join("slot-a.lock");
+    let above = fs::File::create(&lock).unwrap();
+    above.lock().unwrap();
+    let output = world
+        .ccid(&CHECK, &lock)
+        .env("HEAVY_LOCK_HELD", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(world.base.join("ran")).unwrap(),
+        "held 1\n"
+    );
+}
+
 /// What each of `clones` fresh checkouts of one commit printed and told its `CCID_SKIPS` file, over one store and one
 /// executor cache, for a check that appends to a list of runs and then does `after` (`$runs` names the list).
 #[cfg(unix)]

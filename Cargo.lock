@@ -332,8 +332,10 @@ version = "0.1.3"
 dependencies = [
  "ccidl",
  "cida",
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

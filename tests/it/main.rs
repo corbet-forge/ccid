@@ -72,7 +72,7 @@ const PLACEMENT_FIXTURE: &str = concat!(
 /// a ccid child would otherwise wait for the host's memory or I/O pressure inside a test whose own
 /// `CI_TIMEOUT` is seconds (2026-12-19: seven deadline failures at load 190 to 200, each child held
 /// 30 s by the memory-pressure gate). A test that exercises a gate sets it itself, after `new`.
-const MACHINE_ADMISSION: [&str; 11] = [
+const MACHINE_ADMISSION: [&str; 13] = [
     "CI_MAX_MEMORY_PSI_AVG10",
     "CI_MAX_MEMORY_PSI_AVG60",
     "CI_MEMORY_GATE",
@@ -83,8 +83,17 @@ const MACHINE_ADMISSION: [&str; 11] = [
     "CI_MIN_AVAILABLE_MB",
     "CI_ADMISSION_DIR",
     "CCID_ADMISSION_HELD",
+    "HEAVY_LOCK",
+    "HEAVY_LOCK_HELD",
     "CIDA_ADMIT_PRESSURE_AVG60_GATE",
 ];
+
+/// The heavy-eval lock of this test process: never the machine's (2026-12-19 a test run hung an hour
+/// behind other sessions' queued Nix jobs). `CCID_HEAVY_LOCK`, the name a runner slot uses
+/// (ccidz heavy_lock.rs: the `CCID_` prefix keeps the checks' cache keys free of the path).
+fn private_heavy_lock() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("ccid-it-{}.heavy-eval.lock", std::process::id()))
+}
 
 /// The memory gate's seat and state directory of this test process: never the machine's, so a child never
 /// queues behind other sessions' jobs (2026-12-19 a test run hung an hour that way). Made here: cida
@@ -111,7 +120,7 @@ const JOB_ROUTING: [&str; 6] = [
 /// only, never in this process, so parallel tests cannot race). A test that needs another placement, or none,
 /// still says so with `.env(..)` or `.env_remove(..)` after `new`.
 /// It also removes the machine's admission gates and the job's routing ([`JOB_ROUTING`]) and gives the child a private
-/// memory gate; a test that needs its own target still sets `CARGO_TARGET_DIR` after `new`.
+/// heavy-eval lock and memory gate; a test that needs its own target still sets `CARGO_TARGET_DIR` after `new`.
 pub(crate) struct Command(std::process::Command);
 
 impl Command {
@@ -122,8 +131,8 @@ impl Command {
     }
 }
 
-/// What [`Command::new`] gives every child: the placement fixture, no machine admission gates, a private memory
-/// gate, a private cache root, and none of the job's routing or `CCID_` variables.
+/// What [`Command::new`] gives every child: the placement fixture, no machine admission gates, a private heavy-eval
+/// lock and memory gate, a private cache root, and none of the job's routing or `CCID_` variables.
 fn isolate(command: &mut std::process::Command) {
     for name in MACHINE_ADMISSION.iter().chain(&JOB_ROUTING) {
         command.env_remove(name);
@@ -149,6 +158,7 @@ fn isolate(command: &mut std::process::Command) {
         command.env_remove(name);
     }
     command.env("CCID_PLACEMENT_FILE", PLACEMENT_FIXTURE);
+    command.env("CCID_HEAVY_LOCK", private_heavy_lock());
     command.env("CIDA_ADMIT_SHARED_DIR", private_gate());
     command.env("CIDA_ADMIT_STATE", private_gate());
     // A child that names no target derives a pool under the cache root: this process's own, never the machine's.
@@ -236,6 +246,10 @@ fn test_processes_never_inherit_the_machine_admission_or_memory_gate() {
     for name in MACHINE_ADMISSION {
         assert_eq!(envs.get(std::ffi::OsStr::new(name)), Some(&None), "{name}");
     }
+    assert_eq!(
+        envs.get(std::ffi::OsStr::new("CCID_HEAVY_LOCK")),
+        Some(&Some(private_heavy_lock().as_os_str()))
+    );
     let gate = private_gate();
     for name in ["CIDA_ADMIT_SHARED_DIR", "CIDA_ADMIT_STATE"] {
         assert_eq!(

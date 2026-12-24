@@ -126,16 +126,55 @@ pub(crate) fn apply_config_file(commands: &mut [Vec<String>], prefix: usize, fil
         }
     }
 }
-/// One of the heavy whole-flake steps as the machine's memory gate starts it (memory_gate.rs). This
-/// crate's unit tests drive these steps with stand-ins and never ask the machine's gate (`cfg(test)`
-/// of ccidz does not hold when ccidmain's tests run).
-fn heavy_step(command: Vec<String>) -> Result<Vec<String>> {
+/// The machine's heavy-eval lock; this crate's unit tests take their private one instead (heavy_lock's
+/// `acquire_for_unit_tests`: `cfg(test)` of ccidz does not hold when ccidmain's tests run).
+fn heavy_lock(what: &str) -> Result<crate::heavy_lock::HeavyLock> {
     #[cfg(test)]
-    return Ok(command);
+    return crate::heavy_lock::HeavyLock::acquire_for_unit_tests(what);
     #[cfg(not(test))]
-    ccidz::memory_gate::gated("ccid-nix-check", command)
+    crate::heavy_lock::HeavyLock::acquire(what)
 }
-
+/// What one whole-flake step counts in the memory gate until `cida` has measured the class: the
+/// largest peak recorded for an evaluation of a whole configuration under the lock.
+#[cfg_attr(test, allow(dead_code))]
+const NIX_CHECK_PEAK_MIB: u32 = 15565;
+/// Run one of the heavy whole-flake steps under the lock the caller holds, through the machine's
+/// memory gate (memory_gate.rs). A nested `heavy-lock` of the step passes through. This crate's unit
+/// tests drive these steps with stand-ins and never ask the machine's gate.
+fn heavy_step(
+    runner: &mut Runner,
+    lock: &crate::heavy_lock::HeavyLock,
+    command: Vec<String>,
+) -> Result<()> {
+    let outer = runner.environment.clone();
+    if lock.declared() {
+        runner
+            .environment
+            .insert("HEAVY_LOCK_HELD".into(), "1".into());
+    }
+    #[cfg(test)]
+    let ran = runner.run(&command, false).map(drop);
+    #[cfg(not(test))]
+    let ran = {
+        let seen = |name: &str| {
+            outer
+                .get(std::ffi::OsStr::new(name))
+                .map(OsString::as_os_str)
+        };
+        let step = ccidz::memory_gate::Step {
+            class: "ccid-nix-check",
+            peak_mib: NIX_CHECK_PEAK_MIB,
+            locked: lock.declared(),
+            path: seen("PATH").unwrap_or_default(),
+            shared_dir: seen("CIDA_ADMIT_SHARED_DIR"),
+        };
+        ccidz::memory_gate::run(&step, command, &mut |argv| {
+            runner.run(argv, false).map(drop)
+        })
+    };
+    runner.environment = outer;
+    ran
+}
 pub(crate) fn nix_check(check: &Check, runner: &mut Runner) -> Result<()> {
     if cfg!(windows) {
         return Err(failure(
@@ -143,8 +182,11 @@ pub(crate) fn nix_check(check: &Check, runner: &mut Runner) -> Result<()> {
         ));
     }
     let mode = nix_mode(check)?;
-    if runner.nix_inventory.is_none() {
-        let system = runner.run(
+    // The inventory evaluation and the flake check are the heavy whole-flake steps: serialised per machine (heavy_lock.rs), held until this function returns.
+    let lock = heavy_lock("nix flake check")?;
+    let system = match &runner.nix_inventory {
+        Some((system, _)) => system.clone(),
+        None => runner.run(
             &strings(&[
                 "nix",
                 "eval",
@@ -154,39 +196,68 @@ pub(crate) fn nix_check(check: &Check, runner: &mut Runner) -> Result<()> {
                 "builtins.currentSystem",
             ]),
             true,
-        )?;
-        // The inventory evaluation and the flake check are the heavy whole-flake steps.
-        let inventory = runner.run(
-            &heavy_step(strings(&[
-                "nix",
-                "eval",
-                "--no-update-lock-file",
-                "--json",
-                &format!(".#checks.{system}"),
-                "--apply",
-                "builtins.attrNames",
-            ]))?,
-            true,
-        )?;
-        runner.nix_inventory = Some((system, serde_json::from_str(&inventory)?));
+        )?,
+    };
+    let command = nix_check_command(check, mode, &system)?;
+    if let Some((_, inventory)) = &runner.nix_inventory {
+        nix_inventory_matches(check, mode, inventory)?;
+        event(json!({"event":"nix-inventory", "system":system, "checks":inventory, "mode":mode}));
+        if let Some(command) = command {
+            heavy_step(runner, &lock, command)?;
+        }
+        return Ok(());
     }
-    let (system, inventory) = runner
-        .nix_inventory
-        .as_ref()
-        .ok_or_else(|| failure("Missing Nix inventory"))?;
+    // Both steps are one program under one admission, so the second never queues again behind callers
+    // that arrived while the first ran.
+    let listing = tempfile::NamedTempFile::new()?;
+    let file = listing
+        .path()
+        .to_str()
+        .ok_or_else(|| failure("The temporary directory is not UTF-8"))?;
+    let mut step = strings(&[
+        "sh",
+        "-c",
+        r#"nix eval --no-update-lock-file --json "$1" --apply builtins.attrNames >"$0" || exit; shift; [ "$#" -eq 0 ] || exec "$@""#,
+        file,
+        &format!(".#checks.{system}"),
+    ]);
+    step.extend(command.into_iter().flatten());
+    let ran = heavy_step(runner, &lock, step);
+    let listed = std::fs::read_to_string(listing.path())?;
+    // Nothing listed: the step ended before or inside the evaluation, and its error says why.
+    if listed.trim().is_empty() {
+        ran?;
+        return Err(failure("Missing Nix inventory"));
+    }
+    let inventory: Vec<String> = serde_json::from_str(&listed)?;
+    runner.nix_inventory = Some((system.clone(), inventory.clone()));
+    nix_inventory_matches(check, mode, &inventory)?;
+    event(json!({"event":"nix-inventory", "system":system, "checks":inventory, "mode":mode}));
+    ran
+}
+/// Refuse an inventory that would turn a check green which did not run what it says.
+fn nix_inventory_matches(check: &Check, mode: &str, inventory: &[String]) -> Result<()> {
     if inventory.is_empty() {
         return Err(failure("No native checks declared; refusing empty success"));
     }
     if let Some(expected) = &check.expected_checks {
         let mut expected = expected.clone();
-        let mut actual = inventory.clone();
+        let mut actual = inventory.to_vec();
         expected.sort();
         actual.sort();
         if actual != expected {
             return Err(failure("Native inventory differs from expected_checks"));
         }
     }
-    event(json!({"event":"nix-inventory", "system":system, "checks":inventory, "mode":mode}));
+    if mode == "named" && check.checks.iter().any(|c| !inventory.contains(c)) {
+        return Err(failure(
+            "Named Nix checks must be a nonempty subset of native checks",
+        ));
+    }
+    Ok(())
+}
+/// The command that checks the flake in this mode; `None` when the mode only lists the checks.
+fn nix_check_command(check: &Check, mode: &str, system: &str) -> Result<Option<Vec<String>>> {
     let mut command = strings(&[
         "nix",
         "flake",
@@ -196,12 +267,12 @@ pub(crate) fn nix_check(check: &Check, runner: &mut Runner) -> Result<()> {
         "--print-build-logs",
     ]);
     match mode {
-        "list" => return Ok(()),
+        "list" => return Ok(None),
         "native" => {}
         "eval" => command.extend(strings(&["--all-systems", "--no-build"])),
         "all-systems" => command.push("--all-systems".into()),
         "named" => {
-            if check.checks.is_empty() || check.checks.iter().any(|c| !inventory.contains(c)) {
+            if check.checks.is_empty() {
                 return Err(failure(
                     "Named Nix checks must be a nonempty subset of native checks",
                 ));
@@ -223,8 +294,7 @@ pub(crate) fn nix_check(check: &Check, runner: &mut Runner) -> Result<()> {
         }
         _ => return Err(failure("Unknown Nix mode")),
     }
-    runner.run(&heavy_step(command)?, false)?;
-    Ok(())
+    Ok(Some(command))
 }
 pub(crate) fn javascript_executable(manager: &str, windows: bool) -> &str {
     match (manager, windows) {
@@ -565,5 +635,21 @@ mod tests {
         assert!(encoded.get("cache_pure").is_none());
         let parsed: Check = toml::from_str("kind = 'commands'\ncache_pure = false").unwrap();
         assert_eq!(parsed.cache_pure, Some(false));
+    }
+
+    /// `cfg(test)` of ccidz does not hold here: without this crate's own choice the unit tests that drive
+    /// `nix_check` would queue on the machine's declared heavy-eval lock (2026-12-19).
+    #[cfg(unix)]
+    #[test]
+    fn unit_tests_take_their_private_heavy_lock() {
+        let guard = super::heavy_lock("unit test").unwrap();
+        let path = guard.path().expect("the private lock is always taken");
+        assert_eq!(
+            path,
+            std::env::temp_dir().join(format!(
+                "ccid-unit-test-{}.heavy-eval.lock",
+                std::process::id()
+            ))
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! ccid z: admission, budget and the memory gate.
+//! ccid z: admission, budget, the heavy lock and the memory gate.
 #![forbid(unsafe_code)]
 
 // `admission` starts with `use super::*;`: these are the names it reached in the root crate.
@@ -13,6 +13,7 @@ use std::{
 
 pub mod admission;
 pub mod budget;
+pub mod heavy_lock;
 pub mod memory_gate;
 
 use budget::positive;
