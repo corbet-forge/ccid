@@ -372,6 +372,11 @@ record would be refused as foreign and the run that recomputes could never leave
 new channel accepts — every later run would miss forever. New records are
 group-readable/group-writable when the store is group-writable (`0660`, store mode `2775`).
 
+A verdict does not depend on moon. A check that may be cached and runs plain because moon is missing or fails cmnp's
+contract probe gets the environment its moon task would have had, and its pass is recorded like any other. Opt-outs,
+`--force`, a dirty tree, and the other reasons for running uncached leave no record. A CI job says once, as a
+`::warning::` line, when a cacheable check runs uncached.
+
 ## Acceptance (CI)
 
 A lookup is a **hit** only when all of this holds:

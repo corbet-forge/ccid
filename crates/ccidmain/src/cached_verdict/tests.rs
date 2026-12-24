@@ -2838,8 +2838,9 @@ fn a_check_that_fails_under_the_tracer_leaves_nothing_and_the_next_pass_measures
     assert!(run.slot().candidate(&run.env).is_none());
     assert!(run.slot().marker().is_some(), "still stale");
 
-    // Green again: the next executing run measures.
+    // Green again, on a tree that no earlier run has left a pass for: the next executing run measures.
     start_reading_docs(run.root());
+    touch_source(run.root(), 1);
     proof_run(run.root(), &run.env).unwrap();
     assert_eq!(run.traced(), 2);
     assert!(run.slot().candidate(&run.env).is_some());

@@ -2531,7 +2531,8 @@ pub fn producer(explicit: Option<&str>, environment: &Environment) -> Result<Pro
     Ok(Producer { kind, identity })
 }
 
-/// The checks that ran outside the result cache in the last cached run, from its metrics file.
+/// The checks that ran outside the result cache in the last cached run and leave no verdict, from its metrics file.
+/// One that only lacked a usable moon ran in the environment of its moon task (`declared_environment`): its pass counts.
 pub fn bypassed(root: &Path) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let Ok(bytes) = fs::read(root.join(".ccid/cache-metrics.json")) else {
@@ -2541,6 +2542,9 @@ pub fn bypassed(root: &Path) -> BTreeSet<String> {
         return names;
     };
     for item in metrics["bypassed"].as_array().into_iter().flatten() {
+        if item["declared_environment"] == true {
+            continue;
+        }
         if let Some(name) = item["check"].as_str() {
             names.insert(name.to_owned());
         }

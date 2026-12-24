@@ -620,6 +620,15 @@ fn a_failing_direct_check_names_the_check_and_its_exit_code() {
     );
 }
 
+/// What a fake moon does when cmnp probes it: `probe:t` computed once per identity, then restored from the shared outputs.
+#[cfg(unix)]
+const ANSWERS_PROBE: &str = r#"if [ "$2" = probe:t ]; then id=$(grep -o 'CCID_TOOL_IDENTITY": "[0-9a-f]*' moon.yml | grep -o '[0-9a-f]*$'); s=.moon/cache/outputs/$id
+if [ -f $s/done ]; then status=cached; cp -R $s/tree/. .
+else status=passed; sh check; mkdir -p $s/tree/.ccid/results; cp probe.out $s/tree/; cp .ccid/results/t.jsonl $s/tree/.ccid/results/; : > $s/done; fi
+printf '{"context":{"targetStates":{"probe:t":{"hash":"%s"}}},"actions":[{"node":{"action":"run-task","params":{"target":"probe:t"}},"status":"%s"}]}' "$id" $status > .moon/cache/runReport.json
+exit 0; fi
+"#;
+
 /// The executor's own result cache passes no runner marker on to a cargo check and keys none for it. What it is asked
 /// for must still differ between a runner and elsewhere, or a runner replays what was made elsewhere.
 #[test]
@@ -636,7 +645,7 @@ fn the_result_cache_is_never_asked_for_the_same_work_on_a_runner_and_elsewhere()
     let bin = root.join("bin");
     crate::write_program(
         &bin.join("moon"),
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"moon 2.5.3\"; exit 0; fi\ncat moon.yml > asked\nexit 1\n",
+        format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"moon 2.5.3\"; exit 0; fi\n{ANSWERS_PROBE}cat moon.yml > asked\nexit 1\n"),
     );
     let path = format!(
         "{}:{}",
@@ -692,6 +701,13 @@ fn the_result_cache_is_never_asked_for_the_same_work_on_a_runner_and_elsewhere()
 /// executor cache, for a check that appends to a list of runs and then does `after` (`$runs` names the list).
 #[cfg(unix)]
 fn fresh_checkouts(clones: usize, after: &str) -> (Vec<(String, String)>, usize) {
+    fresh_checkouts_with(clones, after, ANSWERS_PROBE)
+}
+
+/// [`fresh_checkouts`] with a moon that answers cmnp's probe as `probe` says. It reports a version that is newer than
+/// any released one: the version decides nothing.
+#[cfg(unix)]
+fn fresh_checkouts_with(clones: usize, after: &str, probe: &str) -> (Vec<(String, String)>, usize) {
     let temp = TempDir::new().unwrap();
     let base = temp.path().canonicalize().unwrap();
     let (origin, stash, runs) = (base.join("origin"), base.join("stash"), base.join("runs"));
@@ -711,7 +727,7 @@ fn fresh_checkouts(clones: usize, after: &str) -> (Vec<(String, String)>, usize)
     crate::write_program(
         &bin.join("moon"),
         format!(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'moon 2.5.3'; exit 0; fi\ntarget=$2 check=${{2#*:}}\nmkdir -p .moon/cache .ccid/results\nkept=$check-$(grep -o 'CCID_TOOL_IDENTITY\": \"[0-9a-f]*' moon.yml | grep -o '[0-9a-f]*$')\nif [ -f '{stash}'/\"$kept\" ]; then status=cached; cp '{stash}'/\"$kept\" .ccid/results/\"$check\".jsonl\nelse status=passed; CCID_RECEIPT=\"$PWD/.ccid/results/$check.jsonl\" ccid check --repo . --manifest ccid.toml --check \"$check\" || exit 1; cp .ccid/results/\"$check\".jsonl '{stash}'/\"$kept\"; fi\nprintf '{{\"context\":{{\"targetStates\":{{\"%s\":{{\"state\":\"passed\",\"hash\":\"%064d\"}}}}}},\"actions\":[{{\"node\":{{\"action\":\"run-task\",\"params\":{{\"target\":\"%s\"}}}},\"status\":\"%s\"}}]}}' \"$target\" 0 \"$target\" \"$status\" > .moon/cache/runReport.json\n",
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'moon 99.0.0'; exit 0; fi\n{probe}target=$2 check=${{2#*:}}\nmkdir -p .moon/cache .ccid/results\nkept=$check-$(grep -o 'CCID_TOOL_IDENTITY\": \"[0-9a-f]*' moon.yml | grep -o '[0-9a-f]*$')\nif [ -f '{stash}'/\"$kept\" ]; then status=cached; cp '{stash}'/\"$kept\" .ccid/results/\"$check\".jsonl\nelse status=passed; CCID_RECEIPT=\"$PWD/.ccid/results/$check.jsonl\" ccid check --repo . --manifest ccid.toml --check \"$check\" || exit 1; cp .ccid/results/\"$check\".jsonl '{stash}'/\"$kept\"; fi\nprintf '{{\"context\":{{\"targetStates\":{{\"%s\":{{\"state\":\"passed\",\"hash\":\"%064d\"}}}}}},\"actions\":[{{\"node\":{{\"action\":\"run-task\",\"params\":{{\"target\":\"%s\"}}}},\"status\":\"%s\"}}]}}' \"$target\" 0 \"$target\" \"$status\" > .moon/cache/runReport.json\n",
             stash = stash.display()
         ),
     );
@@ -759,6 +775,8 @@ fn fresh_checkouts(clones: usize, after: &str) -> (Vec<(String, String)>, usize)
                 .env("CI_TIMEOUT", "60")
                 .env("CI_JOBS", "1")
                 .env("CCID_SKIPS", &told)
+                // Not the directory of the job that runs these tests.
+                .env("RUNNER_TEMP", &base)
                 // The revision of the job that runs these tests is no commit of the checkout under test.
                 .env_remove("CI_COMMIT_SHA")
                 .env_remove("CCID_REMOTE_CACHE")
@@ -794,6 +812,24 @@ fn a_replayed_run_that_skipped_runs_again_in_a_fresh_checkout() {
     assert_eq!(ran, 2);
 }
 
+/// A moon that fails the probe costs the reuse of moon tasks only: the check runs plain, in the environment of its
+/// moon task, and its pass answers the next checkout.
+#[test]
+#[cfg(unix)]
+fn without_a_usable_moon_a_pass_is_still_kept() {
+    let (answers, ran) = fresh_checkouts_with(2, "true", "[ \"$2\" = probe:t ] && exit 1\n");
+    let said = &answers[0].0;
+    assert!(said.contains("moon probe failed for moon 99.0.0"), "{said}");
+    assert!(said.contains("\"declared_environment\":true"), "{said}");
+    assert!(said.contains("verdict-record"), "{said}");
+    assert!(
+        answers[1].0.contains("\"verdict\":\"hit\""),
+        "{}",
+        answers[1].0
+    );
+    assert_eq!(ran, 1);
+}
+
 /// One run that skipped does not keep a check from ever being kept again: the run made again is clean, is stored, and
 /// the next checkout is answered by the store.
 #[test]
@@ -827,7 +863,7 @@ fn a_failing_cached_check_names_moon_the_check_and_its_exit_code() {
     let bin = root.join("bin");
     crate::write_program(
         &bin.join("moon"),
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"moon 2.5.3\"; exit 0; fi\nexit 1\n",
+        format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"moon 2.5.3\"; exit 0; fi\n{ANSWERS_PROBE}exit 1\n"),
     );
     let path = format!(
         "{}:{}",

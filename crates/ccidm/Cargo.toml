@@ -11,7 +11,7 @@ ccidl = { path = "../ccidl" }
 serde_json = "1"
 
 [dev-dependencies]
-cmnp = { git = "https://git.corbet.ch/corbet-forge/cidb.git", rev = "a8cf8153f0fbbb7a20ca43e269b60d0a618c5b7b" }
+cmnp = { git = "https://git.corbet.ch/corbet-forge/cidb.git", rev = "b357294ac93d2e20e557a75ac2a0a92f5c4604bc" }
 tempfile = "3"
 
 [lints.rust]
