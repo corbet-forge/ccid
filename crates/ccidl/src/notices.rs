@@ -127,13 +127,19 @@ fn reports_none(text: &str, at: usize, word: &str) -> bool {
 
 /// Lines in which a tool uses the word for something else: an event of ccid's own, cargo-nextest's opening and closing
 /// lines (what it calls skipped there are tests left out on purpose), two warnings of cargo about a dependency, and the
-/// source lines a compiler quotes.
+/// source lines a compiler quotes, and nix's mark
+/// for an output it does not build.
 fn is_about_something_else(lower: &str) -> bool {
     (lower.starts_with('{') && lower.contains("\"event\":\""))
         || lower.starts_with("summary [")
         || (lower.starts_with("starting ") && lower.contains(" tests across "))
         || lower.starts_with("warning: skipping duplicate package")
         || lower.starts_with("skipping git submodule")
+        // `nix flake check`: an output that it does not build, in exactly this shape.
+        || lower
+            .strip_prefix("\u{2705} ")
+            .and_then(|rest| rest.strip_suffix(" (build skipped)"))
+            .is_some_and(|path| path.contains('.') && !path.contains(char::is_whitespace))
         || lower
             .trim_start_matches(|c: char| c.is_ascii_digit())
             .trim_start()
@@ -259,6 +265,9 @@ mod tests {
             "FIXTURE_DIR unset; skipping",
             "LIVE_SERVER not set: skipping the live server test",
             "no grim: skipped",
+            "packages.x86_64-linux.default (build skipped)",
+            "\u{2705} the live test (build skipped)",
+            "\u{2705} checks.x86_64-linux.live (build skipped), no key",
             "node not found: web tests skipped",
             "model de not in models/, skipped",
             "CCID_TOOL_URL is not set: published-digest check skipped",
@@ -318,6 +327,7 @@ mod tests {
             "    Starting 10 tests across 3 binaries (2 tests skipped)",
             "12 |     let skipped = 0;",
             "test skip::basic ... ok",
+            "\u{2705} packages.x86_64-linux.default (build skipped)",
             "PASS [   0.004s] app skips::tests::reads_a_line",
             "Tests: 0 skipped, 5 total",
             "[0 skipped]",
