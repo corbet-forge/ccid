@@ -978,13 +978,15 @@ fn an_admitted_caller_does_not_wait_for_a_lock_whose_holder_waits_for_admission(
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        let second_caller = caller("two");
+        let (seats, _booking) = booking(&world, true);
+        let mut second_caller = caller("two");
+        second_caller.env("CIDA_ADMIT_SHARED_DIR", &seats);
         let mut admitted = if cleared {
             below(second_caller)
         } else {
             second_caller
         }
-        .env("CIDA_ADMIT_HELD", "second")
+        .env("CIDA_ADMIT_HELD", SEAT)
         .spawn()
         .unwrap();
         let until = std::time::Instant::now() + limit;
@@ -1078,6 +1080,126 @@ fn a_wait_for_admission_that_runs_out_leaves_time_for_the_check_under_the_lock()
         said.contains("seconds for memory and was not admitted"),
         "{said}"
     );
+}
+
+/// The id of a booking, as `cida` writes it into `CIDA_ADMIT_HELD`.
+#[cfg(target_os = "linux")]
+const SEAT: &str = "0123456789abcdef0123456789abcdef";
+
+/// A seat directory with the seat file of [`SEAT`], locked as its living holder keeps it or left behind.
+#[cfg(target_os = "linux")]
+fn booking(world: &HeavyWorld, living: bool) -> (std::path::PathBuf, fs::File) {
+    let seats = world.base.join("seats");
+    fs::create_dir_all(&seats).unwrap();
+    let file = fs::File::create(seats.join(format!("{SEAT}.seat"))).unwrap();
+    if living {
+        file.lock().unwrap();
+    }
+    (seats, file)
+}
+
+/// The lock file held by a process that is not above the callers (a lock held above passes them), until released.
+#[cfg(target_os = "linux")]
+struct Elsewhere(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Elsewhere {
+    fn release(mut self) {
+        drop(self.0.stdin.take());
+        assert!(self.0.wait().unwrap().success());
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Elsewhere {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn held_elsewhere(lock: &std::path::Path) -> Elsewhere {
+    let child = std::process::Command::new("flock")
+        .arg(lock)
+        .arg("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let probe = fs::File::create(lock).unwrap();
+    while probe.try_lock().is_ok() {
+        probe.unlock().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Elsewhere(child)
+}
+
+/// A caller that went past a busy lock holds nothing and says so to nobody: its children are not told of a lock,
+/// and where its gate refuses, there is neither a lock nor a booking to run under.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_caller_that_went_past_the_lock_claims_none() {
+    for (gate, runs) in [
+        (
+            "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"\n",
+            true,
+        ),
+        ("#!/bin/sh\nexit 3\n", false),
+    ] {
+        let world = HeavyWorld::new(UNDER_LOCK);
+        crate::write_program(&world.bin.join("cida"), gate);
+        let (seats, _booking) = booking(&world, true);
+        let lock = world.base.join("slot-a.lock");
+        let _held = held_elsewhere(&lock);
+        let output = world
+            .ccid(&CHECK, &lock)
+            .env("CIDA_ADMIT_HELD", SEAT)
+            .env("CIDA_ADMIT_SHARED_DIR", &seats)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), runs, "{output:?}");
+        assert_eq!(
+            fs::read_to_string(world.base.join("ran")).unwrap_or_default(),
+            if runs { "75 \n" } else { "" },
+            "{output:?}"
+        );
+    }
+}
+
+/// A variable left over from a run that has ended (a shell or a server started inside it) does not let a caller
+/// past the lock: it waits as every other caller does.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_left_over_booking_waits_for_the_lock() {
+    use std::io::BufRead;
+    for seat_file in [true, false] {
+        let world = HeavyWorld::new(UNDER_LOCK);
+        let (seats, _left) = booking(&world, false);
+        if !seat_file {
+            fs::remove_file(seats.join(format!("{SEAT}.seat"))).unwrap();
+        }
+        let lock = world.base.join("slot-a.lock");
+        let held = held_elsewhere(&lock);
+        let mut child = world
+            .ccid(&CHECK, &lock)
+            .env("CIDA_ADMIT_HELD", SEAT)
+            .env("CIDA_ADMIT_SHARED_DIR", &seats)
+            .spawn()
+            .unwrap();
+        let mut said = std::io::BufReader::new(child.stderr.take().unwrap()).lines();
+        let first = said
+            .by_ref()
+            .map(Result::unwrap)
+            .find(|line| line.contains("heavy-eval lock"))
+            .unwrap_or_default();
+        held.release();
+        let rest: Vec<String> = said.map(Result::unwrap).collect();
+        assert!(child.wait().unwrap().success(), "{first} {rest:?}");
+        assert!(
+            first.contains("waiting for the heavy-eval lock"),
+            "seat file {seat_file}: {first}"
+        );
+    }
 }
 
 /// Without a gate, two slot files let two checks run at once and no more: the third waits. A `ccid` of

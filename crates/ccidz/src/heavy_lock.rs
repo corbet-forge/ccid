@@ -16,9 +16,11 @@
 //!   here, it names the short-lived `flock(1)` child that took the lock;
 //! - otherwise an exclusive `flock` is taken (blocking, no polling) and held until the guard drops. A caller
 //!   inside an admitted run never blocks: its memory is booked, and the lock's holder may be waiting in `cida admit`
-//!   for exactly that memory. It takes a free lock, else runs without. Inside an admitted run is a caller that has
-//!   `CIDA_ADMIT_HELD` (set by `cida admit`) or a process above it that was started with it: below the result cache and
-//!   below `env -i` the variable is gone from the caller's own environment.
+//!   for exactly that memory. It takes a free lock, else runs without, and then holds nothing: it claims no lock to
+//!   its children or its memory gate. Inside an admitted run is a caller whose `CIDA_ADMIT_HELD` (set by
+//!   `cida admit`), or that of a process above it (the result cache and `env -i` take it from the caller), names a
+//!   living booking: a seat file in the seat directory that its holder keeps locked. A value left over from a run
+//!   that has ended names none.
 //!   The descriptor is close-on-exec, so only this process holds it; children run beneath the holder.
 #[cfg(unix)]
 use std::{
@@ -35,7 +37,8 @@ pub struct HeavyLock {
     /// The lock file this guard holds, when it holds one.
     #[cfg(unix)]
     path: Option<PathBuf>,
-    /// A lock is declared here: this guard holds it, or a caller above does.
+    /// A lock serialises this caller: this guard holds it, or a caller above does. Not so for a caller that went
+    /// past a busy lock.
     declared: bool,
 }
 
@@ -113,20 +116,37 @@ fn ancestor_holds(lock: &Path, proc_locks: &str, chain: &[u32]) -> bool {
     })
 }
 
-/// Whether this process (`own`, its `CIDA_ADMIT_HELD`) or one of `chain` was started inside an admitted run. Only that
-/// one variable is looked for; an environment that cannot be read shows nothing.
+/// Whether this process (`own`, its `CIDA_ADMIT_HELD`) or one of `chain` was started inside an admitted run whose
+/// booking in `seats` still lives. Only that one variable is looked for; an environment that cannot be read shows
+/// nothing, and without a seat directory no booking can be seen.
 #[cfg(unix)]
-fn admitted(own: Option<String>, chain: &[u32]) -> bool {
-    own.is_some_and(|v| !v.is_empty())
+fn admitted(own: Option<String>, chain: &[u32], seats: Option<&Path>) -> bool {
+    let Some(seats) = seats else {
+        return false;
+    };
+    own.is_some_and(|id| booked(seats, id.as_bytes()))
         || chain.iter().any(|pid| {
             fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environ| {
                 environ.split(|b| *b == 0).any(|entry| {
                     entry
                         .strip_prefix(b"CIDA_ADMIT_HELD=")
-                        .is_some_and(|v| !v.is_empty())
+                        .is_some_and(|id| booked(seats, id))
                 })
             })
         })
+}
+
+/// Whether the seat `id` is held: `cida` keeps a lock on its file for as long as the run lives.
+#[cfg(unix)]
+fn booked(seats: &Path, id: &[u8]) -> bool {
+    if id.is_empty() || !id.iter().all(u8::is_ascii_hexdigit) {
+        return false;
+    }
+    let file = seats.join(format!("{}.seat", String::from_utf8_lossy(id)));
+    fs::File::open(file).is_ok_and(|file| {
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockShared)
+            == Err(rustix::io::Errno::WOULDBLOCK)
+    })
 }
 
 /// The marker rule of tools/heavy-lock `heavy_lock_held_by_marker`: a live process named in the checkout's marker, and the lock file locked by someone.
@@ -223,6 +243,13 @@ impl HeavyLock {
         }
         let proc_locks = fs::read_to_string("/proc/locks").unwrap_or_default();
         let chain = ancestors(std::process::id());
+        // where `cida` keeps its seats on this machine
+        let seats = || match get("CIDA_ADMIT_SHARED_DIR").filter(|dir| !dir.is_empty()) {
+            Some(dir) => Some(PathBuf::from(dir)),
+            None => crate::memory_gate::declared_in(Path::new(crate::memory_gate::DECLARATION))
+                .ok()
+                .flatten(),
+        };
         if ancestor_holds(&path, &proc_locks, &chain) {
             return Ok(none);
         }
@@ -235,12 +262,17 @@ impl HeavyLock {
             })?;
         match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {}
-            Err(rustix::io::Errno::WOULDBLOCK) if admitted(get("CIDA_ADMIT_HELD"), &chain) => {
+            Err(rustix::io::Errno::WOULDBLOCK)
+                if admitted(get("CIDA_ADMIT_HELD"), &chain, seats().as_deref()) =>
+            {
                 eprintln!(
                     "ccid: the heavy-eval lock {} is busy; this caller is inside an admitted run and its memory is booked, so {what} runs without the lock",
                     path.display()
                 );
-                return Ok(none);
+                return Ok(HeavyLock {
+                    declared: false,
+                    ..none
+                });
             }
             Err(rustix::io::Errno::WOULDBLOCK) => {
                 let note =

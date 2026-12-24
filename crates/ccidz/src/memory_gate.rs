@@ -23,7 +23,7 @@ use std::{
 };
 
 /// The file that names the seat directory of a gated machine.
-const DECLARATION: &str = "/etc/cida/shared-dir";
+pub(crate) const DECLARATION: &str = "/etc/cida/shared-dir";
 
 /// The longest a step that holds the lock waits for the gate: the time `cida` itself waits for a booked
 /// `nix` command (`DEFAULT_WAIT_TIMEOUT_S` in its `admit/nix.rs`).
@@ -159,11 +159,16 @@ fn waited_out(step: &Step, waited: Duration, wait: u64, failed: bool) -> Option<
     )
 }
 
-/// The seat directory the declaration names; none where there is no such file.
-fn declared_in(declaration: &Path) -> Result<Option<PathBuf>, String> {
+/// The seat directory the declaration names; none where there is no such file. A link to nothing is a file.
+pub(crate) fn declared_in(declaration: &Path) -> Result<Option<PathBuf>, String> {
     let text = match std::fs::read_to_string(declaration) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && declaration.symlink_metadata().is_err() =>
+        {
+            return Ok(None)
+        }
         Err(error) => return Err(format!("cannot read {}: {error}", declaration.display())),
     };
     let seats = PathBuf::from(text.lines().next().unwrap_or("").trim());
@@ -187,7 +192,7 @@ fn without_gate(
 ) -> crate::Result<()> {
     if declared && !step.locked {
         return Err(crate::failure(format!(
-            "[memory-gate] not running: this machine declares a memory gate that cannot be used and no heavy lock is declared: {why}"
+            "[memory-gate] not running: this machine declares a memory gate that cannot be used and no heavy lock is held: {why}"
         )));
     }
     let how = if step.locked {
@@ -358,6 +363,17 @@ mod tests {
             assert_eq!(starts(declaration, tmp.path(), true, &none), (1, true));
             assert_eq!(starts(declaration, tmp.path(), false, &none), (0, false));
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_declaration_that_is_a_broken_link_is_not_taken_for_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("shared-dir");
+        std::os::unix::fs::symlink(tmp.path().join("gone"), &link).unwrap();
+        let none = |_: &Path| panic!("the gate was asked");
+        assert_eq!(starts(&link, tmp.path(), true, &none), (1, true));
+        assert_eq!(starts(&link, tmp.path(), false, &none), (0, false));
     }
 
     #[test]
