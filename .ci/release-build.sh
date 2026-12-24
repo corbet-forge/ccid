@@ -14,7 +14,8 @@ commit=$(git rev-parse HEAD)
 out="$CIDR_RELEASE_DIR/ccid-v${CIDR_RELEASE_VERSION}-x86_64-unknown-linux-gnu"
 mkdir -p "$CIDR_RELEASE_DIR"
 # The same commit must give the same file on any machine, and the public file names none: the build has its own
-# target directory, takes no compiler cache or wrapper of the job, and maps every local path prefix to a neutral one.
+# target directory, takes no compiler cache or wrapper of the job, and maps the local path prefixes that rustc writes to
+# neutral ones. A path written by a C compiler is not mapped; the search after the build refuses a file that holds one.
 # The runner's CARGO_INCREMENTAL=1 differs from a local shell's, so pin it off; the two give different bytes.
 unset CARGO_BUILD_TARGET CARGO_BUILD_TARGET_DIR CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS RUSTFLAGS
 export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER='' CARGO_BUILD_RUSTC_WRAPPER='' CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=''
@@ -28,6 +29,13 @@ cd "$root"
 cargo fetch --locked --target x86_64-unknown-linux-gnu
 sysroot=$(rustc --print sysroot)
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
+# The mappings travel in RUSTFLAGS, which Cargo splits at spaces.
+for p in "$root" "$work" "$cargo_home" "$sysroot"; do
+  case $p in *[[:space:]]*)
+    echo "release build: '$p' holds white space, at which Cargo splits RUSTFLAGS: build from paths without it" >&2
+    exit 1 ;;
+  esac
+done
 remap=(--remap-path-prefix="$root=/src" --remap-path-prefix="$work=/build" --remap-path-prefix="$sysroot=/rustc")
 for src in "$cargo_home"/registry/src/*/ "$cargo_home"/git/checkouts/; do
   [ -d "$src" ] && remap+=(--remap-path-prefix="${src%/}=/cargo")
@@ -41,9 +49,17 @@ export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="${CARGO_TARGET_X86_64_UN
 rustc -vV >&2
 cargo build --release --locked --bin ccid
 install -m 0755 "$CARGO_TARGET_DIR/release/ccid" "$out"
-# A build path left in the file is refused, never published.
-if grep -a -q -F -e "$root/" -e "$work/" -e "$cargo_home/" -e "$sysroot/" -e "$HOME/" "$out"; then
-  echo "a build path is left in $out" >&2
+# A build path left in the file is refused, never published. Not looked for is a prefix that names no machine: an empty
+# one, the root directory, and the neutral ones written above.
+left=()
+for p in "$root" "$work" "$cargo_home" "$sysroot" "$HOME"; do
+  case ${p%/} in ''|/src|/build|/cargo|/rustc) ;; *) left+=(-e "${p%/}/") ;; esac
+done
+# grep: 0 found, 1 not found; anything else is a search that failed, which says nothing about the file.
+searched=0
+grep -a -q -F "${left[@]}" "$out" || searched=$?
+if [ "$searched" -ne 1 ]; then
+  [ "$searched" -eq 0 ] && echo "a build path is left in $out" >&2 || echo "the search for build paths in $out failed (grep exit $searched)" >&2
   exit 1
 fi
 # The revision the channel shim checks must be the commit being released, never "unversioned".
