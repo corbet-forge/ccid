@@ -6,20 +6,34 @@
 //! - the command runs as `cida admit run --class <class> --class-defaults <class>=<MiB> --wait
 //!   --floor-slots 1 --tasks-max 0 -- <command>`: the wait is unlimited, a sole caller runs whatever it
 //!   needs, no process limit is set, the figure counts until `cida` has measured the class, and a run
-//!   inside an admitted run passes through (cida's own rule);
+//!   inside an admitted run passes through (cida's own rule). A step that holds the lock adds
+//!   `--wait-timeout-s`, half of the time it has left and never more than `cida`'s own, so that the run under
+//!   the lock alone still fits: it does not hold the lock for ever against a caller that cannot go on;
 //! - a gate is declared by `CIDA_ADMIT_SHARED_DIR` or `/etc/cida/shared-dir`; with neither a
 //!   declaration nor `cida` on PATH the command runs as it is, under the lock if there is one;
 //! - where the gate does not start the command (no `cida`, a seat directory that is missing or cannot
 //!   be written, any other refusal or failure of cida before the start), the command runs under the
 //!   lock alone and says so; with a declared gate and no lock it does not run at all. A command that did
-//!   start is never run a second time: its failure is its own.
+//!   start is never run a second time: its failure is its own. A declaration that is there but cannot
+//!   be read, or names no absolute path, is a gate that cannot be used.
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// The file that names the seat directory of a gated machine.
 const DECLARATION: &str = "/etc/cida/shared-dir";
+
+/// The longest a step that holds the lock waits for the gate: the time `cida` itself waits for a booked
+/// `nix` command (`DEFAULT_WAIT_TIMEOUT_S` in its `admit/nix.rs`).
+const LOCKED_WAIT_SECONDS: u64 = 2700;
+
+/// How long a step that holds the lock waits for the gate before it runs under the lock alone: half of
+/// what it has left, so that it can still run afterwards; never 0.
+fn locked_wait(left: Duration) -> u64 {
+    (left.as_secs() / 2).clamp(1, LOCKED_WAIT_SECONDS)
+}
 
 /// What stands around one step.
 pub struct Step<'a> {
@@ -28,6 +42,8 @@ pub struct Step<'a> {
     pub peak_mib: u32,
     /// A lock serialises this step (heavy_lock.rs).
     pub locked: bool,
+    /// The time until the step's own deadline.
+    pub left: Duration,
     /// The PATH the command runs with, and the `CIDA_ADMIT_SHARED_DIR` it sees.
     pub path: &'a OsStr,
     pub shared_dir: Option<&'a OsStr>,
@@ -69,9 +85,10 @@ fn run_with(
 ) -> crate::Result<()> {
     let seats = match step.shared_dir.filter(|dir| !dir.is_empty()) {
         Some(dir) => Some(PathBuf::from(dir)),
-        None => std::fs::read_to_string(declaration)
-            .ok()
-            .map(|text| PathBuf::from(text.lines().next().unwrap_or("").trim())),
+        None => match declared_in(declaration) {
+            Ok(seats) => seats,
+            Err(why) => return without_gate(step, true, &why, &command, run),
+        },
     };
     let cida = std::env::split_paths(step.path).any(|dir| dir.join("cida").is_file());
     if seats.is_none() && !cida {
@@ -104,23 +121,85 @@ fn run_with(
     ]
     .map(str::to_owned)
     .to_vec();
-    gate.extend(command.iter().cloned());
-    let ran = run(&gate);
-    if started.exists() {
-        return ran;
-    }
-    let why = missing(seats.as_deref(), cida, ran);
+    let wait = locked_wait(step.left);
     if step.locked {
-        println!(
-            "::warning title=memory gate::the memory gate of this machine cannot be used, this step runs under the heavy lock alone: {}",
-            why.replace('\n', " ")
-        );
-    } else if seats.is_some() {
+        let end = gate.iter().position(|a| a == "--").unwrap_or(gate.len());
+        gate.splice(end..end, ["--wait-timeout-s".to_owned(), wait.to_string()]);
+    }
+    gate.extend(command.iter().cloned());
+    let asked = std::time::Instant::now();
+    let ran = run(&gate);
+    // What cannot be looked at counts as started, so nothing runs twice; it is no success either.
+    match started.try_exists() {
+        Ok(true) => return ran,
+        Ok(false) => {}
+        Err(error) => {
+            return ran.and(Err(crate::failure(format!(
+                "[memory-gate] cannot tell whether the command started: {error}"
+            ))))
+        }
+    }
+    let why = match waited_out(step, asked.elapsed(), wait, ran.is_err()) {
+        Some(why) if cida => why,
+        _ => missing(seats.as_deref(), cida, ran),
+    };
+    without_gate(step, seats.is_some(), &why, &command, run)
+}
+
+/// The reason where the gate gave up waiting: it failed, and not before the time a locked step gives it.
+fn waited_out(step: &Step, waited: Duration, wait: u64, failed: bool) -> Option<String> {
+    // cida counts in whole seconds of the clock: it may give up up to one second early
+    (step.locked && failed && waited + Duration::from_secs(1) >= Duration::from_secs(wait)).then(
+        || {
+            format!(
+                "waited {} seconds for memory and was not admitted",
+                waited.as_secs()
+            )
+        },
+    )
+}
+
+/// The seat directory the declaration names; none where there is no such file.
+fn declared_in(declaration: &Path) -> Result<Option<PathBuf>, String> {
+    let text = match std::fs::read_to_string(declaration) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot read {}: {error}", declaration.display())),
+    };
+    let seats = PathBuf::from(text.lines().next().unwrap_or("").trim());
+    if !seats.has_root() {
+        return Err(format!(
+            "{} names no directory by an absolute path",
+            declaration.display()
+        ));
+    }
+    Ok(Some(seats))
+}
+
+/// The command where the gate did not start it: under the lock, or as it is on a machine that declares
+/// no gate, saying so; with a declared gate and no lock not at all.
+fn without_gate(
+    step: &Step,
+    declared: bool,
+    why: &str,
+    command: &[String],
+    run: &mut dyn FnMut(&[String]) -> crate::Result<()>,
+) -> crate::Result<()> {
+    if declared && !step.locked {
         return Err(crate::failure(format!(
             "[memory-gate] not running: this machine declares a memory gate that cannot be used and no heavy lock is declared: {why}"
         )));
     }
-    run(&command)
+    let how = if step.locked {
+        "under the heavy lock alone"
+    } else {
+        "as it is"
+    };
+    println!(
+        "::warning title=memory gate::the memory gate of this machine did not start this step, it runs {how}: {}",
+        why.replace('\n', " ")
+    );
+    run(command)
 }
 
 #[cfg(all(test, unix))]
@@ -168,6 +247,7 @@ mod tests {
                 class: "t",
                 peak_mib: 7,
                 locked,
+                left: Duration::from_secs(10_000),
                 path: path_seen.as_ref(),
                 shared_dir: None,
             },
@@ -233,6 +313,124 @@ mod tests {
                 "{fault}"
             );
         }
+    }
+
+    /// Run through a gate that is declared by `declaration` or not at all; how often something was
+    /// started and what came back. `gate` stands for what `cida` does with the start mark.
+    fn starts(
+        declaration: &Path,
+        path: &Path,
+        locked: bool,
+        gate: &dyn Fn(&Path),
+    ) -> (usize, bool) {
+        let mut runs = 0;
+        let ran = run_with(
+            &Step {
+                class: "t",
+                peak_mib: 7,
+                locked,
+                left: Duration::from_secs(10_000),
+                path: path.as_os_str(),
+                shared_dir: None,
+            },
+            vec!["work".to_owned()],
+            declaration,
+            &mut |argv| {
+                runs += 1;
+                if argv[0] == "cida" {
+                    let script = argv.iter().position(|a| a == "-c").unwrap();
+                    gate(Path::new(&argv[script + 2]));
+                }
+                Ok(())
+            },
+        );
+        (runs, ran.is_ok())
+    }
+
+    #[test]
+    fn a_declaration_that_cannot_be_used_is_not_taken_for_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = tmp.path().join("empty");
+        std::fs::write(&empty, "\n").unwrap();
+        // a directory cannot be read as a file, whoever asks
+        for declaration in [tmp.path(), &empty] {
+            let none = |_: &Path| panic!("the gate was asked");
+            assert_eq!(starts(declaration, tmp.path(), true, &none), (1, true));
+            assert_eq!(starts(declaration, tmp.path(), false, &none), (0, false));
+        }
+    }
+
+    #[test]
+    fn a_start_mark_that_cannot_be_looked_at_is_neither_run_again_nor_a_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        program(&tmp.path().join("cida"), "");
+        // a file where the mark's directory was: looking for the mark then fails, it is not "absent"
+        let broken = |mark: &Path| {
+            let dir = mark.parent().unwrap();
+            std::fs::remove_dir(dir).unwrap();
+            std::fs::write(dir, "").unwrap();
+        };
+        let declaration = tmp.path().join("none");
+        for locked in [false, true] {
+            assert_eq!(
+                starts(&declaration, tmp.path(), locked, &broken),
+                (1, false)
+            );
+        }
+    }
+
+    #[test]
+    fn a_step_that_holds_the_lock_bounds_its_wait_and_then_runs_once() {
+        // a `cida` that gives up, as it does when the time is over, and only when it was given a time
+        let gives_up = "#!/bin/sh\ncase \"$*\" in *'--tasks-max 0 --wait-timeout-s 2700 -- sh -c'*) exit 3 ;; *'--wait-timeout-s'*) exit 9 ;; esac\nwhile [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"\n";
+        assert_eq!(
+            gated(Some(gives_up), true, true, WORK),
+            (2, "work\n".into(), true)
+        );
+        // without a lock no time is given: the gate starts the work itself
+        assert_eq!(
+            gated(Some(gives_up), true, false, WORK),
+            (1, "work\n".into(), true)
+        );
+    }
+
+    #[test]
+    fn the_warning_names_the_wait_only_where_the_time_ran_out() {
+        let step = |locked| Step {
+            class: "t",
+            peak_mib: 7,
+            locked,
+            left: Duration::ZERO,
+            path: OsStr::new(""),
+            shared_dir: None,
+        };
+        let long = Duration::from_secs(2700);
+        assert_eq!(
+            waited_out(&step(true), long, 2700, true).as_deref(),
+            Some("waited 2700 seconds for memory and was not admitted")
+        );
+        // the clock of cida may give up a second early
+        assert!(waited_out(&step(true), Duration::from_secs(2699), 2700, true).is_some());
+        for (locked, waited, failed) in [
+            (true, Duration::from_secs(1), true),
+            (true, long, false),
+            (false, long, true),
+        ] {
+            assert_eq!(waited_out(&step(locked), waited, 2700, failed), None);
+        }
+    }
+
+    #[test]
+    fn a_locked_step_waits_for_half_of_what_it_has_left_and_never_for_nothing() {
+        for (left, wait) in [(10_000, 2700), (2680, 1340), (100, 50), (1, 1), (0, 1)] {
+            assert_eq!(locked_wait(Duration::from_secs(left)), wait, "{left}");
+        }
+    }
+
+    #[test]
+    fn a_failing_gate_that_nothing_declares_leaves_the_command_as_it_is() {
+        let got = gated(Some("#!/bin/sh\nexit 3\n"), false, false, WORK);
+        assert_eq!(got, (2, "work\n".into(), true));
     }
 
     #[test]

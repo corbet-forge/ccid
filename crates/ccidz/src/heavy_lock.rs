@@ -1,6 +1,6 @@
 //! The machine's heavy-eval lock around ccid's own whole-flake Nix steps.
 //!
-//! srv and its archlxc container share one RAM pool; one whole-flake evaluation peaks at 7-17 GB, so
+//! A host and its container share one RAM pool; one whole-flake evaluation peaks at 7-17 GB, so
 //! the hosts declare lock files (infra `lib/heavy-lock.nix`) and every heavy caller blocks on one of
 //! them. The shell side is `tools/heavy-lock`; this is the same contract for ccid:
 //!
@@ -14,7 +14,11 @@
 //!   while it holds the lock) names a live process and the lock file is locked right now: the caller runs
 //!   below `check-changed`, whose `env -i` removed every environment hint. `/proc/locks` cannot be asked
 //!   here, it names the short-lived `flock(1)` child that took the lock;
-//! - otherwise an exclusive `flock` is taken (blocking, no polling) and held until the guard drops.
+//! - otherwise an exclusive `flock` is taken (blocking, no polling) and held until the guard drops. A caller
+//!   inside an admitted run never blocks: its memory is booked, and the lock's holder may be waiting in `cida admit`
+//!   for exactly that memory. It takes a free lock, else runs without. Inside an admitted run is a caller that has
+//!   `CIDA_ADMIT_HELD` (set by `cida admit`) or a process above it that was started with it: below the result cache and
+//!   below `env -i` the variable is gone from the caller's own environment.
 //!   The descriptor is close-on-exec, so only this process holds it; children run beneath the holder.
 #[cfg(unix)]
 use std::{
@@ -109,6 +113,22 @@ fn ancestor_holds(lock: &Path, proc_locks: &str, chain: &[u32]) -> bool {
     })
 }
 
+/// Whether this process (`own`, its `CIDA_ADMIT_HELD`) or one of `chain` was started inside an admitted run. Only that
+/// one variable is looked for; an environment that cannot be read shows nothing.
+#[cfg(unix)]
+fn admitted(own: Option<String>, chain: &[u32]) -> bool {
+    own.is_some_and(|v| !v.is_empty())
+        || chain.iter().any(|pid| {
+            fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environ| {
+                environ.split(|b| *b == 0).any(|entry| {
+                    entry
+                        .strip_prefix(b"CIDA_ADMIT_HELD=")
+                        .is_some_and(|v| !v.is_empty())
+                })
+            })
+        })
+}
+
 /// The marker rule of tools/heavy-lock `heavy_lock_held_by_marker`: a live process named in the checkout's marker, and the lock file locked by someone.
 #[cfg(unix)]
 fn held_by_marker(lock: &Path) -> bool {
@@ -163,7 +183,7 @@ impl HeavyLock {
 
     /// The lock for unit tests that drive a heavy step with stubs: the lock code runs for real, but on
     /// a file of this test process, never the machine's lock (2026-11-16 a verify job queued 45 min on
-    /// the srv runner's real lock behind a congested queue; on 2026-12-19 a test run hung for an hour
+    /// a runner's real lock behind a congested queue; on 2026-12-19 a test run hung for an hour
     /// behind other sessions' Nix jobs). `cfg(test)` holds only inside the crate under test, so a caller
     /// in another crate (ccidmain's `nix_check`) chooses this under its own `cfg(test)`. Integration
     /// tests (tests/it) run the binary and see the declared environment as any caller does.
@@ -202,7 +222,8 @@ impl HeavyLock {
             return Ok(none);
         }
         let proc_locks = fs::read_to_string("/proc/locks").unwrap_or_default();
-        if ancestor_holds(&path, &proc_locks, &ancestors(std::process::id())) {
+        let chain = ancestors(std::process::id());
+        if ancestor_holds(&path, &proc_locks, &chain) {
             return Ok(none);
         }
         let mut file = OpenOptions::new()
@@ -214,6 +235,13 @@ impl HeavyLock {
             })?;
         match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {}
+            Err(rustix::io::Errno::WOULDBLOCK) if admitted(get("CIDA_ADMIT_HELD"), &chain) => {
+                eprintln!(
+                    "ccid: the heavy-eval lock {} is busy; this caller is inside an admitted run and its memory is booked, so {what} runs without the lock",
+                    path.display()
+                );
+                return Ok(none);
+            }
             Err(rustix::io::Errno::WOULDBLOCK) => {
                 let note =
                     fs::read_to_string(format!("{}.holder", path.display())).unwrap_or_default();

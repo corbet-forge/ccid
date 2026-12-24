@@ -165,6 +165,9 @@ fn heavy_step(
             class: "ccid-nix-check",
             peak_mib: NIX_CHECK_PEAK_MIB,
             locked: lock.declared(),
+            left: runner
+                .deadline
+                .saturating_duration_since(std::time::Instant::now()),
             path: seen("PATH").unwrap_or_default(),
             shared_dir: seen("CIDA_ADMIT_SHARED_DIR"),
         };

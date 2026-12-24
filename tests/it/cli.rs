@@ -814,7 +814,8 @@ const CHECK: [&str; 7] = [
 
 /// Says whether the slot's lock is held while the check runs, and that a nested `heavy-lock` is told.
 #[cfg(target_os = "linux")]
-const UNDER_LOCK: &str = "flock -n \"$CCID_HEAVY_LOCK\" true && echo free >>\"$B/ran\" || echo \"held $HEAVY_LOCK_HELD\" >>\"$B/ran\"";
+const UNDER_LOCK: &str =
+    "flock -n -E 75 \"$CCID_HEAVY_LOCK\" sh -c 'exit 0'; echo \"$? $HEAVY_LOCK_HELD\" >>\"$B/ran\"";
 
 /// The lock and then the gate: a usable gate runs the check while the lock is held; a gate that does not
 /// start the check leaves it under the lock alone and says so once. Below the result cache too, where
@@ -896,7 +897,7 @@ fn an_unusable_memory_gate_leaves_the_nix_check_under_the_heavy_lock() {
             assert!(passed, "{fault}, cached {cached}: {said}");
             assert_eq!(
                 fs::read_to_string(&ran).unwrap(),
-                "held 1\n",
+                "75 1\n",
                 "{fault}, cached {cached}: {said}"
             );
             assert_eq!(
@@ -908,11 +909,187 @@ fn an_unusable_memory_gate_leaves_the_nix_check_under_the_heavy_lock() {
     }
 }
 
+/// The lock's holder waits in `cida admit` for memory that another caller has booked, and that caller, inside
+/// its admitted run, meets the held lock: it must go on without it, or neither ever ends.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_admitted_caller_does_not_wait_for_a_lock_whose_holder_waits_for_admission() {
+    // inside an admitted run the holder would not wait for the lock either: nothing here would be tested
+    if admitted_above() {
+        eprintln!("skipped: this test run is inside an admitted run (CIDA_ADMIT_HELD)");
+        return;
+    }
+    let world = HeavyWorld::new("echo ran >>\"$B/ran\"");
+    // One seat: a run outside takes it or waits for it (saying so), a run inside passes: one that has the variable
+    // or is below a process that has it (cida finds the seat of a parent when the environment was cleared).
+    crate::write_program(
+        &world.bin.join("cida"),
+        format!(
+            "#!/bin/sh\nB='{}'\nwhile [ \"$1\" != -- ]; do shift; done; shift\np=$$\nwhile [ \"$p\" -gt 1 ]; do\n  ! grep -qz '^CIDA_ADMIT_HELD=' /proc/$p/environ 2>/dev/null || exec \"$@\"\n  while read -r k v _; do [ \"$k\" != PPid: ] || break; done </proc/$p/status; p=$v\ndone\nn=0\nuntil mkdir \"$B/seat\" 2>/dev/null; do : >\"$B/waits\"; n=$((n+1)); [ $n -lt 2400 ] || exit 3; sleep 0.05; done\nCIDA_ADMIT_HELD=first \"$@\"; s=$?; rmdir \"$B/seat\"; exit $s\n",
+            world.base.display()
+        ),
+    );
+    let lock = world.base.join("slot-a.lock");
+    let seat = world.base.join("seat");
+    let limit = std::time::Duration::from_secs(40);
+    // a slot has a target of its own, as on a runner
+    let caller = |slot: &str| {
+        let mut command = world.ccid(&CHECK, &lock);
+        command
+            .env("CI_CACHE_ROOT", world.base.join(slot))
+            .env("CARGO_TARGET_DIR", world.base.join(slot));
+        command
+    };
+    // Two processes above the second caller, as `cida admit run` and what clears an environment: the outer one
+    // has the variable, the one between and the caller do not.
+    let (outer, middle) = (world.base.join("outer.sh"), world.base.join("middle.sh"));
+    fs::write(
+        &outer,
+        "m=$1; shift; (unset CIDA_ADMIT_HELD; exec sh \"$m\" \"$@\"); exit $?\n",
+    )
+    .unwrap();
+    fs::write(&middle, "\"$@\"; exit $?\n").unwrap();
+    let below = |ccid: std::process::Command| {
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg(&outer)
+            .arg(&middle)
+            .arg(ccid.get_program())
+            .args(ccid.get_args())
+            .current_dir(&world.root)
+            .env_clear()
+            .envs(ccid.get_envs().filter_map(|(k, v)| Some((k, v?))))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        command
+    };
+    for cleared in [false, true] {
+        for left in ["waits", "ran"] {
+            let _ = fs::remove_file(world.base.join(left));
+        }
+        // the second caller's booking
+        fs::create_dir(&seat).unwrap();
+        let holder = caller("one").spawn().unwrap();
+        let until = std::time::Instant::now() + limit;
+        while !world.base.join("waits").exists() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the holder never asked for admission"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let second_caller = caller("two");
+        let mut admitted = if cleared {
+            below(second_caller)
+        } else {
+            second_caller
+        }
+        .env("CIDA_ADMIT_HELD", "second")
+        .spawn()
+        .unwrap();
+        let until = std::time::Instant::now() + limit;
+        let ended = loop {
+            if admitted.try_wait().unwrap().is_some() {
+                break true;
+            }
+            if std::time::Instant::now() >= until {
+                admitted.kill().unwrap();
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        // the second run ends and frees its booking: the holder is admitted
+        fs::remove_dir(&seat).unwrap();
+        let second = admitted.wait_with_output().unwrap();
+        let first = holder.wait_with_output().unwrap();
+        assert!(
+            ended,
+            "cleared {cleared}: the admitted caller waits for the lock: {second:?}"
+        );
+        assert!(second.status.success(), "{second:?}");
+        assert!(first.status.success(), "{first:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&second.stderr)
+                .matches("runs without the lock")
+                .count(),
+            1,
+            "{second:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(world.base.join("ran")).unwrap(),
+            "ran\nran\n"
+        );
+    }
+}
+
+/// Whether this test process or one above it was started with `CIDA_ADMIT_HELD`.
+#[cfg(target_os = "linux")]
+fn admitted_above() -> bool {
+    let mut pid = std::process::id();
+    while pid > 1 {
+        let environ = fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+        if environ
+            .split(|b| *b == 0)
+            .any(|entry| entry.starts_with(b"CIDA_ADMIT_HELD="))
+        {
+            return true;
+        }
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        pid = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1)?.parse().ok())
+            .unwrap_or(0);
+    }
+    false
+}
+
+/// A step that holds the lock waits for the gate only for a part of its deadline: when `cida` gives up, the check
+/// still runs under the lock alone, within the same `CI_TIMEOUT`.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_wait_for_admission_that_runs_out_leaves_time_for_the_check_under_the_lock() {
+    let world = HeavyWorld::new(UNDER_LOCK);
+    // a `cida` with no memory to give: it waits the time it is given, then refuses without starting anything
+    crate::write_program(
+        &world.bin.join("cida"),
+        format!(
+            "#!/bin/sh\nwhile [ \"$1\" != -- ]; do [ \"$1\" != --wait-timeout-s ] || t=$2; shift; done\necho \"$t\" >'{}'\nsleep \"$t\"; exit 3\n",
+            world.base.join("asked").display()
+        ),
+    );
+    let output = world
+        .ccid(&CHECK, &world.base.join("slot-a.lock"))
+        .env("CI_TIMEOUT", "20")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let asked: u64 = fs::read_to_string(world.base.join("asked"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!((1..=10).contains(&asked), "half of what is left: {asked}");
+    assert_eq!(
+        fs::read_to_string(world.base.join("ran")).unwrap(),
+        "75 1\n"
+    );
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        said.contains("seconds for memory and was not admitted"),
+        "{said}"
+    );
+}
+
 /// Without a gate, two slot files let two checks run at once and no more: the third waits. A `ccid` of
 /// before the gate takes the same file the same way, which the lock held here stands for.
 #[test]
 #[cfg(target_os = "linux")]
 fn two_slot_locks_still_admit_two_checks_and_the_third_waits() {
+    // inside an admitted run no caller waits for a lock, whatever environment the test gives it
+    if admitted_above() {
+        eprintln!("skipped: this test run is inside an admitted run (CIDA_ADMIT_HELD)");
+        return;
+    }
     let world = HeavyWorld::new(
         "mkdir \"$CCID_HEAVY_LOCK.busy\" || echo overlap >>\"$B/bad\"; echo \"$CCID_HEAVY_LOCK\" >>\"$B/ran\"; sleep 1; rmdir \"$CCID_HEAVY_LOCK.busy\"",
     );
