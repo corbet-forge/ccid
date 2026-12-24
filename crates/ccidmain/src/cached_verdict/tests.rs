@@ -2258,7 +2258,6 @@ impl ProofRun {
         // The suite itself may run inside a `ccid check`, whose marker a traced run refuses.
         env.remove(OsStr::new("CCID_TARGET_LOCK_HELD"));
         env.insert("CI".into(), "true".into());
-        env.insert("VK_COUNTER".into(), counter.as_os_str().to_owned());
         // A runner has a `moon` on its PATH, and a whole-tree run would go through it: in a
         // fixture without a moon workspace that fails where the tests expect the plain run.
         let path = std::env::join_paths(
@@ -2381,7 +2380,11 @@ impl Drop for ProofRun {
 /// The check's script: it always reads `src/lib.rs`, then whatever else `reads` says.
 #[cfg(unix)]
 fn script(reads: &str) -> String {
-    format!("echo ran >> \"$VK_COUNTER\"\ncat src/lib.rs >/dev/null\n{reads}\n")
+    // The counter lies beside the stubs' directory, which is found through PATH: no variable may name it, because
+    // a check running plain in its moon task's environment does not get one that points into a job's directory.
+    format!(
+        "echo ran >> \"$(dirname \"$(command -v ccid)\")/../counter\"\ncat src/lib.rs >/dev/null\n{reads}\n"
+    )
 }
 
 #[cfg(unix)]
