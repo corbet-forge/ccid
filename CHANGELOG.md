@@ -2,9 +2,14 @@
 
 ## Unreleased
 
-## 0.1.3 — 2026-12-23
+## 0.1.3 — 2026-12-25
 
 - A `nix` check takes the heavy-eval lock as before and then starts through `cida admit run`, its inventory evaluation and its flake check as one program under one admission; a command it starts under the lock has `HEAVY_LOCK_HELD`. Where the gate does not start the command, it runs under the lock alone and says so; where a gate is declared, cannot be used and no lock is declared, nothing runs.
+- The released program no longer holds the paths of the machine it was built on, and the same commit gives the same file on any machine.
+- `float` asks the branch heads first and runs Cargo only for what moved; where nothing moved, it copies nothing and takes no Cargo lock. A committed lock that no longer fits its manifests (a dependency added and not locked) is no longer repaired silently while no head has moved: a `--locked` build then fails until the lock is updated.
+- A newer moon no longer switches the reuse of results off: `cmnp` asks moon whether it keeps the contract instead of listing versions. A CI job says once, as a warning, why a cacheable check runs uncached.
+- An output that `nix flake check` does not build is no longer reported as a skipped test.
+- ccid's own tests refuse a `channel.json` that lists more `previous` releases than ccid reads, and name the ones it would ignore.
 - Copies that are written to afterwards (declared outputs and receipts moved into the checkout, the copy a check runs in, the TypeScript state, Tor evidence, `retained get --into`) are no longer made by the kernel: the bytes go into a new file that is then renamed over the destination. On ZFS a copy that shared its blocks and was written again could fail with an input/output error. Those copies take the space of their content.
 - A new check kind `ccmp`: a release build ships cargo binaries built by the `ccmp` library, one row of its target table per platform. It runs only inside a release build; a repository that declares none renders as before (see `docs/release.md`).
 
