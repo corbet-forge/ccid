@@ -362,16 +362,22 @@ pub(crate) fn events(text: &str) -> Vec<Event> {
         }
         // The first path argument, relative to the decorated descriptor before it, else to the
         // current directory.
-        let Some(position) = arguments
-            .iter()
-            .position(|argument| argument.starts_with('"'))
-        else {
+        let mut texts = (0..arguments.len()).filter(|at| arguments[*at].starts_with('"'));
+        // A new link's first text is what it says, not a path anybody looked up.
+        let position = match name {
+            "symlink" | "symlinkat" => texts.nth(1),
+            _ => texts.next(),
+        };
+        let Some(position) = position else {
             continue;
         };
         let Some(raw) = string_argument(arguments[position]) else {
             continue;
         };
-        let previous = position.checked_sub(1).map(|before| arguments[before]);
+        let previous = position
+            .checked_sub(1)
+            .map(|before| arguments[before])
+            .filter(|before| !before.starts_with('"'));
         let decorated = previous.and_then(decoration);
         // Relative to a descriptor that is no file (a pipe, a socket): not a path in the tree.
         if decorated.is_none() && previous.is_some_and(|before| before.contains('<')) {

@@ -332,6 +332,37 @@ fn truncated_failed_and_unfinished_lines_are_handled() {
     );
 }
 
+/// Lock files are made that way, with the host's name in the text (`host-pid-time`), and a measured list is
+/// committed.
+#[test]
+fn the_text_of_a_new_link_is_no_path() {
+    let parsed = events(&format!(
+        "chdir(\"{REPO}/docs\") = 0\n\
+         symlink(\"host-1</a>\", \"one.lock\") = 0\n\
+         symlink(\"host-2\", \"{REPO}/two.lock\") = -1 EEXIST (File exists)\n\
+         symlinkat(\"host-3\", 5<{REPO}/src>, \"../three.lock\") = 0\n\
+         symlinkat(\"host-4\", AT_FDCWD<{REPO}/docs>, \"four.lock\") = 0\n"
+    ));
+    let paths: Vec<String> = parsed
+        .iter()
+        .filter_map(|event| match event {
+            Event::Path(path, _) => Some(path.display().to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "docs",
+            "docs/one.lock",
+            "two.lock",
+            "three.lock",
+            "docs/four.lock"
+        ]
+        .map(|path| format!("{REPO}/{path}"))
+    );
+}
+
 #[test]
 fn a_file_of_gits_own_that_may_hold_tracked_content_is_told_from_the_others() {
     let common = PathBuf::from("/work/repo/.git");
