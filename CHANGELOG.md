@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `float` no longer re-chooses the edges of foreign packages whose version does not change: it replaces only the commit behind `#` of a moved source in the copied lock and lets Cargo judge that lock (`cargo update --workspace --locked`); only a refusal falls back to the former `cargo update -p`, after which the committed edges of unchanged registry packages are put back and judged again.
+
 ## 0.1.3 — 2026-12-25
 
 - A `nix` check takes the heavy-eval lock as before and then starts through `cida admit run`, its inventory evaluation and its flake check as one program under one admission; a command it starts under the lock has `HEAVY_LOCK_HELD`. Where the gate does not start the command, it runs under the lock alone and says so; where a gate is declared, cannot be used and no lock is declared, nothing runs. A declaration of the gate that cannot be read is such a gate. A caller inside an admitted run (`CIDA_ADMIT_HELD`, its own or that of a process above it, naming a booking that still lives) never waits for the lock: it takes a free one and otherwise runs without, says so and claims no lock. A step that holds the lock waits for the gate at most half of the time it has left (never more than 2700 s) and then runs under the lock alone.

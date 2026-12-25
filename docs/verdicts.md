@@ -442,12 +442,20 @@ more: a check that rewrites its own lock is exactly what makes both caches skip.
   error. The `float-resolve` event and `ccid float` name `heads_asked` and `heads_moved`. A
   committed lock that no longer fits its manifests is repaired only when a head has moved.
 - **Resolution in a copy.** The checkout's content (the files a stable source copies) is copied
-  into a fresh resolution stage under ccid's scratch, and there, per lock directory, Cargo runs
-  exactly `cargo update -p <git+url?branch=…#name@version>` for the packages whose head moved,
-  with the lock's own URL spelling: never a bare `cargo update`, never `-p` of a third-party package. A
-  third-party entry that differs afterwards was forced by a moved first-party crate's own
-  requirements; the `float-resolve` event lists every one (`third_party`). Cargo comes from
-  `PATH`, the network and any `url.*.insteadOf` routing from the environment, as before.
+  into a fresh resolution stage under ccid's scratch. There, per lock directory, ccid first
+  replaces only the commit behind `#` of every moved source (in `source` lines and in dependency
+  lists) and lets Cargo judge that lock unchanged with `cargo update --workspace --locked`: it
+  refuses any lock that would need a change (a moved package whose version field or dependency
+  list changed included), and downloads only index entries — `cargo metadata --locked` was
+  measured to additionally download every crate file. Only that refusal falls back to exactly
+  `cargo update -p <git+url?branch=…#name@version>` for the packages whose head moved, with the
+  lock's own URL spelling: never a bare `cargo update`, never `-p` of a third-party package.
+  After the fallback, the committed dependency list of every registry package whose name,
+  version, source and checksum are unchanged in both locks is put back and Cargo judges again;
+  if it refuses, Cargo's own result stands. Any other error (network, missing git access) stays
+  an error, never a silent fallback. A third-party entry that differs at the end is listed by
+  the `float-resolve` event (`third_party`). Cargo comes from `PATH`, the network and any
+  `url.*.insteadOf` routing from the environment, as before.
 - **The resolution** is the resolved bytes of every lock, the commit of every git package they
   pin (`<lock path>:<package>:<url>`), and a digest: sha256 of the canonical JSON
   `{"commits": …, "locks": {<path>: <sha256 of the bytes>}}`. It covers the lock bytes, not only
