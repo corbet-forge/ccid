@@ -1059,6 +1059,7 @@ pub fn tracked_digest(root: &Path) -> Result<Option<String>> {
             continue;
         };
         if state.contains(" 160000 ") {
+            changed.remove(path);
             submodules.push(path);
         } else if !state.starts_with('H') {
             // Git was told not to look at this file, so it does not report a change.
@@ -2075,6 +2076,11 @@ mod tests {
             &["commit", "--quiet", "--allow-empty", "-m", "2"],
         );
         is_new("the submodule stands on another commit");
+        git_in(
+            &source.join("dep"),
+            &["commit", "--quiet", "--allow-empty", "-m", "3"],
+        );
+        is_new("and on another one");
         git_in(&source, &["add", "dep"]);
         is_new("the index names that commit");
         fs::remove_dir_all(source.join("dep")).unwrap();
