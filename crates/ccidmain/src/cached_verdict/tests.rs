@@ -1493,7 +1493,6 @@ fn a_root_listing_check_skips_listed_only_changes_and_reruns_for_a_stated_file()
 
     // Content below a top-level entry the check only saw by name: the same key, a hit.
     fs::write(root.join("docs/guide.md"), "# guide, revised\n").unwrap();
-    fs::write(root.join("docs/new.md"), "# new\n").unwrap();
     commit_all(root, "docs only");
     let docs = prepared_for(root, &env, &listing);
     assert_eq!(docs.key, first.key, "listed-only content is not an input");
@@ -1541,9 +1540,8 @@ fn a_commit_outside_the_read_set_reuses_the_verdict_and_one_inside_reruns() {
     assert_eq!(whole_first.scope(), "tree");
     write_record(&directory, &record_for(&whole_first)).unwrap();
 
-    // A commit that touches only files the check does not read (a new page, a readme).
+    // A commit that touches only files the check does not read (a page, a readme).
     fs::write(root.join("docs/guide.md"), "# guide, revised\n").unwrap();
-    fs::write(root.join("docs/new.md"), "# new\n").unwrap();
     fs::write(root.join("README.md"), "# readme, revised\n").unwrap();
     commit_all(root, "docs only");
     let second = prepared_for(root, &env, &narrowed);
@@ -1757,17 +1755,19 @@ fn the_key_schema_and_a_golden_key_are_pinned() {
         layout: "6".repeat(64),
         commands: "7".repeat(64),
         root_listed: false,
+        names: "8".repeat(64),
         proof: crate::narrowing::PROOF.to_owned(),
     });
     assert_ne!(narrowed.key_hex().unwrap(), whole.key_hex().unwrap());
     let narrowed_bytes = String::from_utf8(narrowed.canonical_bytes().unwrap()).unwrap();
     assert!(narrowed_bytes.starts_with(&bytes[..bytes.len() - 1]));
     assert!(narrowed_bytes.ends_with(&format!(
-        ",\"read_set\":{{\"inputs\":\"{}\",\"layout\":\"{}\",\"commands\":\"{}\",\"proof\":\"{}\"}}}}",
+        ",\"read_set\":{{\"inputs\":\"{}\",\"layout\":\"{}\",\"commands\":\"{}\",\"proof\":\"{}\",\"names\":\"{}\"}}}}",
         "5".repeat(64),
         "6".repeat(64),
         "7".repeat(64),
         crate::narrowing::PROOF,
+        "8".repeat(64),
     )));
 }
 
@@ -2495,6 +2495,118 @@ fn a_missed_narrowed_check_is_proven_in_a_copy_and_only_then_skipped_for_unrelat
         run.runs() > 3,
         "the file the check reads moved: it must rerun"
     );
+}
+
+/// A check that reads the names git tracks (`git ls-files`) opens no file for them: its read-set
+/// says nothing about a new name.
+#[cfg(unix)]
+#[test]
+fn a_new_name_outside_the_read_set_reruns_the_check() {
+    let run = ProofRun::new("names");
+    let root = run.root();
+    let rule = "if git ls-files | grep -q '[.]orig$'; then echo forbidden; exit 1; fi";
+    fs::write(root.join(".ci/check.sh"), script(rule)).unwrap();
+    commit_all(root, "names that end in .orig are refused");
+    proof_run(root, &run.env).unwrap();
+    assert_eq!(run.runs(), 1);
+
+    // Content outside the read-set is still no reason to run.
+    fs::write(root.join("docs/guide.md"), "# guide, revised\n").unwrap();
+    commit_all(root, "docs only");
+    proof_run(root, &run.env).unwrap();
+    assert_eq!(run.runs(), 1);
+
+    // A refused name two folders deep: the check runs and fails.
+    fs::create_dir_all(root.join("docs/deep")).unwrap();
+    fs::write(root.join("docs/deep/page.md.orig"), "page\n").unwrap();
+    commit_all(root, "a left-over");
+    proof_run(root, &run.env).expect_err("the refused name must not be skipped");
+    // A good new name: it runs once more and passes.
+    let runs = run.runs();
+    git(root, &["mv", "docs/deep/page.md.orig", "docs/deep/page.md"]);
+    commit_all(root, "a page");
+    proof_run(root, &run.env).unwrap();
+    assert_eq!(run.runs(), runs + 1, "a new name is an input");
+}
+
+/// A check that opened an object or a pack may have read any tracked file: its measured set is the
+/// whole tree, which ends the staleness, so no later run is traced for it again.
+#[cfg(unix)]
+#[test]
+fn a_check_that_reads_objects_is_keyed_on_the_whole_tree() {
+    let run = ProofRun::new("objects-traced");
+    go_stale(&run);
+    run.tracer("ok", &["src/lib.rs", ".git/objects/pack/pack-1.pack"]);
+    touch_source(run.root(), 1);
+    proof_run(run.root(), &run.env).unwrap();
+    assert_eq!(run.traced(), 1);
+    assert_eq!(run.narrowed().scope(), "tree");
+    touch_source(run.root(), 2);
+    proof_run(run.root(), &run.env).unwrap();
+    assert_eq!(run.traced(), 1);
+}
+
+/// `git ls-files` in the proving copy names exactly the files of the commit, also those the ignore
+/// rules cover and those the copy leaves out.
+#[cfg(unix)]
+#[test]
+fn the_index_of_the_proving_copy_holds_the_names_of_the_commit() {
+    let fixture = narrow_fixture("proof-names");
+    let root = fixture.path();
+    let env = environment();
+    fs::write(root.join(".gitignore"), ".ccid/\ntarget/\n.moon/\n*.orig\n").unwrap();
+    fs::write(root.join("docs/kept.orig"), "tracked although ignored\n").unwrap();
+    fs::create_dir_all(root.join("docs/target")).unwrap();
+    fs::write(root.join("docs/target/kept.txt"), "tracked\n").unwrap();
+    git(
+        root,
+        &["add", "--force", "docs/kept.orig", "docs/target/kept.txt"],
+    );
+    let head = git_text(root, &["rev-parse", "HEAD"]);
+    git(
+        root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},docs/module"),
+        ],
+    );
+    fs::create_dir_all(root.join("docs/module")).unwrap();
+    git(root, &["add", ".gitignore"]);
+    git(root, &["commit", "--quiet", "-m", "names of every kind"]);
+    let copy = prepared_for(root, &env, &measured(root, &env))
+        .proving_copy()
+        .unwrap();
+    let names = |root: &Path| git_text(root, &["ls-files", "--format=%(objectmode) %(path)"]);
+    assert_eq!(names(copy.path()), names(root));
+}
+
+/// The key binds the names of the commit. A lock whose content differs leaves them alone; one that was
+/// added or removed without a commit does not, and gets no verdict.
+#[test]
+fn a_lock_added_or_removed_without_a_commit_gets_no_verdict() {
+    let fixture = fixture("lock-names");
+    let root = fixture.path();
+    let env = environment();
+    let head = commit(root, None, &env).unwrap();
+    let ask = || prepare(root, "verify", &check(), &env, &head, &[]);
+    let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    fs::write(root.join("Cargo.lock"), format!("{lock}\n")).unwrap();
+    assert!(ask().is_ok());
+    git(root, &["add", "Cargo.lock"]);
+    assert!(ask().is_ok());
+    git(root, &["checkout", "--quiet", "HEAD", "--", "Cargo.lock"]);
+
+    fs::create_dir_all(root.join("tools")).unwrap();
+    fs::write(root.join("tools/Cargo.lock"), &lock).unwrap();
+    git(root, &["add", "tools/Cargo.lock"]);
+    assert!(ask().is_err());
+    git(root, &["rm", "--quiet", "--cached", "tools/Cargo.lock"]);
+    fs::remove_file(root.join("tools/Cargo.lock")).unwrap();
+    assert!(ask().is_ok());
+    git(root, &["rm", "--quiet", "--cached", "Cargo.lock"]);
+    assert!(ask().is_err());
 }
 
 #[test]

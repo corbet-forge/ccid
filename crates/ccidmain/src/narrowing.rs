@@ -17,6 +17,10 @@
 //! * the tree's top-level entries are exactly those the measurement classified: an entry the
 //!   measurement never saw is an input outside the measured set, seen when the check runs.
 //!
+//! The names of all files are bound as well (path and mode, from the commit): `git ls-files` shows
+//! every tracked name and touches none of the files, so no read-set can hold them. A new name then
+//! misses, a changed content outside the read-set does not.
+//!
 //! A key that is narrowed by those conditions alone would trust a measurement made earlier, and a
 //! source change can make a check start reading a file the measurement never saw. So the key is
 //! only a *claim*, and the run that stores a verdict under it proves the claim on that run: the
@@ -93,6 +97,9 @@ pub struct ReadSetKey {
     /// root listings narrowed is byte for byte what it was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub root_listed: bool,
+    /// The digest of the path and mode of every file of the commit ([`names_digest`]): what a check
+    /// that reads git's index sees of the files outside its read-set.
+    pub names: String,
 }
 
 /// Structural rules of the two manifest fields, enforced when a check is selected. A stale
@@ -190,6 +197,21 @@ pub(crate) fn listing_digest<'a>(entries: impl IntoIterator<Item = (&'a str, &'a
         hash.update(name.as_bytes());
         hash.update([0]);
         hash.update(kind.as_bytes());
+        hash.update([0]);
+    }
+    format!("{:x}", hash.finalize())
+}
+
+/// The digest of the path and mode of every entry of a commit's tree, sorted by path: the list git's
+/// index holds for a clean checkout of it. `modes` runs parallel to `paths`.
+pub(crate) fn names_digest(paths: &[&str], modes: &[&str]) -> String {
+    let entries: BTreeMap<&str, &str> = paths.iter().copied().zip(modes.iter().copied()).collect();
+    let mut hash = Sha256::new();
+    hash.update(b"tracked-names-1\0");
+    for (path, mode) in entries {
+        hash.update(path.as_bytes());
+        hash.update([0]);
+        hash.update(mode.as_bytes());
         hash.update([0]);
     }
     format!("{:x}", hash.finalize())
@@ -538,6 +560,7 @@ pub(crate) fn decide(check: &Check, paths: &[&str], modes: &[&str]) -> Scope {
             commands,
             proof: PROOF.to_owned(),
             root_listed: measured.root_listed,
+            names: names_digest(paths, modes),
         },
         selected,
     }

@@ -295,6 +295,11 @@ impl Measured {
 }
 
 /// The manifest check as cmnp's executor owns it (the two declarations must serialize alike).
+///
+/// Except for `cache_inputs`, which never reaches it. Its own result cache would narrow by the list, and
+/// what it answers is stored under the whole-tree key: a list that is stale, refused, measured before the
+/// check was edited, or only guessed would replay the pass of a tree that differs in a file the list does
+/// not name. The verdict key is the one place that narrows, by a read-set the run has proven.
 pub fn executor_check(check: &Check) -> cmnp::executor::Check {
     cmnp::executor::Check {
         kind: check.kind.clone(),
@@ -319,7 +324,7 @@ pub fn executor_check(check: &Check) -> cmnp::executor::Check {
         cache_tools: check.cache_tools.clone(),
         cache_env: check.cache_env.clone(),
         cache_commit: check.cache_commit,
-        cache_inputs: check.cache_inputs.clone(),
+        cache_inputs: None,
         cache: check.cache,
         cache_pure: check.cache_pure,
     }

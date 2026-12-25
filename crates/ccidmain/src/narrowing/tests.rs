@@ -439,3 +439,36 @@ fn the_listing_digest_knows_directories_in_any_order_and_never_equals_a_layout()
         listing_digest([("x", "100644")])
     );
 }
+
+/// A name anywhere or a mode is another key, the order of the entries is not.
+#[test]
+fn the_names_of_all_files_are_bound() {
+    let names = |paths: &[&str], modes: &[&str]| {
+        let mut check = check();
+        check.cache_inputs_measured = Some(measured_for(&check, PATHS));
+        match super::decide(&check, paths, modes) {
+            Scope::ReadSet { key, .. } => key.names,
+            Scope::Tree { reason } => panic!("whole tree: {reason:?}"),
+        }
+    };
+    let plain = vec!["100644"; PATHS.len()];
+    let bound = names(PATHS, &plain);
+    let mut more = PATHS.to_vec();
+    more.push("docs/deep/page.md.orig");
+    assert_ne!(names(&more, &vec!["100644"; more.len()]), bound);
+    let mut executable = plain.clone();
+    executable[5] = "100755";
+    assert_ne!(names(PATHS, &executable), bound);
+    let reversed: Vec<&str> = PATHS.iter().rev().copied().collect();
+    assert_eq!(names_digest(&reversed, &plain), names_digest(PATHS, &plain));
+}
+
+/// The executor's result cache answers for the whole tree, so no list may narrow it, measured or not.
+#[test]
+fn the_executor_gets_no_list_of_inputs() {
+    let mut declared = check();
+    assert!(declared.cache_inputs.is_some());
+    assert_eq!(crate::cached::executor_check(&declared).cache_inputs, None);
+    declared.cache_inputs_measured = Some(measured_for(&declared, PATHS));
+    assert_eq!(crate::cached::executor_check(&declared).cache_inputs, None);
+}

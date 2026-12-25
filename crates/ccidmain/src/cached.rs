@@ -1034,6 +1034,7 @@ fn measure_whole_tree(
             observations,
             globs,
             root_listed,
+            whole_tree: _,
         }) => {
             let stored = slot
                 .record(
@@ -1115,7 +1116,10 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
 /// ccid build that checks the same things the same way reuses every existing verdict, so a release does not invalidate the
 /// whole result cache. Raise it ONLY when the semantics of a check change (what a check runs, or what counts as passing),
 /// so older verdicts can no longer answer for the new meaning.
-pub const VERDICT_EPOCH: u32 = 3;
+///
+/// 4: the names of all files belong to what a pass means, and a pass under the whole-tree key may be one that the
+/// executor replayed from a tree in which only the files of an old list were the same.
+pub const VERDICT_EPOCH: u32 = 4;
 
 /// What the result cache binds into every verdict key (cmnp's `tool_revision`, the caller's version of the semantics).
 pub(crate) fn verdict_epoch_label() -> String {

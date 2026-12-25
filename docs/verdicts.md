@@ -18,13 +18,14 @@ components, in this order:
 | `git_dependencies` | Every git-sourced package of every `Cargo.lock` (root and nested), keyed `<lock path>:<package>:<url>`, mapped to the commit the build resolves it to: the float's commit map when the run floated (see below), so it is the resolved commit, not the committed pin. |
 | `toolchain` | Stable role → SHA-256 of the tool's **semantic identity** (its release and target), never its installed bytes. See [Tool identity](#tool-identity). |
 | `profile` | SHA-256 of the shared build profile (`profiles/dev.toml`) compiled into the producing binary. |
-| `epoch` | `VERDICT_EPOCH`: what a verdict *means*. A release that checks the same things the same way keeps every verdict; only a semantic change raises it (`3`). |
+| `epoch` | `VERDICT_EPOCH`: what a verdict *means*. A release that checks the same things the same way keeps every verdict; only a semantic change raises it (`4`: a pass covers the names of all files, and no replay for an older tree). |
 | `check` | The selected check's name. |
 | `check_identity` | SHA-256 of the check declaration plus the **declared** environment: the values of `SEMANTIC_ENV` and the check's `cache_env`, with producer-local path entries normalised away (see [Declared environment](#declared-environment)). An absent variable and an empty one differ. The [runner markers](#on-a-runner-and-elsewhere) are always among them. No other ambient variable enters the key. |
-| `read_set` | Present **only** on a narrowed key (`{inputs, layout, commands}`, three SHA-256 digests); absent otherwise, so a whole-tree key has exactly the components above. See [Narrowed keys](#narrowed-keys). |
+| `read_set` | Present **only** on a narrowed key (`{inputs, layout, commands}`, three SHA-256 digests, and `names`, see [the names of all files](#the-names-of-all-files)); absent otherwise, so a whole-tree key has exactly the components above. See [Narrowed keys](#narrowed-keys). |
 
 No path, URL, commit id, run id, timestamp or host name is part of the key. Two producers on
-different hosts therefore compute the same key for the same content.
+different hosts therefore compute the same key for the same content. A check whose result depends on its own commit id
+(it prints it, or compares it) is therefore covered by no key: declare it as not cached (`cache = false`).
 
 ### Narrowed keys
 
@@ -48,7 +49,7 @@ this holds.
 
 The narrowed `tree` is the digest (same construction as the whole-tree digest) of the committed
 files that the `cache_inputs` globs select, matched by git's own pathspec matcher with `:(glob)`
-magic, the matcher `measure-inputs` verifies with and the moon result cache narrows with, **plus**
+magic, the matcher `measure-inputs` verifies with, **plus**
 files no narrow declaration may leave out: everything under `.ci/` (the commands' own scripts and
 the manifest) and the locks and ecosystem manifests of the check's kind, anywhere in the tree
 (`Cargo.toml`, `Cargo.lock`, `.cargo/**`, `rust-toolchain*`; for `commands` checks also the Go,
@@ -58,6 +59,29 @@ tool state are never inputs. The key still names the check's commands (`check_id
 toolchain, the profile and the dependencies exactly as before, and `read_set` records the digests
 of the inputs, layout and commands it was narrowed from (equal to the provenance, or the key would be whole-tree)
 and the `proof` that backs the key (`stripped-copy-1`).
+
+#### The names of all files
+
+`git ls-files` shows the name of every tracked file and touches none of them: it reads git's index. A check over file
+names therefore has a read-set that says nothing about a new file, and it passes in the proving copy, which holds every
+name. So a narrowed key also binds, in `read_set.names`, the digest of the **path and mode of every file of the commit**
+(from the commit's tree, sorted by path; never from the working folder's index). A file that is added, removed, renamed
+or gets another mode makes the check run once; a changed content outside the read-set does not.
+
+A list of names does not cover a check that opens git's objects or packs, which hold every file's content: such a check is
+[measured as the whole tree](measure-inputs.md#what-no-list-of-paths-covers). That holds for measurements made since the
+rule exists; an older one is not told apart.
+
+A verdict is stored only for a clean checkout, so the index a check reads there holds the commit's names. The one tracked
+change that is allowed, a `Cargo.lock` with other content, moves no name; one that was added, removed or renamed
+without a commit gets no verdict. The proving copy's index holds the same names, ignored and left-out files included.
+
+#### The executor's cache
+
+The whole-tree run goes through the executor, which has a result cache of its own. What it answers is stored under the
+whole-tree key, so it keys every file and never gets `cache_inputs`: by a list that is stale, refused, measured before
+the check was edited, or only guessed, it would answer with the pass of a tree that differs elsewhere. Only the verdict
+key narrows, and only by a read-set that is proven.
 
 #### The proof, on the run that stores the verdict
 
@@ -197,9 +221,8 @@ narrowing; keep it as it is. It declares `cache_inputs` (`.ci/**`, `src/**`) and
 the same `linux` class as everything else. Its history is the end-to-end proof of each branch of
 this section, one `canary:` commit per branch:
 
-* `cache_inputs` without a measured read-set: whole-tree verdict key, and the moon result cache
-  narrows by `cache_inputs`;
-* a file touched outside `cache_inputs`: the verdict key changes, the moon hash does not;
+* `cache_inputs` without a measured read-set: whole-tree verdict key;
+* a file touched outside `cache_inputs`: the verdict key and the moon hash change, the check runs;
 * the measured provenance plus a top-level entry the measurement never saw (`layout` differs):
   whole-tree key again;
 * that entry removed (`layout` equals the measured one): a new narrowed key;

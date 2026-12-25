@@ -50,7 +50,11 @@ openat(AT_FDCWD<{TARGET}/.ccid/source-v1/tests>, "../docs/guide.md", O_RDONLY) =
 #[test]
 fn only_the_marked_lineage_counts_and_the_stage_maps_back_to_the_checkout() {
     let traces = traces();
-    let (observations, stages) = check_observations(&traces, Path::new(REPO));
+    let Observed {
+        paths: observations,
+        stages,
+        ..
+    } = check_observations(&traces, Path::new(REPO));
     assert_eq!(
         stages,
         BTreeSet::from([PathBuf::from(format!("{TARGET}/.ccid/source-v1"))])
@@ -94,7 +98,11 @@ fn the_cwd_of_a_child_comes_from_its_parent_at_the_clone() {
     // pid 12 above: the inherited cwd places stat("notes.txt") at the stage root, so it is the
     // top-level name notes.txt (and possibly a directory of that name).
     let traces = traces();
-    let (observations, stages) = check_observations(&traces, Path::new(REPO));
+    let Observed {
+        paths: observations,
+        stages,
+        ..
+    } = check_observations(&traces, Path::new(REPO));
     let mut roots = vec![PathBuf::from(REPO)];
     roots.extend(stages);
     let found: Vec<_> = observations
@@ -322,4 +330,56 @@ fn truncated_failed_and_unfinished_lines_are_handled() {
             (format!("{REPO}/locked"), Seen::Present),
         ]
     );
+}
+
+#[test]
+fn a_process_of_the_check_that_sets_up_an_io_uring_is_noted() {
+    let ring = "io_uring_setup(64, {flags=0}) = 5<anon_inode:[io_uring]>\n";
+    assert_eq!(events(ring), [Event::Ring]);
+    let observed = |pid: u32| {
+        let mut traces = traces();
+        traces.get_mut(&pid).unwrap().push(Event::Ring);
+        check_observations(&traces, Path::new("/")).ring
+    };
+    assert!(observed(12), "a process of the check");
+    assert!(!observed(10), "ccid itself, outside the check");
+}
+
+#[test]
+fn a_file_of_gits_own_that_may_hold_tracked_content_is_told_from_the_others() {
+    let common = PathBuf::from("/work/repo/.git");
+    let worktree = common.join("worktrees/lane");
+    let directories = [common.clone(), worktree.clone()];
+    let read = |path: PathBuf, seen: Seen| reads_content(&[(path, seen)], &directories);
+    for (path, content) in [
+        ("", false),
+        ("objects/pack", false),
+        ("objects/ab", false),
+        ("HEAD", false),
+        ("info/exclude", false),
+        ("index", false),
+        ("sharedindex.0f", false),
+        ("packed-refs", false),
+        ("refs/heads/main", false),
+        ("shallow", false),
+        ("objects/info/alternates", false),
+        ("objects/ab/0123456789abcdef0123456789abcdef012345", true),
+        ("objects/pack/pack-1.idx", true),
+        ("objects/info/commit-graph", true),
+        ("modules/dep/index", true),
+        ("logs/HEAD", true),
+        ("unknown", true),
+    ] {
+        assert_eq!(read(common.join(path), Seen::Opened), content, "{path}");
+        // Looked at, or not there: nothing was read.
+        assert!(!read(common.join(path), Seen::Present), "{path}");
+        assert!(!read(common.join(path), Seen::Absent), "{path}");
+    }
+    // A worktree keeps its own index inside the common directory.
+    assert!(!read(worktree.join("index"), Seen::Opened));
+    // Another repository's objects (a dependency's) are not this one's.
+    assert!(!read(
+        PathBuf::from("/tmp/made/.git/objects/pack/pack-1.pack"),
+        Seen::Opened
+    ));
 }

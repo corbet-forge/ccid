@@ -176,3 +176,14 @@ fn measure_inputs_refuses_a_failing_check() {
     assert_eq!(code, Some(1), "{text}");
     assert_eq!(line["measured"], false, "{text}");
 }
+
+/// Git's objects hold the content of every tracked file: no list of paths covers a check that opens one.
+#[test]
+#[ignore]
+fn measure_inputs_narrows_nothing_for_a_check_that_reads_objects() {
+    let temp = fixture("git show HEAD:docs/guide.md >/dev/null");
+    let (code, line, text) = measure(&temp);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(line["narrowed"], false, "{text}");
+    assert_eq!(line["cache_inputs"], serde_json::Value::Null, "{text}");
+}

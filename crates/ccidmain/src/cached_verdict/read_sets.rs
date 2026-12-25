@@ -483,7 +483,7 @@ impl Slot {
             "event": "read-set-measure",
             "check": self.check,
             "status": "whole-tree",
-            "reason": "the measured read-set is empty: nothing narrows",
+            "reason": "the measured read-set is the whole tree: nothing narrows",
             "observations": record.observations,
             "commit": record.commit,
             "cleared": true,

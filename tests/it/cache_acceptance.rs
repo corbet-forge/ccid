@@ -210,3 +210,90 @@ fn unchanged_docs_and_concurrent_jobs() {
         fs::write(path, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
     }
 }
+
+/// No whole-tree run is answered by the executor's result cache when any tracked file differs, whatever
+/// list the check declares: none, a guessed one, or one measured before the check was edited. Each file
+/// in turn is made one the check refuses; a replay of the earlier pass would hide it.
+#[test]
+#[ignore = "Run explicitly with CCID_TEST_MOON naming a preinstalled moon"]
+fn the_executors_cache_answers_only_for_the_whole_tree() {
+    let moon = PathBuf::from(std::env::var_os("CCID_TEST_MOON").expect("preinstalled moon"));
+    let digest = "a".repeat(64);
+    let guessed = "cache_inputs = ['src/**', '.ci/**']\n";
+    let measured = format!(
+        "{guessed}cache_inputs_measured = {{ tool = '{}', commands = '{digest}', inputs = '{digest}', layout = '{digest}', date = '2026-12-25' }}\n",
+        "b".repeat(40)
+    );
+    let files = ["README.md", ".hidden", "docs/deep/guide.md", "kept.orig"];
+    for (name, list) in [("none", ""), ("guessed", guessed), ("measured", &measured)] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let store = temp.path().join("results");
+        for directory in [
+            &repo.join(".ci"),
+            &repo.join("src"),
+            &repo.join("docs/deep"),
+            &store,
+        ] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        fs::write(
+            repo.join(".ci/ccid.toml"),
+            format!(
+                "schema = 1\nproject = 'lists'\n[checks.verify]\nkind = 'commands'\n\
+                 commands = [['sh', '-c', '! grep -q refused {}']]\ncache_tools = [['git', '--version']]\n{list}",
+                files.join(" ")
+            ),
+        )
+        .unwrap();
+        // One of the files is tracked although the ignore rules cover it.
+        fs::write(repo.join(".gitignore"), ".ccid/\n.moon/\ntarget/\n*.orig\n").unwrap();
+        fs::write(repo.join("src/a"), "a\n").unwrap();
+        git(&repo, &["init", "--quiet"]);
+        for file in files {
+            fs::write(repo.join(file), "fine\n").unwrap();
+        }
+        let path = std::env::join_paths(
+            [
+                Path::new(env!("CARGO_BIN_EXE_ccid")).parent().unwrap(),
+                moon.parent().unwrap(),
+            ]
+            .into_iter()
+            .map(Path::to_path_buf)
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let run = |message: &str| {
+            git(
+                &repo,
+                &["add", "-A", "--force", "--", "src", ".ci", ".gitignore"],
+            );
+            git(&repo, &[&["add", "--force", "--"][..], &files].concat());
+            git(
+                &repo,
+                &["commit", "--quiet", "--allow-empty", "-m", message],
+            );
+            Command::new(env!("CARGO_BIN_EXE_ccid"))
+                .args(["cached", "--check", "verify"])
+                .current_dir(&repo)
+                .env("PATH", &path)
+                .env("CCID_RESULT_CACHE", &store)
+                .env("CI_REPOSITORY_URL", "https://example.invalid/checks/lists")
+                .env_remove("CCID_TARGET_LOCK_HELD")
+                .env_remove("CCID_CHANNEL_FILE")
+                .output()
+                .unwrap()
+        };
+        let good = run("fine");
+        assert!(good.status.success(), "{name}: {good:?}");
+        for file in files {
+            fs::write(repo.join(file), "refused\n").unwrap();
+            let bad = run(file);
+            assert!(
+                !bad.status.success(),
+                "{name}, {file}: an old pass was replayed: {bad:?}"
+            );
+            fs::write(repo.join(file), "fine\n").unwrap();
+        }
+    }
+}

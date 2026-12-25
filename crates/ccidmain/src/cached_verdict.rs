@@ -135,6 +135,7 @@ impl KeyComponents {
             if !is_hex(&read_set.inputs, 64)
                 || !is_hex(&read_set.layout, 64)
                 || !is_hex(&read_set.commands, 64)
+                || !is_hex(&read_set.names, 64)
             {
                 return Err(failure("Verdict key read set must be sha256 digests"));
             }
@@ -494,10 +495,13 @@ impl Prepared {
         let chosen: BTreeSet<usize> = selected.iter().copied().collect();
         let directory = tempfile::Builder::new().prefix("ccid-proof-").tempdir()?;
         let (mut files, mut placeholders) = (0u64, 0u64);
+        // Entries the copy leaves out or cannot hold as a file, still named by its index.
+        let mut absent: Vec<&TreeEntry> = Vec::new();
         for (index, entry) in self.tree_entries.iter().enumerate() {
             let generated = entry.path.split('/').any(|part| GENERATED.contains(&part))
                 || entry.path == "moon.yml";
             if generated {
+                absent.push(entry);
                 continue;
             }
             let source = self.root.join(&entry.path);
@@ -507,6 +511,7 @@ impl Prepared {
             }
             if entry.submodule.is_some() {
                 fs::create_dir_all(&destination)?;
+                absent.push(entry);
                 continue;
             }
             let meta = fs::symlink_metadata(&source).map_err(|error| {
@@ -553,7 +558,27 @@ impl Prepared {
             Ok(String::from_utf8(output.stdout)?.trim().to_owned())
         };
         repository(&["init", "--quiet"])?;
-        repository(&["add", "-A"])?;
+        // The index holds the commit's names exactly: a tracked file that is also ignored, a
+        // submodule and an entry the copy leaves out are names `git ls-files` shows in the checkout.
+        repository(&["add", "-A", "--force"])?;
+        for entry in absent {
+            let object = match &entry.submodule {
+                Some(commit) => commit.clone(),
+                None => {
+                    fs::write(
+                        directory.path().join(".git/ccid-placeholder"),
+                        crate::narrowing::PLACEHOLDER,
+                    )?;
+                    repository(&["hash-object", "-w", ".git/ccid-placeholder"])?
+                }
+            };
+            repository(&[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("{},{object},{}", entry.mode, entry.path),
+            ])?;
+        }
         repository(&["commit", "--quiet", "--allow-empty", "-m", "proving copy"])?;
         let commit = repository(&["rev-parse", "HEAD"])?;
         Ok(ProvingCopy {
@@ -1565,7 +1590,12 @@ fn applicable(root: &Path, outputs: &[String]) -> Result<()> {
     let modified = git_raw(root, &["status", "--porcelain", "--untracked-files=no"])?;
     for line in modified.lines() {
         let path = line.get(3..).unwrap_or("").trim();
-        if path.rsplit('/').next() != Some("Cargo.lock") {
+        // Only its content may differ: a lock that was added, removed or renamed makes the names in
+        // the index others than the commit's, which is what a key binds.
+        let content_only = line
+            .get(..2)
+            .is_some_and(|state| state.bytes().all(|state| matches!(state, b' ' | b'M')));
+        if !content_only || path.rsplit('/').next() != Some("Cargo.lock") {
             return Err(failure(format!(
                 "Verdict key refuses a working tree modified outside Cargo.lock: {path}"
             )));

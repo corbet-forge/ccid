@@ -64,9 +64,22 @@ Measure on a clean checkout of the commit (the layout is the committed tree's). 
 adds every lock and ecosystem manifest, and everything under `.ci/`, to a narrowed declaration on
 its own.
 
+## What no list of paths covers
+
+Two kinds of check are measured as the whole tree, and nothing narrows:
+
+- **A check that opens an object or a pack of git's, or a file of git's own that this rule does not know.** `git show`,
+  `git describe` and `cargo package` do. Such a check may have read any tracked file. What opening a repository reads
+  (`HEAD`, `config`, `info/exclude`), the index (`git ls-files`; cargo, for a package with a build script) and the
+  references do not count: [the names of all files](verdicts.md#the-names-of-all-files) are in every narrowed key, and the
+  commit id a reference holds is in no key at all. A pack that was only stat'ed was not read; cargo looks at the packs
+  that way when it takes the index. The directories asked about are the checkout's, a worktree's own and common one, and
+  the staged copy's.
+- **A check that sets up an `io_uring`.** The files it opens there make no system call, so the trace does not show them.
+
 ## Limits
 
-- `cache_inputs` narrows the moon result cache. The shared verdict store keys the measured
+- `cache_inputs` alone narrows nothing. The shared verdict store keys the measured
   read-set only for a check that also carries `cache_inputs_measured` and whose provenance still
   holds (see [narrowed keys](verdicts.md#narrowed-keys)); any other check keys the whole tree.
 - The measurement holds for the tree it was taken on, and a verdict never inherits it: the run

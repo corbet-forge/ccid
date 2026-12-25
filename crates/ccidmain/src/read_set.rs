@@ -56,8 +56,10 @@ const TOOL_STATE: [&str; 3] = [".git", ".ccid", ".moon"];
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Seen {
-    /// Opened, stat'ed, executed: it exists and was looked at.
+    /// Stat'ed, probed, read as a link: it exists and was looked at, its content was not.
     Present,
+    /// Opened, executed, or named by any other call that succeeded.
+    Opened,
     /// Looked for and not found.
     Absent,
     /// Changed into, or opened as a directory.
@@ -259,6 +261,14 @@ fn outcome(rest: &str) -> Option<bool> {
     Some(!(result.starts_with("-1 ENOENT") || result.starts_with("-1 ENOTDIR")))
 }
 
+/// The call failed for another reason than a missing file: the path exists, nothing of it was read.
+#[cfg(unix)]
+fn refused(rest: &str) -> bool {
+    rest.trim_start()
+        .strip_prefix('=')
+        .is_some_and(|result| result.trim_start().starts_with("-1 "))
+}
+
 /// The returned descriptor's decoration (`= 3</path>`).
 #[cfg(unix)]
 fn returned_path(rest: &str) -> Option<Vec<u8>> {
@@ -276,6 +286,8 @@ fn returned_path(rest: &str) -> Option<Vec<u8>> {
 pub(crate) enum Event {
     /// A child process was created.
     Clone(u32),
+    /// An `io_uring` was set up: what the process opens through it makes no system call.
+    Ring,
     /// A successful `execve`; `Some(stage)` when its environment carries the check marker.
     Exec(Option<PathBuf>),
     /// The current directory changed (relative: to the previous one).
@@ -300,6 +312,10 @@ pub(crate) fn events(text: &str) -> Vec<Event> {
         let Some((arguments, rest)) = arguments(line) else {
             continue;
         };
+        if name == "io_uring_setup" {
+            out.push(Event::Ring);
+            continue;
+        }
         let Some(succeeded) = outcome(rest) else {
             continue;
         };
@@ -385,8 +401,10 @@ pub(crate) fn events(text: &str) -> Vec<Event> {
             Seen::Absent
         } else if name == "chdir" || arguments.iter().any(|a| a.contains("O_DIRECTORY")) {
             Seen::Directory
-        } else {
+        } else if LOOKS.contains(&name) || refused(rest) {
             Seen::Present
+        } else {
+            Seen::Opened
         };
         if name == "chdir" && succeeded {
             out.push(Event::Path(path.clone(), seen));
@@ -399,7 +417,7 @@ pub(crate) fn events(text: &str) -> Vec<Event> {
                 let stage = arguments
                     .get(position + 2)
                     .and_then(|environment| marker_stage(environment));
-                out.push(Event::Path(path, Seen::Present));
+                out.push(Event::Path(path, Seen::Opened));
                 out.push(Event::Exec(stage));
             }
             continue;
@@ -408,7 +426,7 @@ pub(crate) fn events(text: &str) -> Vec<Event> {
         if let Some(resolved) = returned_path(rest) {
             out.push(Event::Path(
                 PathBuf::from(OsString::from_vec(resolved)),
-                Seen::Present,
+                seen,
             ));
         }
     }
@@ -426,13 +444,21 @@ fn marker_stage(environment: &str) -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_vec(value)).join(STAGE))
 }
 
+/// What the check's own processes did.
+#[cfg(unix)]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Observed {
+    pub paths: Vec<(PathBuf, Seen)>,
+    /// Where the check ran, when that is a staged copy.
+    pub stages: BTreeSet<PathBuf>,
+    /// One of them set up an `io_uring`: the trace may miss files it opened.
+    pub ring: bool,
+}
+
 /// The observations of the check's own processes, from per-process traces keyed by pid. The
 /// initial process starts in `start_cwd`, outside the check.
 #[cfg(unix)]
-pub(crate) fn check_observations(
-    traces: &BTreeMap<u32, Vec<Event>>,
-    start_cwd: &Path,
-) -> (Vec<(PathBuf, Seen)>, BTreeSet<PathBuf>) {
+pub(crate) fn check_observations(traces: &BTreeMap<u32, Vec<Event>>, start_cwd: &Path) -> Observed {
     let children: BTreeSet<u32> = traces
         .values()
         .flatten()
@@ -441,8 +467,7 @@ pub(crate) fn check_observations(
             _ => None,
         })
         .collect();
-    let mut observations = Vec::new();
-    let mut stages = BTreeSet::new();
+    let mut observed = Observed::default();
     // (pid, cwd, inside the check)
     let mut pending: Vec<(u32, PathBuf, bool)> = traces
         .keys()
@@ -460,22 +485,87 @@ pub(crate) fn check_observations(
         for event in events {
             match event {
                 Event::Clone(child) => pending.push((*child, cwd.clone(), inside)),
+                Event::Ring => observed.ring |= inside,
                 Event::Exec(stage) => {
                     if let Some(stage) = stage {
                         inside = true;
-                        stages.insert(stage.clone());
+                        observed.stages.insert(stage.clone());
                     }
                 }
                 Event::Cwd(directory) => cwd = join(&cwd, directory.as_os_str().as_bytes()),
                 Event::Path(path, seen) => {
                     if inside {
-                        observations.push((join(&cwd, path.as_os_str().as_bytes()), *seen));
+                        observed
+                            .paths
+                            .push((join(&cwd, path.as_os_str().as_bytes()), *seen));
                     }
                 }
             }
         }
     }
-    (observations, stages)
+    observed
+}
+
+/// The calls that look at a path without giving its content.
+#[cfg(unix)]
+const LOOKS: [&str; 11] = [
+    "stat",
+    "stat64",
+    "lstat",
+    "lstat64",
+    "newfstatat",
+    "statx",
+    "access",
+    "faccessat",
+    "faccessat2",
+    "readlink",
+    "readlinkat",
+];
+
+/// Whether `path`, relative to a git directory, is a file that may hold the content of any tracked file:
+/// an object, a pack, or a file this list does not know (a submodule's repository, a log). A reference is
+/// none: it holds the id of a commit, which no verdict key names.
+#[cfg(unix)]
+fn holds_content(path: &Path) -> bool {
+    let parts: Vec<String> = path
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let fan = |text: &str| text.len() == 2 && text.bytes().all(|b| b.is_ascii_hexdigit());
+    match parts.as_slice() {
+        // Directories opened without saying so, and what opening a repository reads.
+        []
+        | ["objects" | "refs" | "info" | "hooks" | "logs" | "modules" | "worktrees"]
+        | ["objects", "pack" | "info"]
+        | ["HEAD" | "config" | "config.worktree" | "description" | "commondir" | "gitdir"]
+        | ["info", "exclude" | "attributes" | "sparse-checkout" | "grafts"]
+        | ["hooks", _]
+        | ["objects", "info", "alternates"]
+        | ["index" | "index.lock" | "packed-refs" | "shallow"]
+        | ["refs", ..] => false,
+        ["objects", directory] => !fan(directory),
+        [shared] => !shared.starts_with("sharedindex."),
+        _ => true,
+    }
+}
+
+/// Whether a check opened a file of git's own that may hold any tracked content: no list of paths covers
+/// that, so its inputs are the whole tree. A pack that was only stat'ed was not read: cargo looks at the
+/// packs of a repository it takes nothing but the index from.
+#[cfg(unix)]
+pub(crate) fn reads_content(observations: &[(PathBuf, Seen)], directories: &[PathBuf]) -> bool {
+    observations
+        .iter()
+        .filter(|(_, seen)| *seen == Seen::Opened)
+        .any(|(path, _)| {
+            // The nearest one: a worktree's git directory lies inside the common one.
+            directories
+                .iter()
+                .filter_map(|directory| path.strip_prefix(directory).ok())
+                .min_by_key(|below| below.components().count())
+                .is_some_and(holds_content)
+        })
 }
 
 /// What a check's inputs generalise to.
@@ -612,11 +702,11 @@ pub(crate) use run::{trace_check, tracer_works, Trace, Traced, CACHES};
 
 #[cfg(unix)]
 mod run {
-    use super::{check_observations, events, generalise, MARKER};
+    use super::{check_observations, events, generalise, reads_content, MARKER};
     use crate::{failure, Environment, Result};
     use serde_json::json;
     use std::{
-        collections::BTreeMap,
+        collections::{BTreeMap, BTreeSet},
         ffi::OsStr,
         fs,
         path::{Path, PathBuf},
@@ -678,6 +768,8 @@ mod run {
             observations: usize,
             globs: Vec<String>,
             root_listed: bool,
+            /// Why no list of paths covers what it read, if so: `globs` is empty then.
+            whole_tree: Option<&'static str>,
         },
     }
 
@@ -690,7 +782,7 @@ mod run {
         }
         command.arg("-o").arg(prefix).args([
             "-e",
-            "trace=%file,getdents,getdents64,fchdir,clone,clone3,fork,vfork",
+            "trace=%file,getdents,getdents64,fchdir,clone,clone3,fork,vfork,io_uring_setup",
             "--",
         ]);
         command
@@ -769,19 +861,33 @@ mod run {
             let text = String::from_utf8_lossy(&fs::read(entry.path())?).into_owned();
             parsed.insert(pid, events(&text));
         }
-        let (observations, stages) = check_observations(&parsed, request.root);
-        if observations.is_empty() {
+        let observed = check_observations(&parsed, request.root);
+        if observed.paths.is_empty() {
             return Ok(Traced::Unmeasured(format!(
                 "no process of check {} was traced (no {MARKER} in any execve environment)",
                 request.check
             )));
         }
+        let Some(directories) = git_directories(request.root, &observed.stages) else {
+            return Ok(Traced::Unmeasured(
+                "git does not name the repository's directories".into(),
+            ));
+        };
+        let whole_tree = if reads_content(&observed.paths, &directories) {
+            Some("the check opens files of git's own that may hold any tracked content")
+        } else if observed.ring {
+            Some("the check sets up an io_uring, and what it opens there is in no trace")
+        } else {
+            None
+        };
         let mut roots = vec![request.root.to_path_buf()];
-        roots.extend(stages.iter().cloned());
-        let inputs = generalise(&observations, &roots, request.depth)?;
+        roots.extend(observed.stages.iter().cloned());
+        let inputs = generalise(&observed.paths, &roots, request.depth)?;
         let globs: Vec<String> = inputs
             .globs
             .into_iter()
+            // An empty list is the whole tree.
+            .filter(|_| whole_tree.is_none())
             .filter(|glob| {
                 !request
                     .outputs
@@ -790,10 +896,39 @@ mod run {
             })
             .collect();
         Ok(Traced::Measured {
-            observations: observations.len(),
+            observations: observed.paths.len(),
             globs,
             root_listed: inputs.root_listed,
+            whole_tree,
         })
+    }
+
+    /// The git directories a check run at `root` or in one of its `stages` may read, as named and as
+    /// resolved: a worktree's lie outside the checkout. `None` when git does not say.
+    fn git_directories(root: &Path, stages: &BTreeSet<PathBuf>) -> Option<Vec<PathBuf>> {
+        let asked = git(
+            root,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-dir",
+                "--git-common-dir",
+            ],
+        )
+        .ok()?;
+        let mut directories: BTreeSet<PathBuf> = String::from_utf8(asked)
+            .ok()?
+            .lines()
+            .map(PathBuf::from)
+            .collect();
+        directories.insert(root.join(".git"));
+        directories.extend(stages.iter().map(|stage| stage.join(".git")));
+        let resolved: Vec<PathBuf> = directories
+            .iter()
+            .filter_map(|directory| directory.canonicalize().ok())
+            .collect();
+        directories.extend(resolved);
+        Some(directories.into_iter().collect())
     }
 
     fn check_command(exe: &Path, repo: &Path, check: &str) -> Command {
@@ -912,7 +1047,7 @@ mod run {
             outputs: &outputs,
             scratch: scratch.path(),
         })?;
-        let (observations, globs, root_listed) = match traced {
+        let (observations, globs, root_listed, whole_tree) = match traced {
             Traced::Failed(status) => {
                 println!(
                     "{}",
@@ -925,7 +1060,8 @@ mod run {
                 observations,
                 globs,
                 root_listed,
-            } => (observations, globs, root_listed),
+                whole_tree,
+            } => (observations, globs, root_listed, whole_tree),
         };
         let mut verified = None;
         let mut copied = None;
@@ -964,7 +1100,10 @@ mod run {
             "stripped_files": copied,
             "verified": verified,
             "manifest": match &measured {
-                None => "nothing to narrow: keep the whole tree (no cache_inputs)".to_owned(),
+                None => format!(
+                    "{}: keep the whole tree (no cache_inputs)",
+                    whole_tree.unwrap_or("nothing to narrow")
+                ),
                 Some(measured) => format!(
                     "cache_inputs = {}\ncache_inputs_measured = {{ tool = {}, commands = {}, inputs = {}, layout = {}, date = {}{} }}",
                     serde_json::to_string(&globs)?,
