@@ -924,6 +924,20 @@ mod run {
             .collect();
         directories.insert(root.join(".git"));
         directories.extend(stages.iter().map(|stage| stage.join(".git")));
+        // Repositories whose objects this one borrows (`clone --shared`, `--reference`), theirs included.
+        let counted = String::from_utf8(git(root, &["count-objects", "-v"]).ok()?).ok()?;
+        for objects in counted
+            .lines()
+            .filter_map(|line| line.strip_prefix("alternate: "))
+        {
+            // Git quotes a name with unusual signs, which then names no folder.
+            directories.insert(
+                Path::new(objects)
+                    .parent()
+                    .filter(|path| path.is_absolute())?
+                    .to_path_buf(),
+            );
+        }
         let resolved: Vec<PathBuf> = directories
             .iter()
             .filter_map(|directory| directory.canonicalize().ok())

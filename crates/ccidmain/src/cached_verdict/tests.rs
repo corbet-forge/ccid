@@ -2178,7 +2178,7 @@ fn stub_ccid(directory: &Path) {
 
 /// A `strace` on PATH for the traced run. It is no tracer: it runs the check's script itself and
 /// writes the trace of what the test says the check read (`strace-reads`, one path per line;
-/// `LISTROOT` lists the repository root). `strace-mode` is `ok`, `broken` (the tracer cannot run
+/// `LISTROOT` lists the repository root, `RING` sets up an `io_uring`). `strace-mode` is `ok`, `broken` (the tracer cannot run
 /// here), or `red` (whatever runs under it fails). Every traced check run leaves a line in
 /// `strace-traced`, every call its arguments in
 /// `strace-log`. The probe (`... -- true`) succeeds in the `ok` mode and leaves no trace line.
@@ -2219,8 +2219,11 @@ root=$(pwd)
   while read -r name; do
     if [ "$name" = LISTROOT ]; then
       printf 'getdents64(3<%s>, 0x7f0000 /* 3 entries */, 32768) = 80\n' "$root"
+    elif [ "$name" = RING ]; then
+      printf 'io_uring_setup(64, {flags=0}) = 5<anon_inode:[io_uring]>\n'
     elif [ -n "$name" ]; then
-      printf 'openat(AT_FDCWD<%s>, "%s", O_RDONLY) = 3<%s/%s>\n' "$root" "$name" "$root" "$name"
+      case "$name" in /*) file=$name ;; *) file=$root/$name ;; esac
+      printf 'openat(AT_FDCWD<%s>, "%s", O_RDONLY) = 3<%s>\n' "$root" "$name" "$file"
     fi
   done < "$here/strace-reads"
 } > "$prefix.4242"
@@ -2582,6 +2585,115 @@ fn a_check_that_reads_objects_is_keyed_on_the_whole_tree() {
     touch_source(run.root(), 2);
     proof_run(run.root(), &run.env).unwrap();
     assert_eq!(run.traced(), 1);
+}
+
+/// What git's objects hold and what an `io_uring` reads is on no list, wherever the objects lie: in the
+/// common directory of a worktree, behind a link, in a staged copy, or in a repository they are borrowed from.
+#[cfg(unix)]
+#[test]
+fn a_trace_that_no_list_covers_is_the_whole_tree() {
+    use crate::read_set::{trace_check, Trace, Traced};
+    let run = ProofRun::new("uncovered");
+    let bin = run.scratch.path().join("bin");
+    let trace = |root: &Path, reads: &[&str]| {
+        run.tracer("ok", reads);
+        let scratch = tempfile::tempdir().unwrap();
+        trace_check(&Trace {
+            exe: &bin.join("ccid"),
+            root,
+            manifest: Path::new(".ci/ccid.toml"),
+            check: "verify",
+            environment: &run.env,
+            strace: &bin.join("strace"),
+            seccomp_bpf: true,
+            depth: 1,
+            outputs: &[],
+            scratch: scratch.path(),
+        })
+        .unwrap()
+    };
+    let narrows = |root: &Path, read: &str| match trace(root, &["src/lib.rs", read]) {
+        Traced::Measured {
+            globs, whole_tree, ..
+        } => {
+            assert_eq!(globs.is_empty(), whole_tree.is_some(), "{read}");
+            !globs.is_empty()
+        }
+        _ => panic!("{read}: not measured"),
+    };
+    let root = run.root().canonicalize().unwrap();
+    let pack = |folder: &Path| {
+        let pack = folder.join("objects/pack/pack-1.pack");
+        pack.to_str().unwrap().to_owned()
+    };
+    assert!(narrows(&root, ".git/index"));
+    assert!(!narrows(&root, &pack(&root.join(".git"))));
+    assert!(!narrows(&root, "RING"));
+    for call in run.tracer_calls() {
+        assert!(call.contains("io_uring_setup"), "{call}");
+    }
+    // The stage the tracer's stand-in names.
+    assert!(!narrows(
+        &root,
+        &pack(Path::new("/nonexistent/stage/.ccid/source-v1/.git"))
+    ));
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let elsewhere = elsewhere.path().canonicalize().unwrap();
+    let place = |name: &str| elsewhere.join(name);
+    let text = |path: &Path| path.to_str().unwrap().to_owned();
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            &text(&place("worktree")),
+        ],
+    );
+    assert!(!narrows(&place("worktree"), &pack(&root.join(".git"))));
+
+    git(
+        &root,
+        &[
+            "clone",
+            "--quiet",
+            "--shared",
+            &text(&root),
+            &text(&place("shared")),
+        ],
+    );
+    assert!(!narrows(&place("shared"), &pack(&root.join(".git"))));
+    // Borrowed through another repository.
+    git(
+        &root,
+        &[
+            "clone",
+            "--quiet",
+            "--shared",
+            &text(&place("shared")),
+            &text(&place("twice")),
+        ],
+    );
+    assert!(!narrows(&place("twice"), &pack(&root.join(".git"))));
+
+    fs::rename(place("shared/.git"), place("store")).unwrap();
+    std::os::unix::fs::symlink(place("store"), place("shared/.git")).unwrap();
+    assert!(!narrows(&place("shared"), &pack(&place("store"))));
+
+    // Git does not say where its files are: nothing is known of the reads.
+    fs::remove_file(place("shared/.git")).unwrap();
+    fs::write(
+        place("shared/.git"),
+        "gitdir: /nonexistent
+",
+    )
+    .unwrap();
+    assert!(matches!(
+        trace(&place("shared"), &["src/lib.rs"]),
+        Traced::Unmeasured(_)
+    ));
 }
 
 /// `git ls-files` in the proving copy names exactly the files of the commit, also those the ignore

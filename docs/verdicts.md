@@ -231,7 +231,7 @@ no run proved. Not staleness events, and so measured by a person as before: an e
 (its definition digest changes) and a new top-level entry (the layout changes).
 
 Why a copy and not a tracer: proving the read-set by tracing the run (`strace`, as
-`measure-inputs` does) sees every read, but it costs a tenth of the run's CPU and between
+`measure-inputs` does) sees the reads that make a system call, but it costs a tenth of the run's CPU and between
 one and a half and two times its wall clock, and it needs the compile caches switched off (a
 cache hit executes nothing to trace), which on a cold target multiplies the CPU several times.
 Building the copy is a few files and one `git commit`: tens of milliseconds, and the compile

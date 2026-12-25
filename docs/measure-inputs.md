@@ -73,8 +73,8 @@ Two kinds of check are measured as the whole tree, and nothing narrows:
   (`HEAD`, `config`, `info/exclude`), the index (`git ls-files`; cargo, for a package with a build script) and the
   references do not count: [the names of all files](verdicts.md#the-names-of-all-files) are in every narrowed key, and the
   commit id a reference holds is in no key at all. A pack that was only stat'ed was not read; cargo looks at the packs
-  that way when it takes the index. The directories asked about are the checkout's, a worktree's own and common one, and
-  the staged copy's.
+  that way when it takes the index. The directories asked about are the checkout's, a worktree's own and common one, the
+  staged copy's, and those of the repositories whose objects this one borrows (`clone --shared`).
 - **A check that sets up an `io_uring`.** The files it opens there make no system call, so the trace does not show them.
 
 ## Limits
