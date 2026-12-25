@@ -103,6 +103,7 @@ on that run, that the read-set suffices:
    never empty) and its original mode, so a check that reads one fails instead of passing on
    content it did not have. The run is forced past the moon result cache: a replayed result
    executes nothing and would prove nothing on this run.
+   The run gets the variables a cached run gets and no others, as the traced run does.
    The files outside the read-set are watched while it runs, see [what the run opened](#what-the-proving-run-opened).
 3. **Pass, and none of them was opened:** the read-set suffices for this tree. The declared outputs and the receipt are moved
    into the checkout, and the verdict is stored under the narrowed key with a `proof`

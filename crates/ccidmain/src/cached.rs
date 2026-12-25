@@ -1010,7 +1010,9 @@ fn prove_narrowed(
         "files": copy.files,
         "placeholders": copy.left_out.len(),
     }));
-    let mut proving = crate::proof_watch::relocated(environment, root, copy.path());
+    // What a cached run gets: no variable makes this pass that the key does not name.
+    let declared = cmnp::inputs::execution_environment(&executor_checks[&entry.check], environment);
+    let mut proving = crate::proof_watch::relocated(&declared, root, copy.path());
     // The copy is a repository of its own: a verified commit names its HEAD, not the commit judged.
     if proving.contains_key(std::ffi::OsStr::new("CI_COMMIT_SHA")) {
         proving.insert("CI_COMMIT_SHA".into(), copy.commit.clone().into());
@@ -1151,8 +1153,8 @@ fn measure_whole_tree(
         Err(error) => return Measure::Unavailable(format!("cannot locate ccid: {error}")),
     };
     // The traced run is the check as the executor would run it, minus the caches (a cache hit
-    // would hide the compiler's reads) and with the receipt the executor would declare.
-    let mut traced = environment.clone();
+    // would hide the compiler's reads), with the variables and the receipt the executor would give it.
+    let mut traced = cmnp::inputs::execution_environment(&executor_check(declared), environment);
     for name in CACHES {
         traced.remove(std::ffi::OsStr::new(name));
     }

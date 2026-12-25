@@ -2448,6 +2448,30 @@ fn a_check_that_passes_in_the_proving_copy_proves_its_read_set_and_one_that_fail
     );
 }
 
+/// A cached run gets the declared variables only, so its pass holds wherever they are the same. The proving
+/// run and the traced run leave a verdict too: a variable that only this machine has makes neither green.
+#[cfg(unix)]
+#[test]
+fn a_variable_that_is_not_declared_makes_no_run_green_that_leaves_a_verdict() {
+    let mut run = ProofRun::new("undeclared");
+    run.env.insert("CI_ONLY_HERE".into(), "1".into());
+    run.tracer("ok", &["src/lib.rs", "docs/guide.md"]);
+    let edit = |more: &str| {
+        fs::write(run.root().join(".ci/check.sh"), script(more)).unwrap();
+        commit_all(run.root(), "the check is edited");
+    };
+    let needs_it = "[ -n \"$CI_ONLY_HERE\" ]";
+    edit(needs_it);
+    assert!(proof_run(run.root(), &run.env).is_err(), "proving run");
+
+    edit("grep -q '^# guide' docs/guide.md");
+    proof_run(run.root(), &run.env).unwrap();
+    assert_eq!(run.traced(), 0);
+    edit(needs_it);
+    assert!(proof_run(run.root(), &run.env).is_err(), "traced run");
+    assert_eq!(run.traced(), 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_missed_narrowed_check_is_proven_in_a_copy_and_only_then_skipped_for_unrelated_commits() {
