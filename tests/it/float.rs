@@ -20,7 +20,6 @@ const DEP: &str = "https://forge.example/org/dep";
 const FOREIGN: &str = "https://forge.example/other/x";
 const DEP_SPEC: &str = "update -p git+https://forge.example/org/dep?branch=main#dep@0.1.0";
 const JUDGE: &str = "update --workspace --locked --color never";
-const OFFLINE_JUDGE: &str = "update --workspace --locked --offline --color never";
 
 fn git(directory: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -844,13 +843,57 @@ fn cached_twice_hits_and_a_new_dependency_commit_misses() {
 
 // ---------------------------------------------------------------------------
 // The edge case: a float must not re-choose the edges of foreign (registry)
-// packages whose version does not change. The fixture is fully offline: a
-// local registry built in the temporary directory and the first-party git
-// dependency as a bare repository reached through `url.*.insteadOf`; the
-// real Cargo runs behind the same argv-recording shim as above.
+// packages whose version does not change. Fully offline: a local registry in
+// the tempdir and the first-party git `dep` as a bare repo via insteadOf.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
 
-fn registry_index_path(reg: &Path, name: &str) -> PathBuf {
-    let relative = if name.len() == 1 {
+fn reg_crate(root: &Path, name: &str, version: &str, deps: &[(&str, &str)]) {
+    let dir = root.join("build").join(format!("{name}-{version}"));
+    fs::create_dir_all(dir.join("src")).unwrap();
+    let toml = deps
+        .iter()
+        .map(|(n, r)| format!("{n} = \"{r}\"\n"))
+        .collect::<String>();
+    let idx = deps.iter().map(|(n, r)| serde_json::json!({"name": n, "req": r, "features": [], "optional": false, "default_features": true, "target": null, "kind": "normal", "registry": null, "package": null, "explicit_name_in_toml": false})).collect::<Vec<_>>();
+    fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2021\"\n[workspace]\n[dependencies]\n{toml}")).unwrap();
+    fs::write(dir.join("src/lib.rs"), "pub fn v() {}\n").unwrap();
+    let reg = root.join("reg");
+    let cfg = [
+        "source.crates-io.replace-with=\"local\"".to_owned(),
+        format!("source.local.local-registry=\"{}\"", reg.display()),
+    ];
+    let out = Command::new(real_cargo())
+        .args([
+            "package",
+            "--offline",
+            "--allow-dirty",
+            "--no-verify",
+            "--config",
+            &cfg[0],
+            "--config",
+            &cfg[1],
+        ])
+        .current_dir(&dir)
+        .env("CARGO_HOME", root.join("ch-build"))
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{name} {version}: {}", text(&out));
+    let bytes = fs::read(
+        dir.join("target/package")
+            .join(format!("{name}-{version}.crate")),
+    )
+    .unwrap();
+    fs::copy(
+        dir.join("target/package")
+            .join(format!("{name}-{version}.crate")),
+        reg.join(format!("{name}-{version}.crate")),
+    )
+    .unwrap();
+    let rel = if name.len() == 1 {
         PathBuf::from("1").join(name)
     } else if name.len() == 2 {
         PathBuf::from("2").join(name)
@@ -859,99 +902,36 @@ fn registry_index_path(reg: &Path, name: &str) -> PathBuf {
     } else {
         PathBuf::from(&name[0..2]).join(&name[2..4]).join(name)
     };
-    reg.join("index").join(relative)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-/// One registry crate version, packaged and placed in the local registry.
-fn registry_crate(
-    world: &Path,
-    reg: &Path,
-    name: &str,
-    version: &str,
-    toml_deps: &str,
-    index_deps: &[(&str, &str)],
-) {
-    let dir = world.join("build").join(format!("{name}-{version}"));
-    let src = dir.join("src");
-    fs::create_dir_all(&src).unwrap();
+    let index = reg.join("index").join(rel);
+    fs::create_dir_all(index.parent().unwrap()).unwrap();
+    let entry = serde_json::json!({"name": name, "vers": version, "deps": idx, "cksum": sha256_hex(&bytes), "features": {}, "yanked": false, "links": null});
     fs::write(
-        dir.join("Cargo.toml"),
-        format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2021\"\n[workspace]\n{toml_deps}"),
+        &index,
+        format!(
+            "{}{}\n",
+            fs::read_to_string(&index).unwrap_or_default(),
+            entry
+        ),
     )
     .unwrap();
-    fs::write(
-        src.join("lib.rs"),
-        format!("pub fn v() -> &'static str {{ \"{version}\" }}\n"),
-    )
-    .unwrap();
-    let config1 = "source.crates-io.replace-with=\"local\"".to_owned();
-    let config2 = format!("source.local.local-registry=\"{}\"", reg.display());
-    let packaged = Command::new(real_cargo())
-        .args([
-            "package",
-            "--offline",
-            "--allow-dirty",
-            "--no-verify",
-            "--config",
-            &config1,
-            "--config",
-            &config2,
-        ])
-        .current_dir(&dir)
-        .env("CARGO_HOME", world.join("cargo-home-build"))
-        .env("CARGO_TARGET_DIR", dir.join("target"))
-        .output()
-        .unwrap();
-    assert!(
-        packaged.status.success(),
-        "{name} {version}: {}",
-        text(&packaged)
-    );
-    let artifact = dir
-        .join("target/package")
-        .join(format!("{name}-{version}.crate"));
-    let bytes = fs::read(&artifact).unwrap();
-    fs::copy(&artifact, reg.join(format!("{name}-{version}.crate"))).unwrap();
-    let deps: Vec<Value> = index_deps
-        .iter()
-        .map(|(dep_name, req)| {
-            serde_json::json!({
-                "name": dep_name, "req": req, "features": [], "optional": false,
-                "default_features": true, "target": null, "kind": "normal",
-                "registry": null, "package": null, "explicit_name_in_toml": false,
-            })
-        })
-        .collect();
-    let entry = serde_json::json!({
-        "name": name, "vers": version, "deps": deps, "cksum": sha256_hex(&bytes),
-        "features": {}, "yanked": false, "links": null,
-    });
-    let index_path = registry_index_path(reg, name);
-    fs::create_dir_all(index_path.parent().unwrap()).unwrap();
-    let mut lines: Vec<String> = fs::read_to_string(&index_path)
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
-        .filter(|line| {
-            serde_json::from_str::<Value>(line)
-                .map(|v| v["vers"].as_str() != Some(version))
-                .unwrap_or(true)
-        })
-        .collect();
-    lines.push(entry.to_string());
-    fs::write(&index_path, format!("{}\n", lines.join("\n"))).unwrap();
 }
-
-/// A consumer of first-party `dep` (git) and the registry packages below, whose
-/// committed lock is rewritten by hand to connect `foreign` to `shared 0.1.0` —
-/// not the edge cargo chooses on its own (`shared 0.2.0`, which both `foreign`'s
-/// range requirement and the consumer's own `shared = "0.2"` allow) — so a plain
-/// `cargo update -p` visibly moves it.
+fn rewrite_foreign_edge(lock: &str) -> String {
+    let (mut out, mut rest) = (String::with_capacity(lock.len()), lock);
+    while let Some(at) = rest.find("[[package]]") {
+        let (head, tail) = rest.split_at(at);
+        out.push_str(head);
+        let end = tail[1..].find("\n[[").map(|n| n + 1).unwrap_or(tail.len());
+        let (chunk, next) = tail.split_at(end);
+        out.push_str(&if chunk.contains("name = \"foreign\"") {
+            chunk.replace("\"shared 0.2.0\"", "\"shared 0.1.0\"")
+        } else {
+            chunk.to_owned()
+        });
+        rest = next;
+    }
+    out.push_str(rest);
+    out
+}
 struct EdgeWorld {
     temp: TempDir,
     channel: PathBuf,
@@ -959,75 +939,26 @@ struct EdgeWorld {
     dep_work: PathBuf,
     dep_base: String,
 }
-
 impl EdgeWorld {
     fn new() -> Self {
         let temp = TempDir::new().unwrap();
         let root = temp.path();
-        for dir in ["cargo-home", "tmp", "target", "shim"] {
-            fs::create_dir_all(root.join(dir)).unwrap();
+        for d in ["cargo-home", "tmp", "target", "shim", "reg"] {
+            fs::create_dir_all(root.join(d)).unwrap();
         }
-        fs::write(
-            root.join("channel.json"),
-            serde_json::json!({"fleet": {
-                "schema": 1,
-                "forge_hosts": ["forge.example"],
-                "first_party": ["https://forge.example/org/"],
-            }})
-            .to_string(),
-        )
-        .unwrap();
-        crate::write_program(
-            &root.join("shim/cargo"),
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FLOAT_TEST_CARGO_LOG\"\nexec \"$FLOAT_TEST_REAL_CARGO\" \"$@\"\n",
-        );
-        let reg = root.join("reg");
-        fs::create_dir_all(&reg).unwrap();
-        for version in ["0.1.0", "0.1.1", "0.2.0"] {
-            registry_crate(root, &reg, "shared", version, "", &[]);
+        fs::write(root.join("channel.json"), serde_json::json!({"fleet": {"schema": 1, "forge_hosts": ["forge.example"], "first_party": ["https://forge.example/org/"]}}).to_string()).unwrap();
+        crate::write_program(&root.join("shim/cargo"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FLOAT_TEST_CARGO_LOG\"\nexec \"$FLOAT_TEST_REAL_CARGO\" \"$@\"\n");
+        for v in ["0.1.0", "0.1.1", "0.2.0"] {
+            reg_crate(root, "shared", v, &[]);
         }
-        registry_crate(
-            root,
-            &reg,
-            "foreign",
-            "0.1.0",
-            "[dependencies]\nshared = \">=0.1.0, <0.3.0\"\n",
-            &[("shared", ">=0.1.0, <0.3.0")],
-        );
-        registry_crate(
-            root,
-            &reg,
-            "foreign",
-            "0.1.1",
-            "[dependencies]\nshared = \">=0.1.0, <0.3.0\"\n",
-            &[("shared", ">=0.1.0, <0.3.0")],
-        );
-        registry_crate(root, &reg, "extra", "0.1.0", "", &[]);
-        registry_crate(
-            root,
-            &reg,
-            "other",
-            "0.1.0",
-            "[dependencies]\nshared = \"=0.1.0\"\n",
-            &[("shared", "=0.1.0")],
-        );
+        reg_crate(root, "foreign", "0.1.0", &[("shared", ">=0.1.0, <0.3.0")]);
+        reg_crate(root, "extra", "0.1.0", &[]);
+        reg_crate(root, "other", "0.1.0", &[("shared", "=0.1.0")]);
         let dep_work = root.join("work/dep");
         fs::create_dir_all(dep_work.join("src")).unwrap();
-        fs::write(
-            dep_work.join("Cargo.toml"),
-            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n[dependencies]\nforeign = \"=0.1.0\"\n",
-        )
-        .unwrap();
-        fs::write(
-            dep_work.join("src/lib.rs"),
-            "pub fn marker() -> &'static str { \"1\" }\n",
-        )
-        .unwrap();
+        fs::write(dep_work.join("Cargo.toml"), "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n[dependencies]\nforeign = \"=0.1.0\"\n").unwrap();
+        fs::write(dep_work.join("src/lib.rs"), "pub fn marker() {}\n").unwrap();
         git(&dep_work, &["init", "-q", "-b", "main"]);
-        git(
-            &dep_work,
-            &["commit", "-q", "--allow-empty", "-m", "bootstrap"],
-        );
         git(&dep_work, &["add", "-A"]);
         git(&dep_work, &["commit", "-q", "-m", "one"]);
         let dep_base = git(&dep_work, &["rev-parse", "HEAD"]);
@@ -1042,68 +973,60 @@ impl EdgeWorld {
             &["push", "-q", bare.to_str().unwrap(), "HEAD:main"],
         );
         let consumer = root.join("consumer");
-        fs::create_dir_all(consumer.join("src")).unwrap();
-        fs::create_dir_all(consumer.join(".cargo")).unwrap();
-        fs::create_dir_all(consumer.join(".ci")).unwrap();
+        for d in ["src", ".cargo", ".ci"] {
+            fs::create_dir_all(consumer.join(d)).unwrap();
+        }
         fs::write(consumer.join("src/lib.rs"), "").unwrap();
-        fs::write(
-            consumer.join(".cargo/config.toml"),
-            format!("[source.crates-io]\nreplace-with = \"local\"\n[source.local]\nlocal-registry = \"{}\"\n", reg.display()),
-        )
-        .unwrap();
-        fs::write(
-            consumer.join(".ci/ccid.toml"),
-            "schema = 1\nproject = 'float-edge-fixture'\n\n[checks.show]\nkind = 'commands'\ncommands = [['true']]\n",
-        )
-        .unwrap();
-        fs::write(
-            consumer.join("Cargo.toml"),
-            format!("[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n[dependencies]\ndep = {{ git = \"{DEP}\", branch = \"main\" }}\nshared = \"0.2\"\nother = \"0.1\"\n"),
-        )
-        .unwrap();
+        fs::write(consumer.join(".cargo/config.toml"), format!("[source.crates-io]\nreplace-with = \"local\"\n[source.local]\nlocal-registry = \"{}\"\n", root.join("reg").display())).unwrap();
+        fs::write(consumer.join(".ci/ccid.toml"), "schema = 1\nproject = 'float-edge-fixture'\n\n[checks.show]\nkind = 'commands'\ncommands = [['true']]\n").unwrap();
+        fs::write(consumer.join("Cargo.toml"), format!("[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n[dependencies]\ndep = {{ git = \"{DEP}\", branch = \"main\" }}\nshared = \"0.2\"\nother = \"0.1\"\n")).unwrap();
         let channel = root.join("channel.json");
-        let world = Self {
+        let w = Self {
             temp,
             channel,
             consumer,
             dep_work,
             dep_base,
         };
-        let generate = Command::new(real_cargo())
+        let out = Command::new(real_cargo())
             .args(["generate-lockfile", "--quiet"])
-            .current_dir(&world.consumer)
-            .envs(world.environment())
+            .current_dir(&w.consumer)
+            .envs(w.environment())
             .output()
             .unwrap();
-        assert!(generate.status.success(), "{}", text(&generate));
-        // Hand-write the lock so `foreign` points at `shared 0.1.0`: cargo prefers
-        // 0.2.0, so this edge is one a plain update would move. The lock still
-        // resolves (both versions satisfy every requirement in the tree).
-        let generated = fs::read_to_string(world.consumer.join("Cargo.lock")).unwrap();
-        let hand_written = generated.replace("\"shared 0.2.0\",", "\"shared 0.1.0\",");
-        assert_ne!(
-            hand_written, generated,
-            "the fixture rewrites the foreign edge"
+        assert!(out.status.success(), "{}", text(&out));
+        // Only the `foreign` block changes; the lock stays valid (both shared
+        // versions satisfy every requirement; consumer keeps shared 0.2.0).
+        let generated = fs::read_to_string(w.consumer.join("Cargo.lock")).unwrap();
+        let hand = rewrite_foreign_edge(&generated);
+        assert_ne!(hand, generated);
+        assert!(dependencies_of(hand.as_bytes(), "consumer", "0.1.0")
+            .iter()
+            .any(|d| d == "shared 0.2.0"));
+        fs::write(w.consumer.join("Cargo.lock"), &hand).unwrap();
+        let judge = Command::new(real_cargo())
+            .args(["update", "--workspace", "--locked", "--color", "never"])
+            .current_dir(&w.consumer)
+            .envs(w.environment())
+            .output()
+            .unwrap();
+        assert!(
+            judge.status.success(),
+            "committed lock must be accepted by the judge: {}",
+            text(&judge)
         );
-        fs::write(world.consumer.join("Cargo.lock"), hand_written).unwrap();
-        git(&world.consumer, &["init", "-q"]);
-        commit_all(&world.consumer, "consumer");
-        world
+        assert_eq!(
+            fs::read_to_string(w.consumer.join("Cargo.lock")).unwrap(),
+            hand
+        );
+        git(&w.consumer, &["init", "-q"]);
+        commit_all(&w.consumer, "consumer");
+        w
     }
-
-    /// Move `dep` to a new head with the given package version and `[dependencies]` body.
-    fn move_dep(&self, version: &str, dependencies: &str) -> String {
+    fn move_dep(&self, version: &str, deps: &str) -> String {
         git(&self.dep_work, &["reset", "-q", "--hard", &self.dep_base]);
-        fs::write(
-            self.dep_work.join("Cargo.toml"),
-            format!("[package]\nname = \"dep\"\nversion = \"{version}\"\nedition = \"2021\"\n[workspace]\n[dependencies]\n{dependencies}"),
-        )
-        .unwrap();
-        fs::write(
-            self.dep_work.join("src/lib.rs"),
-            "pub fn marker() -> &'static str { \"2\" }\n",
-        )
-        .unwrap();
+        fs::write(self.dep_work.join("Cargo.toml"), format!("[package]\nname = \"dep\"\nversion = \"{version}\"\nedition = \"2021\"\n[workspace]\n[dependencies]\n{deps}")).unwrap();
+        fs::write(self.dep_work.join("src/lib.rs"), "pub fn marker2() {}\n").unwrap();
         git(&self.dep_work, &["add", "-A"]);
         git(&self.dep_work, &["commit", "-q", "-m", "two"]);
         let head = git(&self.dep_work, &["rev-parse", "HEAD"]);
@@ -1119,24 +1042,51 @@ impl EdgeWorld {
         );
         head
     }
-
+    fn plain_lock(&self) -> Vec<u8> {
+        let copy = self.temp.path().join("plain-copy");
+        fs::create_dir(&copy).unwrap();
+        for e in ["Cargo.toml", "Cargo.lock", "src", ".cargo"] {
+            let (f, t) = (self.consumer.join(e), copy.join(e));
+            if f.is_dir() {
+                fs::create_dir_all(&t).unwrap();
+                for x in fs::read_dir(&f).unwrap() {
+                    let x = x.unwrap();
+                    fs::copy(x.path(), t.join(x.file_name())).unwrap();
+                }
+            } else {
+                fs::copy(&f, &t).unwrap();
+            }
+        }
+        let out = Command::new(real_cargo())
+            .args([
+                "update",
+                "-p",
+                "git+https://forge.example/org/dep?branch=main#dep@0.1.0",
+            ])
+            .current_dir(&copy)
+            .envs(self.environment())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        fs::read(copy.join("Cargo.lock")).unwrap()
+    }
     fn environment(&self) -> Vec<(OsString, OsString)> {
-        let root = self.temp.path();
+        let r = self.temp.path();
         let path = std::env::join_paths(
-            std::iter::once(root.join("shim"))
+            std::iter::once(r.join("shim"))
                 .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
         )
         .unwrap();
         vec![
             ("PATH".into(), path),
-            ("CARGO_HOME".into(), root.join("cargo-home").into()),
-            ("CARGO_TARGET_DIR".into(), root.join("target").into()),
+            ("CARGO_HOME".into(), r.join("cargo-home").into()),
+            ("CARGO_TARGET_DIR".into(), r.join("target").into()),
             ("CARGO_NET_GIT_FETCH_WITH_CLI".into(), "true".into()),
-            ("TMPDIR".into(), root.join("tmp").into()),
+            ("TMPDIR".into(), r.join("tmp").into()),
             ("GIT_CONFIG_COUNT".into(), "1".into()),
             (
                 "GIT_CONFIG_KEY_0".into(),
-                format!("url.file://{}/git/dep.git.insteadOf", root.display()).into(),
+                format!("url.file://{}/git/dep.git.insteadOf", r.display()).into(),
             ),
             ("GIT_CONFIG_VALUE_0".into(), DEP.into()),
             ("FLOAT_TEST_CARGO_LOG".into(), self.cargo_log().into()),
@@ -1147,11 +1097,9 @@ impl EdgeWorld {
             ("CI_TIMEOUT".into(), "300".into()),
         ]
     }
-
     fn cargo_log(&self) -> PathBuf {
         self.temp.path().join("cargo.log")
     }
-
     fn cargo_calls(&self) -> Vec<String> {
         fs::read_to_string(self.cargo_log())
             .unwrap_or_default()
@@ -1159,17 +1107,24 @@ impl EdgeWorld {
             .map(str::to_owned)
             .collect()
     }
-
     fn lock(&self) -> Vec<u8> {
         fs::read(self.consumer.join("Cargo.lock")).unwrap()
     }
-
+    fn float(&self) -> (Value, Vec<u8>) {
+        let into = self.temp.path().join("resolved");
+        let out = self.float_into(&into);
+        assert!(out.status.success(), "{}", text(&out));
+        let s = String::from_utf8(out.stdout).unwrap();
+        (
+            serde_json::from_str(s.lines().next().unwrap()).unwrap(),
+            fs::read(into.join("Cargo.lock")).unwrap(),
+        )
+    }
     fn float_into(&self, into: &Path) -> Output {
-        let mut command = Command::new(BINARY);
-        command
-            .args(["float", "--repo", ".", "--into", into.to_str().unwrap()])
+        let mut c = Command::new(BINARY);
+        c.args(["float", "--repo", ".", "--into", into.to_str().unwrap()])
             .current_dir(&self.consumer);
-        for name in [
+        for n in [
             "CCID_GIT_RESOLUTION",
             "CCID_RESOLVED_LOCKS",
             "CCID_RESULT_CACHE",
@@ -1177,21 +1132,10 @@ impl EdgeWorld {
             "CI_COMMIT_SHA",
             "CI_REPOSITORY_URL",
         ] {
-            command.env_remove(name);
+            c.env_remove(n);
         }
-        command.envs(self.environment());
-        command.output().unwrap()
-    }
-
-    fn float(&self) -> (Value, Vec<u8>) {
-        let into = self.temp.path().join("resolved");
-        let output = self.float_into(&into);
-        assert!(output.status.success(), "{}", text(&output));
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        let lines: Vec<&str> = stdout.lines().collect();
-        assert_eq!(lines.len(), 1, "one JSON line: {stdout}");
-        let line: Value = serde_json::from_str(lines[0]).unwrap();
-        (line, fs::read(into.join("Cargo.lock")).unwrap())
+        c.envs(self.environment());
+        c.output().unwrap()
     }
 }
 
@@ -1226,11 +1170,10 @@ fn dependencies_of(lock: &[u8], name: &str, version: &str) -> Vec<String> {
 }
 
 /// (a) The edge case: `foreign`'s range requirement allows both `shared`
-/// versions in the lock and the committed hand-written edge is `shared 0.1.0`,
-/// not the one cargo would choose; a float of `dep` must keep that edge. The
-/// premise shows a plain `cargo update -p` moves it; the hand-written lock
-/// itself is refused by the judge, so the edge is kept by the fallback's
-/// put-back. RED on 924553d7 (no judge, no put-back: `shared 0.2.0`).
+/// versions in the lock and the committed edge is `shared 0.1.0`, not the one
+/// cargo would choose; a float of `dep` must keep that edge. The swapped lock
+/// is valid, so the judge accepts it and no fallback runs. RED on 924553d7
+/// (no judge: `cargo update -p` alone moves the edge to `shared 0.2.0`).
 #[test]
 fn float_keeps_a_foreign_edge_its_range_requirement_does_not_force() {
     let world = EdgeWorld::new();
@@ -1241,35 +1184,9 @@ fn float_keeps_a_foreign_edge_its_range_requirement_does_not_force() {
         "the fixture connects foreign to the older shared, by hand"
     );
     let newest = world.move_dep("0.1.0", "foreign = \"=0.1.0\"\n");
-    // The premise, shown before ccid runs: a plain `cargo update -p` in a copy
-    // of the consumer moves the hand-written edge to cargo's choice.
-    let copy_root = world.temp.path().join("plain-copy");
-    fs::create_dir(&copy_root).unwrap();
-    for entry in ["Cargo.toml", "Cargo.lock", "src", ".cargo"] {
-        let from = world.consumer.join(entry);
-        let to = copy_root.join(entry);
-        if from.is_dir() {
-            fs::create_dir_all(&to).unwrap();
-            for file in fs::read_dir(&from).unwrap() {
-                let file = file.unwrap();
-                fs::copy(file.path(), to.join(file.file_name())).unwrap();
-            }
-        } else {
-            fs::copy(&from, &to).unwrap();
-        }
-    }
-    let plain = Command::new(real_cargo())
-        .args([
-            "update",
-            "-p",
-            "git+https://forge.example/org/dep?branch=main#dep@0.1.0",
-        ])
-        .current_dir(&copy_root)
-        .envs(world.environment())
-        .output()
-        .unwrap();
-    assert!(plain.status.success(), "{}", text(&plain));
-    let plain_lock = fs::read(copy_root.join("Cargo.lock")).unwrap();
+    // The premise, shown before ccid runs: a plain `cargo update -p` on the
+    // same lock moves that edge to cargo's choice.
+    let plain_lock = world.plain_lock();
     assert_eq!(
         dependencies_of(&plain_lock, "foreign", "0.1.0"),
         ["shared 0.2.0"],
@@ -1290,13 +1207,15 @@ fn float_keeps_a_foreign_edge_its_range_requirement_does_not_force() {
     assert_eq!(line["third_party"], serde_json::json!([]), "{line}");
     assert_eq!(
         world.cargo_calls(),
-        [JUDGE, DEP_SPEC, OFFLINE_JUDGE],
-        "the swap was judged, the fallback re-resolved the edge, and the restored edge was judged offline"
+        [JUDGE],
+        "the swap was judged and accepted; no fallback ran"
     );
 }
 
 /// (b) `dep` moves and adds a new foreign dependency: the swapped lock is
-/// refused, the fallback runs, and the foreign edge cargo re-chose is put back.
+/// refused (the new dependency is not locked), the committed lock is put back
+/// byte for byte and `cargo update -p` alone stands — byte for byte what plain
+/// `cargo update -p` writes on the same lock, re-chosen foreign edge included.
 #[test]
 fn float_puts_back_a_rechosen_edge_after_the_fallback() {
     let world = EdgeWorld::new();
@@ -1307,6 +1226,14 @@ fn float_puts_back_a_rechosen_edge_after_the_fallback() {
         "the fixture connects foreign to the older shared, by hand"
     );
     world.move_dep("0.1.0", "foreign = \"=0.1.0\"\nextra = \"0.1\"\n");
+    // Plain `cargo update -p` on the same committed lock, before ccid runs:
+    // the byte-for-byte expectation for the fallback.
+    let plain_lock = world.plain_lock();
+    assert_eq!(
+        dependencies_of(&plain_lock, "foreign", "0.1.0"),
+        ["shared 0.2.0"],
+        "plain cargo update -p re-chooses the foreign edge"
+    );
     let (line, resolved) = world.float();
     assert_eq!(
         version_of(&resolved, "extra").as_deref(),
@@ -1314,9 +1241,13 @@ fn float_puts_back_a_rechosen_edge_after_the_fallback() {
         "{line}"
     );
     assert_eq!(
+        resolved, plain_lock,
+        "the fallback lock is byte for byte what cargo update -p alone writes"
+    );
+    assert_eq!(
         dependencies_of(&resolved, "foreign", "0.1.0"),
-        ["shared 0.1.0"],
-        "the edge cargo re-chose for the unchanged foreign package is put back"
+        ["shared 0.2.0"],
+        "in the fallback cargo may re-choose the foreign edge, as before"
     );
     assert_eq!(
         line["third_party"],
@@ -1326,13 +1257,19 @@ fn float_puts_back_a_rechosen_edge_after_the_fallback() {
             "version": "0.1.0",
             "source": "registry+https://github.com/rust-lang/crates.io-index",
             "change": "added",
+        }, {
+            "lock": "Cargo.lock",
+            "name": "foreign",
+            "version": "0.1.0",
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "change": "changed",
         }]),
         "{line}"
     );
     assert_eq!(
         world.cargo_calls(),
-        [JUDGE, DEP_SPEC, OFFLINE_JUDGE],
-        "judge, update -p, judge again offline"
+        [JUDGE, DEP_SPEC],
+        "judge, then exactly cargo update -p; no second judgement"
     );
 }
 
@@ -1355,82 +1292,49 @@ fn float_follows_a_version_that_moved_with_the_head() {
     );
     assert_eq!(
         dependencies_of(&resolved, "foreign", "0.1.0"),
-        ["shared 0.1.0"],
+        ["shared 0.2.0"],
+        "the fallback stands as cargo wrote it: the foreign edge is re-chosen"
+    );
+    assert_eq!(
+        line["third_party"],
+        serde_json::json!([{
+            "lock": "Cargo.lock",
+            "name": "foreign",
+            "version": "0.1.0",
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "change": "changed",
+        }]),
         "{line}"
     );
-    assert_eq!(line["third_party"], serde_json::json!([]), "{line}");
+    assert_eq!(
+        world.cargo_calls(),
+        [JUDGE, DEP_SPEC],
+        "judge refused the version change, then exactly cargo update -p"
+    );
 }
 
-/// (d) The fallback's resolution succeeds but the restored lock cannot be
-/// judged: an error, reaching the second judge, never Cargo's result kept
-/// silently. `dep` gains `extra` (so the swap is refused and the fallback
-/// runs), and the committed lock's registry edge cannot stand with cargo's
-/// freshly written result — judged through a shim that refuses every
-/// `--offline` judge.
+/// (d) An unreachable source: today's error, and nothing is written. The
+/// fallback is plain `cargo update -p`, so its refusal is the error — there
+/// is no second judgement.
 #[test]
-fn a_float_whose_restored_lock_cannot_be_judged_is_an_error() {
+fn an_unreachable_source_is_todays_error_and_writes_nothing() {
     let world = EdgeWorld::new();
-    world.move_dep("0.1.0", "foreign = \"=0.1.0\"\nextra = \"0.1\"\n");
-    // A shim that passes the fallback through and refuses any offline judge.
-    let shim = world.temp.path().join("shim-offline");
-    fs::create_dir(&shim).unwrap();
-    crate::write_program(
-        &shim.join("cargo"),
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FLOAT_TEST_CARGO_LOG\"\ncase \" $* \" in *\" --offline \"*) echo \"offline judge refused\" >&2; exit 101;; esac\nexec \"$FLOAT_TEST_REAL_CARGO\" \"$@\"\n",
-    );
-    let mut command = Command::new(BINARY);
-    command
-        .args([
-            "float",
-            "--repo",
-            ".",
-            "--into",
-            world.temp.path().join("resolved-offline").to_str().unwrap(),
-        ])
-        .current_dir(&world.consumer);
-    for name in [
-        "CCID_GIT_RESOLUTION",
-        "CCID_RESOLVED_LOCKS",
-        "CCID_RESULT_CACHE",
-        "CCID_CACHE_CHILD",
-        "CI_COMMIT_SHA",
-        "CI_REPOSITORY_URL",
-    ] {
-        command.env_remove(name);
-    }
-    let mut env = world.environment();
-    let path = std::env::join_paths(
-        std::iter::once(shim).chain(std::env::split_paths(
-            &env.iter()
-                .find(|(k, _)| k == "PATH")
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default(),
-        )),
-    )
-    .unwrap();
-    env.retain(|(name, _)| name != "PATH");
-    env.push(("PATH".into(), path));
-    command.envs(env);
-    let output = command.output().unwrap();
+    // `dep` itself is gone: the head question gets no answer and the fallback
+    // cannot fetch it either.
+    fs::remove_dir_all(world.temp.path().join("git/dep.git")).unwrap();
+    let into = world.temp.path().join("resolved-offline");
+    let output = world.float_into(&into);
     assert_eq!(output.status.code(), Some(2), "{}", text(&output));
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("Dependency float cannot resolve"),
         "{}",
         text(&output)
     );
-    assert!(
-        !world
-            .temp
-            .path()
-            .join("resolved-offline/Cargo.lock")
-            .exists(),
-        "no lock was written"
-    );
-    let calls = world.cargo_calls();
-    assert!(
-        calls.iter().any(|call| call == DEP_SPEC)
-            && calls.last().is_some_and(|call| call == OFFLINE_JUDGE),
-        "the fallback ran and the second judge refused: {calls:?}"
+    assert!(!into.join("Cargo.lock").exists(), "no lock was written");
+    assert_eq!(
+        world.cargo_calls(),
+        [DEP_SPEC],
+        "no head answered, so no judge ran; the fallback alone reported the error"
     );
 }
 

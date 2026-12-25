@@ -762,13 +762,6 @@ mod heads {
             (
                 (
                     "Cargo.lock".into(),
-                    "https://forge.example/org/repo?other".into(),
-                ),
-                commit('9'),
-            ),
-            (
-                (
-                    "Cargo.lock".into(),
                     "https://forge.example/org/repo?branch=main".into(),
                 ),
                 commit('9'),
@@ -815,54 +808,90 @@ mod heads {
             commit('1')
         );
         assert_eq!(swap_commits(&longer, "Cargo.lock", &answered), None);
-    }
-
-    #[test]
-    fn restore_edges_cuts_the_last_package_at_the_next_table() {
-        let committed = format!(
-            concat!(
-                "[[package]]\n",
-                "name = \"keeper\"\n",
-                "version = \"0.1.0\"\n",
-                "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
-                "checksum = \"{checksum}\"\n",
-                "dependencies = [\n",
-                " \"shared 0.1.0\",\n",
-                "]\n",
-                "\n",
-                "[[patch.unused]]\n",
-                "name = \"unused\"\n",
-            ),
-            checksum = commit('a')
+        // Two branches of one repository are distinct sources: both swap, and
+        // a text holding only one of them is no swap at all.
+        let one = "https://forge.example/org/repo?branch=one".to_string();
+        let two = "https://forge.example/org/repo?branch=two".to_string();
+        let answered_two: BTreeMap<_, _> = [
+            (("Cargo.lock".into(), one.clone()), commit('9')),
+            (("Cargo.lock".into(), two.clone()), commit('8')),
+        ]
+        .into_iter()
+        .collect();
+        let both = format!(
+            "source = \"git+{one}#{c1}\"\nsource = \"git+{two}#{c2}\"\n",
+            c1 = commit('1'),
+            c2 = commit('2')
         );
-        let after = format!(
-            concat!(
-                "[[package]]\n",
-                "name = \"keeper\"\n",
-                "version = \"0.1.0\"\n",
-                "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
-                "checksum = \"{checksum}\"\n",
-                "dependencies = [\n",
-                " \"shared 0.2.0\",\n",
-                "]\n",
-                "\n",
-                "[metadata]\n",
-                "\"checksum shared 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)\" = \"{checksum}\"\n",
-            ),
-            checksum = commit('a')
-        );
-        let restored =
-            String::from_utf8(restore_edges(committed.as_bytes(), after.as_bytes()).unwrap())
-                .unwrap();
+        let swapped = swap_commits(&both, "Cargo.lock", &answered_two).unwrap();
         assert!(
-            restored.contains(" \"shared 0.1.0\","),
-            "committed edge put back: {restored}"
+            swapped.contains(&format!("git+{one}#{}", commit('9'))),
+            "{swapped}"
         );
-        assert!(restored.contains("[metadata]"), "{restored}");
         assert!(
-            !restored.contains("\"shared 0.2.0\",\n]\n\n[metadata]"),
-            "no stray blank line appears before the next table: {restored}"
+            swapped.contains(&format!("git+{two}#{}", commit('8'))),
+            "{swapped}"
         );
+        let only_one = format!("source = \"git+{one}#{}\"\n", commit('1'));
+        assert_eq!(swap_commits(&only_one, "Cargo.lock", &answered_two), None);
+        // The same branch with and without `.git` are distinct spellings.
+        let plain = "https://forge.example/org/repo?branch=main".to_string();
+        let dotted = "https://forge.example/org/repo.git?branch=main".to_string();
+        let answered_git: BTreeMap<_, _> = [
+            (("Cargo.lock".into(), plain.clone()), commit('9')),
+            (("Cargo.lock".into(), dotted.clone()), commit('8')),
+        ]
+        .into_iter()
+        .collect();
+        let spellings = format!(
+            "source = \"git+{plain}#{c1}\"\nsource = \"git+{dotted}#{c2}\"\n",
+            c1 = commit('1'),
+            c2 = commit('2')
+        );
+        let swapped = swap_commits(&spellings, "Cargo.lock", &answered_git).unwrap();
+        assert!(
+            swapped.contains(&format!("git+{plain}#{}", commit('9'))),
+            "{swapped}"
+        );
+        assert!(
+            swapped.contains(&format!("git+{dotted}#{}", commit('8'))),
+            "{swapped}"
+        );
+        let only_plain = format!("source = \"git+{dotted}#{}\"\n", commit('2'));
+        assert_eq!(swap_commits(&only_plain, "Cargo.lock", &answered_git), None);
+        // The dependency-list form `"a 0.1.0 (git+...#commit)"` swaps too.
+        let dep_form = format!(
+            "dependencies = [\n \"a 0.1.0 (git+https://forge.example/org/repo?branch=main#{})\",\n]\n",
+            commit('1')
+        );
+        let answered_one: BTreeMap<_, _> = [(
+            (
+                "Cargo.lock".into(),
+                "https://forge.example/org/repo?branch=main".into(),
+            ),
+            commit('9'),
+        )]
+        .into_iter()
+        .collect();
+        let swapped = swap_commits(&dep_form, "Cargo.lock", &answered_one).unwrap();
+        assert!(
+            swapped.contains(&format!(
+                "\"a 0.1.0 (git+https://forge.example/org/repo?branch=main#{})\"",
+                commit('9')
+            )),
+            "{swapped}"
+        );
+        // Multi-byte text at or after the pattern never panics and never swaps.
+        let accented = format!(
+            "name = \"caf\u{e9} \u{2603}\"\nsource = \"git+https://forge.example/org/repo?branch=main#{}\u{e9}\"\n",
+            commit('1')
+        );
+        assert_eq!(swap_commits(&accented, "Cargo.lock", &answered_one), None);
+        let cut = format!(
+            "source = \"git+https://forge.example/org/repo?branch=main#{}\u{e9}\"\n",
+            "1".repeat(39)
+        );
+        assert_eq!(swap_commits(&cut, "Cargo.lock", &answered_one), None);
     }
 
     #[test]

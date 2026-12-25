@@ -330,16 +330,16 @@ pub(crate) fn resolve_in(
     Ok(Some((resolution, report, scratch)))
 }
 
-/// Resolve the moved packages in a copy of the checkout. Per lock directory, first only the
-/// commit behind `#` of every moved source is replaced — only when every moved package of
-/// that lock was answered, never partially — and Cargo judges the result
+/// Resolve the moved packages in a copy of the checkout. Per lock directory: when every
+/// moved-or-asked package of the lock was answered, first only the commit behind `#` of
+/// every answered moved source is replaced and Cargo judges the result
 /// (`cargo update --workspace --locked` refuses any change and downloads only index entries;
-/// `cargo metadata --locked` downloads every crate too). Any failure of that judge falls
-/// back to `cargo update -p <spec>…`, which reports a real network or access error itself:
-/// no wording of the refusal is matched. After the fallback, committed edges of unchanged
-/// registry packages are put back and Cargo judges again offline (all it needs is there
-/// from the call just before); any failure there is an error, a refusal not being safely
-/// tellable from any other offline failure.
+/// `cargo metadata --locked` downloads every crate too); accepted, that is the result.
+/// Otherwise — not every package answered, or the judge refuses for any reason — the
+/// committed lock is put back byte for byte and exactly `cargo update -p <spec>…` runs,
+/// its result and its errors: the fallback, which reports a real network or access error
+/// itself, so no wording of the refusal is matched. In the fallback Cargo may re-choose
+/// edges of foreign packages, as before.
 fn update(
     root: &Path,
     scratch: &Path,
@@ -363,8 +363,8 @@ fn update(
             .output()
             .map_err(|error| failure(format!("Dependency float cannot run cargo: {error}")))
     };
-    // Judges wear `--color never`. The first is online (a moved git source cargo has not
-    // fetched yet must be reachable to it) and any failure falls back; the second offline.
+    // The judge is online (a moved git source cargo has not fetched yet must be reachable
+    // to it) and wears `--color never`; any failure falls back as in 924553d7.
     let cannot = |lock: &str, specs: &BTreeSet<String>, stderr: &[u8]| {
         failure(format!(
             "Dependency float cannot resolve {} in {lock}: {}",
@@ -373,7 +373,6 @@ fn update(
         ))
     };
     let judge: [&str; 5] = ["update", "--workspace", "--locked", "--color", "never"];
-    let offline_judge: Vec<&str> = [&judge[..3], &["--offline"], &judge[3..]].concat();
     for (lock, specs) in moved {
         let file = stage.join(relative(lock)?);
         let meta = fs::symlink_metadata(&file)?;
@@ -409,21 +408,7 @@ fn update(
         if !output.status.success() {
             return Err(cannot(lock, specs, &output.stderr));
         }
-        if let Some(before) = committed.get(lock) {
-            let cargo_lock = fs::read(&file)?;
-            if let Some(restored) = restore_edges(before, &cargo_lock) {
-                if restored != cargo_lock {
-                    fs::write(&file, &restored)?;
-                    // Offline: all it needs is there from the call just before. Any failure
-                    // is an error — a refusal cannot be told apart safely from any other
-                    // offline failure without matching cargo's wording.
-                    let judged = run(directory, &offline_judge)?;
-                    if !judged.status.success() {
-                        return Err(cannot(lock, specs, &judged.stderr));
-                    }
-                }
-            }
-        }
+        // The fallback stands as cargo wrote it: no edges are put back.
     }
     let mut locks = BTreeMap::new();
     for path in paths {
@@ -434,17 +419,26 @@ fn update(
 }
 
 /// The committed lock text with only the commit behind `#` of every answered moved source of
-/// `lock` replaced by its head: in `source` lines and inside dependency lists alike. `None`
-/// when no moved source was answered.
+/// `lock` replaced by its head: in `source` lines and inside dependency lists alike. `Some`
+/// only when every answered source of this lock was replaced at least once; otherwise `None`
+/// and the caller falls back — a partial swap never stands. Slicing by byte offsets would
+/// panic on a multi-byte character, so the 40 bytes after `#` are read as bytes.
 fn swap_commits(
     text: &str,
     lock: &str,
     answered: &BTreeMap<(String, String), String>,
 ) -> Option<String> {
     let mut out = text.to_owned();
-    let mut any = false;
-    for ((candidate, url), head) in answered.iter().filter(|((l, _), _)| l == lock) {
-        let _ = candidate;
+    let expected: Vec<(&String, &String)> = answered
+        .iter()
+        .filter(|((l, _), _)| l == lock)
+        .map(|((_, url), head)| (url, head))
+        .collect();
+    if expected.is_empty() {
+        return None;
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for (url, head) in &expected {
         let pattern = format!("git+{url}#");
         let mut rebuilt = String::with_capacity(out.len());
         let mut rest = out.as_str();
@@ -452,13 +446,10 @@ fn swap_commits(
             let commit_start = at + pattern.len();
             // The commit is exactly 40 hex digits followed by the source's closing quote or
             // bracket: a longer hex run, or a different terminator, is not this source.
-            let commit_end = commit_start + 40;
-            if commit_end > rest.len()
-                || !ccidl::is_hex(&rest[commit_start..commit_end], 40)
-                || !matches!(
-                    rest[commit_end..].chars().next(),
-                    Some('"' | ']' | ')' | ',')
-                )
+            let after = rest.as_bytes().get(commit_start..commit_start + 40)?;
+            let terminator = rest.as_bytes().get(commit_start + 40).copied();
+            if !ccidl::is_hex(std::str::from_utf8(after).ok()?, 40)
+                || !matches!(terminator.map(|b| b as char), Some('"' | ']' | ')' | ','))
             {
                 rebuilt.push_str(&rest[..commit_start]);
                 rest = &rest[commit_start..];
@@ -466,152 +457,13 @@ fn swap_commits(
             }
             rebuilt.push_str(&rest[..commit_start]);
             rebuilt.push_str(head);
-            any = true;
-            rest = &rest[commit_end..];
+            seen.insert(url.as_str());
+            rest = &rest[commit_start + 40..];
         }
         rebuilt.push_str(rest);
         out = rebuilt;
     }
-    any.then_some(out)
-}
-
-/// `after` with the committed dependency list of every registry package put back whose name,
-/// version, source and checksum are the same in both locks. `None` when a lock does not parse.
-fn restore_edges(before: &[u8], after: &[u8]) -> Option<Vec<u8>> {
-    let before = std::str::from_utf8(before).ok()?;
-    let after = std::str::from_utf8(after).ok()?;
-    let parse = |text: &str| -> Option<toml::Value> { toml::from_str(text).ok() };
-    let (old, _new) = (parse(before)?, parse(after)?);
-    let mut committed_lists: BTreeMap<(String, String, String, Option<String>), Vec<String>> =
-        BTreeMap::new();
-    let old_packages: Vec<toml::Value> = old
-        .get("package")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    for package in old_packages.iter() {
-        let source = match package.get("source").and_then(|s| s.as_str()) {
-            Some(source) if source.starts_with("registry+") => source.to_owned(),
-            _ => continue,
-        };
-        let (Some(name), Some(version)) = (
-            package.get("name").and_then(|v| v.as_str()),
-            package.get("version").and_then(|v| v.as_str()),
-        ) else {
-            continue;
-        };
-        let list = package
-            .get("dependencies")
-            .and_then(|d| d.as_array())
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        committed_lists.insert(
-            (
-                name.to_owned(),
-                version.to_owned(),
-                source,
-                package
-                    .get("checksum")
-                    .and_then(|c| c.as_str())
-                    .map(str::to_owned),
-            ),
-            list,
-        );
-    }
-    let block = |block: &str| -> Option<(String, String, String, Option<String>)> {
-        let value: toml::Value = toml::from_str(block).ok()?;
-        let package = value.get("package")?.as_array()?.first()?;
-        Some((
-            package.get("name")?.as_str()?.to_owned(),
-            package.get("version")?.as_str()?.to_owned(),
-            package.get("source")?.as_str()?.to_owned(),
-            package
-                .get("checksum")
-                .and_then(|c| c.as_str())
-                .map(str::to_owned),
-        ))
-    };
-    let render = |list: &[String]| -> String {
-        if list.is_empty() {
-            String::new()
-        } else {
-            let items: Vec<String> = list.iter().map(|d| format!(" \"{d}\",\n")).collect();
-            format!("dependencies = [\n{}]\n", items.concat())
-        }
-    };
-    let mut out = String::with_capacity(after.len());
-    let mut rest = after;
-    while let Some(at) = rest.find("[[package]]") {
-        let (head, tail) = rest.split_at(at);
-        out.push_str(head);
-        // Cut at the next top-level table (`[[patch.unused]]`, `[metadata]`), not only the next package.
-        let end = tail[1..].find("\n[").map(|n| n + 1).unwrap_or(tail.len());
-        let (chunk, next) = tail.split_at(end);
-        let restored = block(chunk).and_then(|key| {
-            let list = committed_lists.get(&key)?;
-            let value: toml::Value = toml::from_str(chunk).ok()?;
-            let package = value.get("package")?.as_array()?.first()?;
-            let current: Vec<String> = package
-                .get("dependencies")
-                .and_then(|d| d.as_array())
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if current == *list {
-                return None;
-            }
-            Some(replace_dependencies(chunk, &render(list)))
-        });
-        out.push_str(&restored.unwrap_or_else(|| chunk.to_owned()));
-        rest = next;
-    }
-    out.push_str(rest);
-    Some(out.into_bytes())
-}
-
-/// One package block with its `dependencies = [ … ]` list (or its absence) replaced by
-/// `rendered` (empty when the committed package had none), just before the block's end.
-fn replace_dependencies(block: &str, rendered: &str) -> String {
-    if let Some(start) = block.find("dependencies = [") {
-        let mut depth = 0usize;
-        let mut end = block.len();
-        for (index, ch) in block[start..].char_indices() {
-            match ch {
-                '[' => depth += 1,
-                ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = start + index + 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut out = String::with_capacity(block.len());
-        out.push_str(&block[..start]);
-        out.push_str(rendered.trim_end_matches('\n'));
-        out.push_str(&block[end..]);
-        out
-    } else if rendered.is_empty() {
-        block.to_owned()
-    } else {
-        // One newline after the last field, as cargo writes it: no blank line before the next table.
-        format!(
-            "{}\n{}\n",
-            block.trim_end_matches('\n'),
-            rendered.trim_end_matches('\n')
-        )
-    }
+    (seen.len() == expected.len()).then_some(out)
 }
 
 /// Third-party entries (a source the fleet does not classify as first-party) of every lock that

@@ -452,11 +452,10 @@ more: a check that rewrites its own lock is exactly what makes both caches skip.
   `cargo update -p <git+url?branch=…#name@version>` for the packages whose head moved, with the
   lock's own URL spelling: never a bare `cargo update`, never `-p` of a third-party package.
   The fallback reports a real network or access error itself, so no wording of the refusal has
-  to be matched. After the fallback, the committed dependency list of every registry package
-  whose name, version, source and checksum are unchanged in both locks is put back and Cargo
-  judges again offline (everything it needs is there from the call just before); any failure
-  there is an error rather than Cargo's result kept on this machine alone, since a refusal
-  cannot be told apart safely from any other offline failure. A third-party entry that differs
+  to be matched. In the fallback the committed lock is put back byte for byte before
+  `cargo update -p` runs, and its result stands as Cargo wrote it — no second judgement
+  and no edges are put back; Cargo may still re-choose edges of foreign packages there,
+  as before. A third-party entry that differs
   at the end is listed by the `float-resolve` event (`third_party`). Cargo comes from `PATH`,
   the network and any `url.*.insteadOf` routing from the environment, as before.
 - **The resolution** is the resolved bytes of every lock, the commit of every git package they

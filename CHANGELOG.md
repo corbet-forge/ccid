@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `float` no longer re-chooses the edges of foreign packages whose version does not change: it replaces only the commit behind `#` of a moved source in the copied lock and lets Cargo judge that lock (`cargo update --workspace --locked`); only a refusal falls back to the former `cargo update -p`, after which the committed edges of unchanged registry packages are put back and judged again.
+- `float` no longer re-chooses the edges of foreign packages whose version does not change: it replaces only the commit behind `#` of a moved source in the copied lock and lets Cargo judge that lock (`cargo update --workspace --locked`); accepted, that is the result. Any refusal falls back to the former `cargo update -p` on the committed lock restored byte for byte, its result standing as Cargo wrote it; in that fallback Cargo may still re-choose edges of foreign packages, as before.
 
 ## 0.1.3 — 2026-12-25
 
