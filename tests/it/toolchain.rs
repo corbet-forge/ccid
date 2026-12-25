@@ -880,7 +880,6 @@ echo "path=$PATH"
         for body in [
             "exit 0",
             "echo 'no tests to run!'",
-            "echo 'test result: FAILED. 0 passed; 2 failed; 0 ignored'",
             "echo 'test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured'",
         ] {
             for environment in [
@@ -909,6 +908,28 @@ echo "path=$PATH"
             Project::new("printf 'x\\ntest result: \\033[32mok\\033[0m. 1 passed; 0 failed\\n'");
         let output = project.run(&[], &[]);
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    }
+
+    #[test]
+    fn a_failed_summary_is_a_failure_also_when_the_runner_exits_0() {
+        if !x86_64() {
+            return;
+        }
+        for body in [
+            "echo 'test result: FAILED. 1 passed; 1 failed; 0 ignored'",
+            // One test program passed, another one of the same run did not.
+            "echo 'test result: FAILED. 0 passed; 1 failed'; echo 'test result: ok. 2 passed; 0 failed'",
+        ] {
+            let project = Project::new(body);
+            let output = project.run(&["--in", "both"], &[]);
+            assert_eq!(output.status.code(), Some(1), "{body}");
+            assert!(
+                stderr(&output).contains("a test summary says FAILED"),
+                "{}",
+                stderr(&output)
+            );
+            assert_eq!(project.seen("args").len(), 1);
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -51,23 +51,38 @@ fn need(program: &str, package: &str, environment: &Environment) -> Result<PathB
     })
 }
 
-/// The passed tests of one line of test output; 0 for any other line.
-fn tests_passed(line: &str, colour: &Regex, summary: &Regex) -> u64 {
-    let plain = colour.replace_all(line, "");
-    summary
-        .captures(&plain)
-        .and_then(|found| found[1].parse().ok())
-        .unwrap_or(0)
+/// What the test summaries of one `cargo test` run say.
+#[derive(Default)]
+struct Summaries {
+    /// The tests of the `ok` summaries.
+    passed: AtomicU64,
+    /// A summary says `FAILED`: a failure, whatever the runner's exit status.
+    failed: AtomicBool,
 }
 
-/// Run `cargo` with `arguments` in a process group of its own, pass its output on, and count the
-/// tests that passed.
+impl Summaries {
+    fn read(&self, line: &str, colour: &Regex, summary: &Regex) {
+        let plain = colour.replace_all(line, "");
+        let Some(found) = summary.captures(&plain) else {
+            return;
+        };
+        if &found[1] == "ok" {
+            let passed = found[2].parse().unwrap_or(0);
+            self.passed.fetch_add(passed, Ordering::SeqCst);
+        } else {
+            self.failed.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Run `cargo` with `arguments` in a process group of its own, pass its output on, and read the
+/// test summaries.
 fn cargo_test(
     cargo: &Path,
     repo: &Path,
     arguments: &[OsString],
     environment: &Environment,
-) -> Result<(u8, u64)> {
+) -> Result<(u8, Arc<Summaries>)> {
     let (reader, writer) = std::io::pipe()?;
     let mut command = Command::new(cargo);
     command
@@ -78,13 +93,13 @@ fn cargo_test(
         .envs(environment)
         .stdin(Stdio::null())
         .stdout(writer);
-    let passed = Arc::new(AtomicU64::new(0));
+    let summaries = Arc::new(Summaries::default());
     let (done, finished) = mpsc::channel();
-    let counted = passed.clone();
+    let counted = summaries.clone();
     thread::spawn(move || {
         let colour = Regex::new("\x1b\\[[0-9;]*m").expect("static pattern");
         let summary =
-            Regex::new(r"test result: (?:ok|FAILED)\. (\d+) passed;").expect("static pattern");
+            Regex::new(r"test result: (ok|FAILED)\. (\d+) passed;").expect("static pattern");
         let mut lines = BufReader::new(reader);
         let mut own = std::io::stdout();
         let mut line = Vec::new();
@@ -95,7 +110,7 @@ fn cargo_test(
             // Read on when the own output is gone: cargo must not block.
             let _ = own.write_all(&line).and_then(|()| own.flush());
             let text = String::from_utf8_lossy(&line);
-            counted.fetch_add(tests_passed(&text, &colour, &summary), Ordering::SeqCst);
+            counted.read(&text, &colour, &summary);
             line.clear();
         }
         let _ = done.send(());
@@ -107,10 +122,7 @@ fn cargo_test(
     let code = status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-    Ok((
-        u8::try_from(code).unwrap_or(1),
-        passed.load(Ordering::SeqCst),
-    ))
+    Ok((u8::try_from(code).unwrap_or(1), summaries))
 }
 
 /// Run the tests of the repository in `repo`; the exit code is cargo's, and `128 + signal` once
@@ -209,14 +221,19 @@ pub fn wasm_test(
         } else {
             environment.remove(OsStr::new(BROWSER));
         }
-        let (code, passed) = cargo_test(&cargo, repo, arguments, &environment)?;
+        let (code, summaries) = cargo_test(&cargo, repo, arguments, &environment)?;
         if let Some(code) = interrupted() {
             return Ok(code);
         }
         if code != 0 {
             return Ok(code);
         }
-        if passed == 0 {
+        if summaries.failed.load(Ordering::SeqCst) {
+            return Err(failure(format!(
+                "a test summary says FAILED {name}, although cargo ended with 0"
+            )));
+        }
+        if summaries.passed.load(Ordering::SeqCst) == 0 {
             return Err(failure(format!(
                 "no test ran {name}: the output has no test summary with a passed test"
             )));

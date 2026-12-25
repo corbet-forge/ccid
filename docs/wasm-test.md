@@ -43,7 +43,8 @@ A value the caller has set wins.
 
 The exit status is cargo's. A run in which no test passed is a failure (status 1), also with the
 caller's own runner and also when only ignored tests matched: the standard output must hold a
-`test result: ok. N passed;` (or `FAILED.`) line with `N > 0`. With `both`, each run must.
+`test result: ok. N passed;` line with `N > 0`. With `both`, each run must. A `test result: FAILED.` line is
+a failure too, also when the runner ends with 0.
 
 `cargo` and everything it starts run in a process group of their own. On `SIGINT`, `SIGTERM` or
 `SIGHUP` the whole group is ended (`SIGTERM`, ten seconds, `SIGKILL`) and the status is `128 + signal`.
