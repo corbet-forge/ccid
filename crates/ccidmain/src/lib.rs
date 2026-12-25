@@ -209,6 +209,24 @@ fn load_manifest(root: &Path, manifest: &Path) -> Result<(Manifest, Vec<u8>)> {
     Ok((parsed, bytes))
 }
 
+/// Whether a check runs `ccid coverage run`.
+pub(crate) fn runs_coverage(check: &Check) -> bool {
+    let command = ["ccid", "coverage", "run"].map(String::from);
+    check
+        .commands
+        .iter()
+        .any(|words| words.starts_with(&command))
+}
+
+/// Whether `[coverage]` names the diff gate.
+pub(crate) fn has_diff_gate(manifest: &Manifest) -> bool {
+    manifest
+        .coverage
+        .as_ref()
+        .and_then(|config| config.gate_order().ok())
+        .is_some_and(|gates| gates.contains(&coverage::Gate::Diff))
+}
+
 /// Parse and validate manifest bytes (the body of [`load_manifest`]).
 fn parse_manifest(bytes: &[u8]) -> Result<Manifest> {
     let mut parsed: Manifest = toml::from_str(std::str::from_utf8(bytes)?)?;
@@ -221,6 +239,14 @@ fn parse_manifest(bytes: &[u8]) -> Result<Manifest> {
                 "check {name} declares history = true: it must also declare cache_commit = true or cache = false (a history result is not a property of the tree)"
             )));
         }
+    }
+    // The diff gate judges what a push changed, so its checkout needs the commit before the push.
+    let runs = parsed.checks.values().filter(|check| runs_coverage(check));
+    let histories: Vec<bool> = runs.map(|check| !check.history.is_none()).collect();
+    if has_diff_gate(&parsed) && (histories.is_empty() || histories.contains(&false)) {
+        return Err(failure(
+            "the diff coverage gate needs a check with history = \"push\" running ccid coverage run: declare history on that check so the checkout deepens to the commit before the push",
+        ));
     }
     runtime::validate(parsed.runtime.as_ref(), parsed.toolchain.as_ref())?;
     jobs::validate_known_hosts(&parsed.known_hosts)?;

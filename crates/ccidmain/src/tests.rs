@@ -535,6 +535,55 @@ fn history_checks_are_commit_keyed_or_uncached() {
         .unwrap()
         .get("history")
         .is_none());
+    // The diff coverage gate needs the push history on the check that runs it.
+    let with_diff = "schema = 1\nproject = \"x\"\n[checks.r]\nkind = \"commands\"\ncommands = [[\"ccid\", \"coverage\", \"run\"]]\n[coverage]\ngates = [\"diff\"]\n";
+    let error = parse_manifest(with_diff.as_bytes())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("history = \"push\""), "{error}");
+    let ok = "schema = 1\nproject = \"x\"\n[checks.r]\nkind = \"commands\"\ncommands = [[\"ccid\", \"coverage\", \"run\"]]\nhistory = \"push\"\ncache_commit = true\n[coverage]\ngates = [\"diff\"]\n";
+    assert!(parse_manifest(ok.as_bytes()).is_ok());
+    // Flags behind `ccid coverage run` still count as that check, and a
+    // manifest naming diff with no such check refuses too.
+    let flagged = "schema = 1\nproject = \"x\"\n[checks.r]\nkind = \"commands\"\ncommands = [[\"ccid\", \"coverage\", \"run\", \"--target\", \"native\"]]\n[coverage]\ngates = [\"diff\"]\n";
+    assert!(parse_manifest(flagged.as_bytes())
+        .unwrap_err()
+        .to_string()
+        .contains("history = \"push\""));
+    let flagged_ok = "schema = 1\nproject = \"x\"\n[checks.r]\nkind = \"commands\"\ncommands = [[\"ccid\", \"coverage\", \"run\", \"--target\", \"native\"]]\nhistory = \"push\"\ncache_commit = true\n[coverage]\ngates = [\"diff\"]\n";
+    assert!(parse_manifest(flagged_ok.as_bytes()).is_ok());
+    // The whole history holds that commit too; a second run without any does not.
+    let full = flagged_ok.replace("history = \"push\"", "history = \"full\"");
+    assert!(parse_manifest(full.as_bytes()).is_ok());
+    let second = ok.replace(
+        "[coverage]",
+        "[checks.s]\nkind = \"commands\"\ncommands = [[\"ccid\", \"coverage\", \"run\"]]\n[coverage]",
+    );
+    assert!(parse_manifest(second.as_bytes())
+        .unwrap_err()
+        .to_string()
+        .contains("history = \"push\""));
+    let no_runner = "schema = 1\nproject = \"x\"\n[checks.r]\nkind = \"commands\"\ncommands = [[\"true\"]]\n[coverage]\ngates = [\"diff\"]\n";
+    assert!(parse_manifest(no_runner.as_bytes())
+        .unwrap_err()
+        .to_string()
+        .contains("history = \"push\""));
+}
+
+#[test]
+fn only_a_job_that_runs_the_diff_gate_is_given_what_its_base_needs() {
+    let job = |name: &str, check: &str| {
+        format!("[jobs.{name}]\nscheduler = \"forgejo\"\nchecks = [\"{check}\"]\nworkflow = \"ci\"\ncommand = [\"ccid:run-declared-checks\"]\n")
+    };
+    let text = format!(
+        "schema = 1\nproject = \"x\"\n[checks.coverage]\nkind = \"commands\"\ncommands = [[\"ccid\", \"coverage\", \"run\"]]\nhistory = \"push\"\ncache_commit = true\n[checks.signed]\nkind = \"commands\"\ncommands = [[\"true\"]]\nhistory = \"push\"\ncache_commit = true\n[coverage]\ngates = [\"diff\"]\n{}{}",
+        job("verify", "coverage"),
+        job("signatures", "signed"),
+    );
+    let manifest = parse_manifest(text.as_bytes()).unwrap();
+    let plan = |name: &str| jobs::plan_parsed(&manifest, name, None).unwrap();
+    assert!(plan("verify").history_diff);
+    assert!(plan("signatures").history && !plan("signatures").history_diff);
 }
 
 #[test]

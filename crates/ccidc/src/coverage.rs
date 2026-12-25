@@ -1,14 +1,22 @@
-//! The coverage gates: one emitted-source gate and one totals gate.
+//! The coverage gates: an emitted-source gate, a totals gate, a floor gate,
+//! a paths gate and a diff gate.
 //!
 //! The source gate cross-checks three reports from the same LLVM execution
 //! (LCOV counters, the raw JSON export, the annotated text report) and
 //! requires every emitted production line and branch to be covered, except
 //! for manifest-declared exclusions. The totals gate checks exact LLVM line
 //! and branch counts per unit, optionally requiring every `src/**/*.rs` file
-//! to appear in the report. `ccid coverage run` produces the three reports
-//! from one `cargo llvm-cov` execution with the nightly toolchain and a
-//! private target directory, then runs the declared gates on them; `gate`
-//! and `totals` evaluate reports a repository produced itself.
+//! to appear in the report. The floor and paths gates start from the gaps
+//! the source gate computes after its cross-checks and exclusions: the
+//! floor gate holds each file to the uncovered counts in its floor file
+//! (lowering them on a passing run), the paths gate requires the files
+//! the manifest names in `full` to have no gap at all, and the diff gate
+//! requires every line and branch arm changed since its base to be
+//! covered. `ccid coverage run`
+//! produces the three reports from one `cargo llvm-cov` execution with the
+//! nightly toolchain and a private target directory, then runs the declared
+//! gates on them; `gate`, `totals` and `floor` evaluate reports a repository
+//! produced itself.
 
 use crate::{Environment, Result};
 use clap::Subcommand;
@@ -25,6 +33,7 @@ use std::{
     str::FromStr,
     sync::atomic::Ordering,
 };
+use syn::visit::Visit;
 
 fn failure(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
     std::io::Error::other(message.into()).into()
@@ -130,6 +139,10 @@ pub struct Config {
     /// The totals gate's `--require-sources`, relative to the repository.
     #[serde(default)]
     pub require_sources: Option<String>,
+    /// Files or folders, relative to the repository, the paths gate requires
+    /// to be covered completely; needs the paths gate in `gates`.
+    #[serde(default)]
+    pub full: Option<Vec<String>>,
     /// Copy the reports to `$ARTIFACT_ROOT` after the run, also on failure.
     #[serde(default)]
     pub artifacts: bool,
@@ -191,6 +204,9 @@ const OWNED_ARGUMENTS: &[&str] = &[
 pub enum Gate {
     Totals,
     Source,
+    Floor,
+    Paths,
+    Diff,
 }
 
 impl Config {
@@ -224,10 +240,13 @@ impl Config {
             let gate = match name.as_str() {
                 "totals" => Gate::Totals,
                 "source" => Gate::Source,
+                "floor" => Gate::Floor,
+                "paths" => Gate::Paths,
+                "diff" => Gate::Diff,
                 _ => {
                     return Err(format!(
-                        "[coverage] gates: unknown gate {name:?} (known: totals, source)"
-                    ))
+                    "[coverage] gates: unknown gate {name:?} (known: totals, source, floor, paths, diff)"
+                ))
                 }
             };
             if order.contains(&gate) {
@@ -281,8 +300,39 @@ impl Config {
             }
         }
         let gates = self.gate_order()?;
-        if self.require_sources.is_some() && !gates.contains(&Gate::Totals) {
-            return Err("[coverage] require_sources needs the totals gate in gates".to_owned());
+        if self.require_sources.is_some()
+            && !gates
+                .iter()
+                .any(|gate| matches!(gate, Gate::Totals | Gate::Floor | Gate::Paths | Gate::Diff))
+        {
+            return Err(
+                "[coverage] require_sources needs the totals, floor, paths or diff gate in gates"
+                    .to_owned(),
+            );
+        }
+        match (self.full.as_ref(), gates.contains(&Gate::Paths)) {
+            (Some(_), false) => {
+                return Err("[coverage] full needs the paths gate in gates".to_owned());
+            }
+            (None, true) => {
+                return Err("[coverage] the paths gate needs full".to_owned());
+            }
+            (Some(full), true) if full.is_empty() => {
+                return Err("[coverage] full must name at least one file or folder".to_owned());
+            }
+            _ => {}
+        }
+        if gates.contains(&Gate::Source) && gates.contains(&Gate::Floor) {
+            return Err(
+                "[coverage] source and floor cannot run together: full coverage leaves no room for a floor"
+                    .to_owned(),
+            );
+        }
+        if gates.contains(&Gate::Source) && gates.contains(&Gate::Diff) {
+            return Err(
+                "[coverage] source and diff cannot run together: full coverage leaves no room for a diff gate"
+                    .to_owned(),
+            );
         }
         Ok(gates)
     }
@@ -348,6 +398,365 @@ fn production_path(absolute: &Path, root: &Path) -> std::result::Result<String, 
 fn source_path(value: &str, root: &Path) -> std::result::Result<String, String> {
     let absolute = absolutize(Path::new(value), root);
     production_path(&absolute, root)
+}
+
+/// The `--ignore-filename-regex` values of a run's configured arguments.
+pub(crate) fn ignore_regexes(arguments: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < arguments.len() {
+        let arg = &arguments[i];
+        if arg == "--ignore-filename-regex" {
+            if i + 1 < arguments.len() {
+                out.push(arguments[i + 1].clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(v) = arg.strip_prefix("--ignore-filename-regex=") {
+            out.push(v.to_owned());
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Whether one `--ignore-filename-regex` pattern compiles; an invalid one
+/// refuses by name wherever it is declared.
+pub(crate) fn validate_ignore_pattern(pattern: &str) -> std::result::Result<(), String> {
+    Regex::new(pattern)
+        .map(|_| ())
+        .map_err(|e| format!("invalid --ignore-filename-regex {pattern:?}: {e}"))
+}
+
+/// Whether `relative` would count as production source for reports and
+/// exclusions, taking the run's `--ignore-filename-regex` into account.
+/// A regex that does not compile refuses rather than silently keeping a file.
+pub(crate) fn is_production_source(
+    root: &Path,
+    relative: &str,
+    ignores: &[String],
+) -> std::result::Result<bool, String> {
+    if Path::new(relative).extension().and_then(|s| s.to_str()) != Some("rs") {
+        return Ok(false);
+    }
+    // cargo-llvm-cov leaves examples and benches out of its report by default: judging them would refuse every
+    // change to them. Only the gates newer than 0.1.3 ask this function.
+    if Path::new(relative)
+        .components()
+        .any(|part| part.as_os_str() == "examples" || part.as_os_str() == "benches")
+    {
+        return Ok(false);
+    }
+    // production_path decides the tests/target boundary.
+    if production_path(&root.join(relative), root).is_err() {
+        return Ok(false);
+    }
+    for pattern in ignores {
+        let re = Regex::new(pattern)
+            .map_err(|e| format!("invalid --ignore-filename-regex {pattern:?}: {e}"))?;
+        if re.is_match(relative) || re.is_match(&root.join(relative).display().to_string()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether a production source holds no code to measure: it parses and no function with a body,
+/// closure, macro call, async block or attribute macro stands outside `#[cfg(test)]`. Derives do
+/// not count: rustc leaves their code out of the measurement. Any other attribute, such as
+/// `#[cfg(windows)]`, excuses nothing, and a file that does not parse holds code by this rule.
+pub(crate) fn holds_no_code(root: &Path, relative: &str) -> bool {
+    let parsed = fs::read_to_string(root.join(relative))
+        .ok()
+        .and_then(|text| syn::parse_file(&text).ok());
+    parsed.is_some_and(|file| {
+        let mut code = Code(false, false);
+        code.visit_file(&file);
+        !code.0
+    })
+}
+
+/// Whether anything visited so far is code, and whether this is inside the value of a constant or a static.
+struct Code(bool, bool);
+
+/// The compiler's macros that only give a constant its value.
+const CONSTANT_MACROS: [&str; 11] = [
+    "cfg",
+    "column",
+    "concat",
+    "env",
+    "file",
+    "include_bytes",
+    "include_str",
+    "line",
+    "module_path",
+    "option_env",
+    "stringify",
+];
+
+impl<'a> Visit<'a> for Code {
+    fn visit_file(&mut self, file: &'a syn::File) {
+        self.0 |= attributes_hold_code(&file.attrs);
+        syn::visit::visit_file(self, file);
+    }
+    fn visit_impl_item_const(&mut self, item: &'a syn::ImplItemConst) {
+        self.0 |= !only_for_tests(&item.attrs) && attributes_hold_code(&item.attrs);
+        let outer = std::mem::replace(&mut self.1, true);
+        syn::visit::visit_impl_item_const(self, item);
+        self.1 = outer;
+    }
+    fn visit_impl_item_type(&mut self, item: &'a syn::ImplItemType) {
+        self.0 |= !only_for_tests(&item.attrs) && attributes_hold_code(&item.attrs);
+        syn::visit::visit_impl_item_type(self, item);
+    }
+    fn visit_trait_item_const(&mut self, item: &'a syn::TraitItemConst) {
+        self.0 |= !only_for_tests(&item.attrs) && attributes_hold_code(&item.attrs);
+        let outer = std::mem::replace(&mut self.1, true);
+        syn::visit::visit_trait_item_const(self, item);
+        self.1 = outer;
+    }
+    fn visit_trait_item_type(&mut self, item: &'a syn::TraitItemType) {
+        self.0 |= !only_for_tests(&item.attrs) && attributes_hold_code(&item.attrs);
+        syn::visit::visit_trait_item_type(self, item);
+    }
+    fn visit_item(&mut self, item: &'a syn::Item) {
+        let attributes: &[syn::Attribute] = match item {
+            syn::Item::Const(item) => &item.attrs,
+            syn::Item::Enum(item) => &item.attrs,
+            syn::Item::Fn(item) => &item.attrs,
+            syn::Item::ForeignMod(item) => &item.attrs,
+            syn::Item::Impl(item) => &item.attrs,
+            syn::Item::Macro(item) => &item.attrs,
+            syn::Item::Mod(item) => &item.attrs,
+            syn::Item::Static(item) => &item.attrs,
+            syn::Item::Struct(item) => &item.attrs,
+            syn::Item::Trait(item) => &item.attrs,
+            syn::Item::TraitAlias(item) => &item.attrs,
+            syn::Item::Type(item) => &item.attrs,
+            syn::Item::Union(item) => &item.attrs,
+            syn::Item::Use(item) => &item.attrs,
+            _ => &[],
+        };
+        if !only_for_tests(attributes) {
+            self.0 |= matches!(item, syn::Item::Fn(_) | syn::Item::Verbatim(_));
+            self.0 |= attributes_hold_code(attributes);
+            // A `macro_rules!` definition alone is no code: what it expands to is reported where it is called.
+            let definition = matches!(item, syn::Item::Macro(item)
+                if item.ident.is_some() && item.mac.path.is_ident("macro_rules"));
+            if !definition {
+                let constant = matches!(item, syn::Item::Const(_) | syn::Item::Static(_));
+                let outer = std::mem::replace(&mut self.1, constant);
+                syn::visit::visit_item(self, item);
+                self.1 = outer;
+            }
+        }
+    }
+    fn visit_foreign_item_fn(&mut self, item: &'a syn::ForeignItemFn) {
+        self.0 |= !only_for_tests(&item.attrs) && attributes_hold_code(&item.attrs);
+    }
+    fn visit_impl_item(&mut self, item: &'a syn::ImplItem) {
+        self.0 |= matches!(item, syn::ImplItem::Verbatim(_));
+        syn::visit::visit_impl_item(self, item);
+    }
+    fn visit_trait_item(&mut self, item: &'a syn::TraitItem) {
+        self.0 |= matches!(item, syn::TraitItem::Verbatim(_));
+        syn::visit::visit_trait_item(self, item);
+    }
+    fn visit_impl_item_fn(&mut self, item: &'a syn::ImplItemFn) {
+        self.0 |= !only_for_tests(&item.attrs);
+    }
+    fn visit_trait_item_fn(&mut self, item: &'a syn::TraitItemFn) {
+        self.0 |= item.default.is_some() && !only_for_tests(&item.attrs);
+        self.0 |= item.default.is_none() && attributes_hold_code(&item.attrs);
+    }
+    fn visit_expr_closure(&mut self, _: &'a syn::ExprClosure) {
+        self.0 = true;
+    }
+    fn visit_expr_async(&mut self, _: &'a syn::ExprAsync) {
+        self.0 = true;
+    }
+    fn visit_macro(&mut self, call: &'a syn::Macro) {
+        let mut names = call.path.segments.iter().map(|part| part.ident.to_string());
+        let name = match (names.next(), names.next(), names.next()) {
+            (Some(name), None, _) => Some(name),
+            (Some(root), Some(name), None) if root == "core" || root == "std" => Some(name),
+            _ => None,
+        };
+        let value = name.is_some_and(|name| CONSTANT_MACROS.contains(&name.as_str()));
+        self.0 |= !(self.1 && value);
+    }
+}
+
+/// The language's own attributes: none of them adds code of its own.
+const BUILT_IN: [&str; 40] = [
+    "allow",
+    "automatically_derived",
+    "cfg",
+    "clippy",
+    "cold",
+    "crate_name",
+    "crate_type",
+    "deny",
+    "deprecated",
+    "derive",
+    "diagnostic",
+    "doc",
+    "expect",
+    "export_name",
+    "feature",
+    "forbid",
+    "ignore",
+    "inline",
+    "link",
+    "link_name",
+    "link_section",
+    "macro_export",
+    "macro_use",
+    "must_use",
+    "no_builtins",
+    "no_implicit_prelude",
+    "no_main",
+    "no_mangle",
+    "no_std",
+    "non_exhaustive",
+    "path",
+    "recursion_limit",
+    "repr",
+    "rustfmt",
+    "should_panic",
+    "target_feature",
+    "track_caller",
+    "used",
+    "warn",
+    "windows_subsystem",
+];
+
+/// Whether an attribute on an item may be a macro that writes code. The language's own do not,
+/// nor does a derive (see [`holds_no_code`]); beside a derive, an attribute of one segment is
+/// guessed to be a helper of it. What a `cfg_attr` adds is judged like an attribute written there.
+fn attributes_hold_code(attributes: &[syn::Attribute]) -> bool {
+    fn added(meta: &syn::Meta, out: &mut Vec<Vec<String>>) {
+        let segments = meta.path().segments.iter();
+        let path = segments.map(|part| part.ident.to_string()).collect();
+        if meta.path().is_ident("cfg_attr") {
+            let parts = meta.require_list().and_then(|list| {
+                list.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+            });
+            match parts {
+                Ok(parts) => parts.iter().skip(1).for_each(|part| added(part, out)),
+                // Unreadable: judged by its own name, which is not built in.
+                Err(_) => out.push(path),
+            }
+        } else {
+            out.push(path);
+        }
+    }
+    let mut paths = Vec::new();
+    for attribute in attributes {
+        added(&attribute.meta, &mut paths);
+    }
+    let derived = paths.iter().any(|path| *path == ["derive"]);
+    paths.iter().any(|path| {
+        let built_in = path
+            .first()
+            .is_some_and(|name| BUILT_IN.contains(&name.as_str()));
+        !built_in && !(derived && path.len() == 1)
+    })
+}
+
+fn only_for_tests(attributes: &[syn::Attribute]) -> bool {
+    attributes.iter().any(|attribute| {
+        attribute.path().is_ident("cfg")
+            && attribute
+                .parse_args::<syn::Ident>()
+                .is_ok_and(|name| name == "test")
+    })
+}
+
+/// The refusal both gates give for a production source no report mentions.
+pub(crate) fn unmeasured_source_message(file: &str) -> String {
+    format!("{file}: not measured by this run although its syntax holds code")
+}
+
+/// Every production source below `directory`, relative to `root`.
+pub(crate) fn production_sources_below(
+    root: &Path,
+    directory: &Path,
+    ignores: &[String],
+) -> std::result::Result<BTreeSet<String>, String> {
+    let dir = absolutize(directory, root);
+    let mut out = BTreeSet::new();
+    if dir.is_dir() {
+        collect_production(root, &dir, ignores, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn collect_production(
+    root: &Path,
+    directory: &Path,
+    ignores: &[String],
+    out: &mut BTreeSet<String>,
+) -> std::result::Result<(), String> {
+    let entries = fs::read_dir(directory).map_err(|error| error.to_string())?;
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        let is_link = entry
+            .file_type()
+            .map(|kind| kind.is_symlink())
+            .unwrap_or(false);
+        if path.is_dir() && !is_link {
+            collect_production(root, &path, ignores, out)?;
+        } else if path.extension().and_then(|suffix| suffix.to_str()) == Some("rs") {
+            let Ok(rel_path) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel = rel_path.to_string_lossy().into_owned();
+            if is_production_source(root, &rel, ignores)? {
+                out.insert(rel);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The required sources beside one of the gates floor, paths and diff: every production source in
+/// `directory`, which must exist and hold one, is measured or holds no code by its syntax.
+pub(crate) fn check_require_sources(
+    root: &Path,
+    directory: &Path,
+    measured: &BTreeSet<String>,
+    ignores: &[String],
+) -> std::result::Result<(), String> {
+    let dir = absolutize(directory, root);
+    if !dir.is_dir() {
+        return Err(format!(
+            "require_sources directory {} does not exist",
+            directory.display()
+        ));
+    }
+    let wanted = production_sources_below(root, &dir, ignores)?;
+    if wanted.is_empty() {
+        return Err(format!(
+            "require_sources directory {} holds no source",
+            directory.display()
+        ));
+    }
+    let missing: Vec<String> = wanted
+        .into_iter()
+        .filter(|file| !measured.contains(file) && !holds_no_code(root, file))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Missing production sources: {}",
+            missing.join(", ")
+        ))
+    }
 }
 
 fn json_count(value: Option<&serde_json::Value>) -> Option<i64> {
@@ -733,6 +1142,35 @@ fn emitted_branches(
     Ok(())
 }
 
+/// The `data[].files[]` of a raw JSON export, checked once so no command
+/// reads the report before it is known to carry them: no `data`, no
+/// `files`, or a file without a name refuses here, for every command.
+fn checked_units(raw_json: &serde_json::Value) -> std::result::Result<Vec<Vec<String>>, String> {
+    let units = raw_json
+        .get("data")
+        .and_then(|data| data.as_array())
+        .filter(|units| !units.is_empty())
+        .ok_or("Expected a nonempty LLVM coverage export")?;
+    let mut out = Vec::new();
+    for unit in units {
+        let files = unit
+            .get("files")
+            .and_then(|files| files.as_array())
+            .ok_or("Expected a nonempty LLVM coverage export")?;
+        let mut names = Vec::new();
+        for file in files {
+            names.push(
+                file.get("filename")
+                    .and_then(|name| name.as_str())
+                    .ok_or("Expected a nonempty LLVM coverage export")?
+                    .to_owned(),
+            );
+        }
+        out.push(names);
+    }
+    Ok(out)
+}
+
 /// One LLVM execution's emitted production lines and branches: the raw JSON
 /// inventory, cross-checked against the LCOV report of the same execution.
 struct Evidence {
@@ -750,26 +1188,20 @@ fn evidence(
     root: &Path,
 ) -> std::result::Result<Evidence, String> {
     let root = resolve_root(root);
-    if raw_json.get("type").and_then(|kind| kind.as_str()) != Some("llvm.coverage.json.export")
-        || raw_json
-            .get("data")
-            .and_then(|data| data.as_array())
-            .is_none_or(|data| data.is_empty())
-    {
+    if raw_json.get("type").and_then(|kind| kind.as_str()) != Some("llvm.coverage.json.export") {
         return Err("Missing companion raw LLVM JSON".to_owned());
     }
+    let units =
+        checked_units(raw_json).map_err(|_| "Missing companion raw LLVM JSON".to_owned())?;
+    let data = raw_json["data"].as_array().expect("checked data array");
     let mut expected: BTreeMap<String, RawFile> = BTreeMap::new();
-    for unit in raw_json["data"].as_array().expect("checked data array") {
-        let items = unit.get("files").and_then(|files| files.as_array());
-        let Some(items) = items else {
-            return Err("Missing companion raw LLVM JSON".to_owned());
-        };
+    for (unit, names) in data.iter().zip(&units) {
+        let items = unit
+            .get("files")
+            .and_then(|files| files.as_array())
+            .expect("checked unit files");
         let mut unit_files: BTreeMap<PathBuf, String> = BTreeMap::new();
-        for item in items {
-            let filename = item.get("filename").and_then(|name| name.as_str());
-            let Some(filename) = filename else {
-                return Err("Missing companion raw LLVM JSON".to_owned());
-            };
+        for (item, filename) in items.iter().zip(names) {
             let path = source_path(filename, &root)?;
             if expected.contains_key(&path) {
                 return Err("Duplicate raw source".to_owned());
@@ -1027,8 +1459,10 @@ fn excluded<'a>(
     if !allowed.keys().all(|key| lines.contains_key(key)) {
         return Err("Exclusion absent from actual LLVM evidence".to_owned());
     }
-    if allowed.keys().any(|key| lines[key] != 0) {
-        return Err("Excluded line exercised; remove its exception".to_owned());
+    if let Some((file, line)) = allowed.keys().find(|key| lines[*key] != 0) {
+        return Err(format!(
+            "Excluded line exercised; remove its exception: {file}:{line}"
+        ));
     }
     for key in branches.keys() {
         if allowed.contains_key(&(key.0.clone(), key.1)) && !allowed_branches.contains_key(key) {
@@ -1041,8 +1475,10 @@ fn excluded<'a>(
     {
         return Err("Branch exclusion absent from actual LLVM evidence".to_owned());
     }
-    if allowed_branches.keys().any(|key| branches[key] != 0) {
-        return Err("Excluded branch exercised; remove its exception".to_owned());
+    if let Some((file, line, block, id)) = allowed_branches.keys().find(|key| branches[*key] != 0) {
+        return Err(format!(
+            "Excluded branch exercised; remove its exception: {file}:{line}:{block}:{id}"
+        ));
     }
     Ok(Excluded {
         applied: applied.len(),
@@ -1051,18 +1487,42 @@ fn excluded<'a>(
     })
 }
 
-/// Gate emitted production lines and branches from one LLVM execution.
-///
-/// Pure: reads repository files for exclusion evidence but no process
-/// environment. The `Err` message is the text after `Coverage gate: `.
-pub fn gate(
+/// The gaps of one LLVM execution after the source gate's cross-checks and
+/// the manifest's exclusions: for every measured file, how many emitted
+/// lines and branch arms are uncovered.
+pub(crate) struct SourceGaps {
+    /// Every file the reports measure.
+    pub(crate) files: BTreeSet<String>,
+    /// Uncovered `(lines, branch arms)` per measured file.
+    pub(crate) gaps: BTreeMap<String, (usize, usize)>,
+    /// The source gate's own output lines, for `gate` to print.
+    pub(crate) output: Vec<String>,
+    /// Uncovered lines, formatted as the source gate refuses with.
+    pub(crate) missing_lines: Vec<String>,
+    /// Uncovered branch arms, formatted as the source gate refuses with.
+    pub(crate) missing_branches: Vec<String>,
+    /// Uncovered emitted lines as data, `(file, line)`, sorted.
+    pub(crate) gap_lines: BTreeSet<(String, u64)>,
+    /// Uncovered emitted branch arms as data, `(file, line, block, id)`,
+    /// sorted.
+    pub(crate) gap_arms: BTreeSet<(String, u64, u64, u64)>,
+    /// Every emitted line as data, `(file, line)`, sorted.
+    pub(crate) emitted_lines: BTreeSet<(String, u64)>,
+    /// Every emitted branch arm as data, `(file, line, block, id)`, sorted.
+    pub(crate) emitted_arms: BTreeSet<(String, u64, u64, u64)>,
+}
+
+/// Cross-check the three reports and apply the exclusions of `target`,
+/// returning the uncovered lines and branch arms of each file. An
+/// unreadable, empty or inconsistent report refuses exactly as in [`gate`].
+pub(crate) fn source_gaps(
     lcov: &str,
     raw_json: &serde_json::Value,
     annotated: &str,
     root: &Path,
     exclusions: &[Exclusion],
     target: Target,
-) -> std::result::Result<Report, String> {
+) -> std::result::Result<SourceGaps, String> {
     let Evidence {
         root,
         files,
@@ -1146,6 +1606,18 @@ pub fn gate(
         .filter(|(_, count)| **count == 0)
         .map(|((file, line, block, id), _)| format!("('{file}', {line}, {block}, {id})"))
         .collect();
+    let gap_lines: BTreeSet<(String, u64)> = lines
+        .iter()
+        .filter(|(_, count)| **count == 0)
+        .map(|(key, _)| key.clone())
+        .collect();
+    let gap_arms: BTreeSet<(String, u64, u64, u64)> = branches
+        .iter()
+        .filter(|(_, count)| **count == 0)
+        .map(|(key, _)| key.clone())
+        .collect();
+    let emitted_lines: BTreeSet<(String, u64)> = lines.keys().cloned().collect();
+    let emitted_arms: BTreeSet<(String, u64, u64, u64)> = branches.keys().cloned().collect();
     let covered_lines = lines.len() - missing_lines.len();
     let covered_branches = branches.len() - missing_branches.len();
     if exclusions.is_empty() {
@@ -1162,14 +1634,104 @@ pub fn gate(
     report
         .output
         .push(format!("branches: {covered_branches}/{}", branches.len()));
-    if !missing_lines.is_empty() || !missing_branches.is_empty() {
+    let mut gaps: BTreeMap<String, (usize, usize)> = files
+        .iter()
+        .map(|file| (file.clone(), (0usize, 0usize)))
+        .collect();
+    for ((file, _), count) in &lines {
+        if *count == 0 {
+            if let Some(gap) = gaps.get_mut(file) {
+                gap.0 += 1;
+            }
+        }
+    }
+    for ((file, _, _, _), count) in &branches {
+        if *count == 0 {
+            if let Some(gap) = gaps.get_mut(file) {
+                gap.1 += 1;
+            }
+        }
+    }
+    Ok(SourceGaps {
+        files,
+        gaps,
+        output: report.output,
+        missing_lines,
+        missing_branches,
+        gap_lines,
+        gap_arms,
+        emitted_lines,
+        emitted_arms,
+    })
+}
+
+/// Gate emitted production lines and branches from one LLVM execution.
+///
+/// Pure: reads repository files for exclusion evidence but no process
+/// environment. The `Err` message is the text after `Coverage gate: `.
+pub fn gate(
+    lcov: &str,
+    raw_json: &serde_json::Value,
+    annotated: &str,
+    root: &Path,
+    exclusions: &[Exclusion],
+    target: Target,
+) -> std::result::Result<Report, String> {
+    let gaps = source_gaps(lcov, raw_json, annotated, root, exclusions, target)?;
+    if !gaps.missing_lines.is_empty() || !gaps.missing_branches.is_empty() {
         return Err(format!(
             "Uncovered source lines: [{}]; branches: [{}]",
-            missing_lines.join(", "),
-            missing_branches.join(", ")
+            gaps.missing_lines.join(", "),
+            gaps.missing_branches.join(", ")
         ));
     }
-    Ok(report)
+    Ok(Report {
+        output: gaps.output,
+    })
+}
+
+pub(crate) mod diff;
+pub(crate) mod floor_paths;
+
+pub use diff::diff as diff_gate;
+use floor_paths::floor_lower_plan;
+pub use floor_paths::{floor, floor_write, paths as paths_gate, FloorWrite};
+
+/// The manifest declarations the new gates share beyond exclusions.
+/// `require_sources` is not here: it is judged once, after both stages
+/// (see `produce`), so no single gate knows it.
+#[derive(Debug, Clone)]
+pub struct GateContext {
+    pub ignores: Vec<String>,
+    /// The flag-given diff base, when this context carries one.
+    pub base: Option<String>,
+    /// The paths gate's `full` list, when this context carries one.
+    pub full: Vec<String>,
+    /// The environment the run was given; the diff gate reads its base from it.
+    pub environment: Environment,
+    /// A run of two executions judges unmeasured files once, after both.
+    pub defer_unmeasured: bool,
+}
+
+impl GateContext {
+    fn from_config(config: &Config, environment: Environment, base: Option<String>) -> Self {
+        let mut ignores = ignore_regexes(&config.llvm_cov_arguments());
+        ignores.extend(ignore_regexes(&config.report_arguments()));
+        Self {
+            ignores,
+            base,
+            full: config.full.clone().unwrap_or_default(),
+            environment,
+            defer_unmeasured: false,
+        }
+    }
+}
+
+/// A lowered floor awaiting the end of a run.
+pub(crate) struct FloorPlan {
+    pub(crate) path: PathBuf,
+    pub(crate) rows: BTreeMap<String, (usize, usize)>,
+    pub(crate) output: Vec<String>,
 }
 
 /// The declared exclusions the totals gate accounts for, with the LCOV report
@@ -1243,11 +1805,11 @@ fn accounted(
     if !failures.is_empty() {
         return Err(failures.join("; "));
     }
+    let names = checked_units(raw_json)?;
     let mut units = Vec::new();
-    for unit in raw_json["data"].as_array().expect("checked data array") {
+    for unit_names in &names {
         let mut sum = [[0i64; 3]; 2];
-        for item in unit["files"].as_array().expect("checked unit files") {
-            let name = item["filename"].as_str().expect("checked file name");
+        for name in unit_names {
             let file = source_path(name, &evidence.root)?;
             let tallies = per_file.get(file.as_str()).copied().unwrap_or_default();
             for (total, tally) in sum.iter_mut().zip(tallies) {
@@ -1261,53 +1823,81 @@ fn accounted(
     Ok(units)
 }
 
+/// The standalone walk of 0.1.3: every `.rs` below `directory`, absolute.
+fn collect_sources(
+    root: &Path,
+    directory: &Path,
+    out: &mut BTreeSet<String>,
+) -> std::result::Result<(), String> {
+    let entries = fs::read_dir(directory).map_err(|error| error.to_string())?;
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        let is_link = entry
+            .file_type()
+            .map(|kind| kind.is_symlink())
+            .unwrap_or(false);
+        if path.is_dir() && !is_link {
+            collect_sources(root, &path, out)?;
+        } else if path.extension().and_then(|suffix| suffix.to_str()) == Some("rs") {
+            out.insert(absolutize(&path, root).to_string_lossy().into_owned());
+        }
+    }
+    Ok(())
+}
+
 /// Gate exact LLVM line and branch counts, without rounded percentages.
 ///
 /// With `require_sources`, every `**/*.rs` below that directory (resolved
-/// against the current directory) must appear among the report's file names.
-/// With `exclusions` of which at least one names its target, every emitted
-/// line and arm must be executed or excluded, each excluded one a real
-/// unexecuted one of the same execution (see [`accounted`]); otherwise every
-/// raw JSON count must be covered exactly. Each returned string is one stdout
-/// line.
+/// against the current directory) must appear among the report's file
+/// names, whether it holds code or not. With `exclusions` of which at
+/// least one names its target, every emitted line and arm must be executed
+/// or excluded, each excluded one a real unexecuted one of the same
+/// execution (see [`accounted`]); otherwise every raw JSON count must be
+/// covered exactly. Each returned string is one stdout line.
 pub fn totals(
     raw_json: &serde_json::Value,
     require_sources: Option<&Path>,
     exclusions: Option<&TotalsExclusions<'_>>,
 ) -> std::result::Result<Vec<String>, String> {
-    if raw_json.get("type").and_then(|kind| kind.as_str()) != Some("llvm.coverage.json.export")
-        || raw_json
-            .get("data")
-            .and_then(|data| data.as_array())
-            .is_none_or(|data| data.is_empty())
+    if raw_json.get("type").and_then(|kind| kind.as_str()) != Some("llvm.coverage.json.export") {
+        return Err("Expected a nonempty LLVM coverage export".to_owned());
+    }
+    if raw_json
+        .get("data")
+        .and_then(|data| data.as_array())
+        .is_none_or(|data| data.is_empty())
     {
         return Err("Expected a nonempty LLVM coverage export".to_owned());
     }
-    if let Some(directory) = require_sources {
+    // The 0.1.3 walk lives only when sources are required: a unit without
+    // `files` then refuses as before, a totals-only export without the
+    // flag carries no names and passes to the counts below.
+    let units = if require_sources.is_some() {
+        Some(checked_units(raw_json)?)
+    } else {
+        None
+    };
+    if let Some((directory, units)) = require_sources.zip(units.as_ref()) {
         let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
         let root = absolutize(directory, &cwd);
         let mut wanted: BTreeSet<String> = BTreeSet::new();
         if root.is_dir() {
             collect_sources(&root, &root, &mut wanted)?;
         }
-        let mut observed: BTreeSet<String> = BTreeSet::new();
-        for unit in raw_json["data"].as_array().expect("checked data array") {
-            let files = unit.get("files").and_then(|files| files.as_array());
-            let Some(files) = files else {
-                return Err("Expected a nonempty LLVM coverage export".to_owned());
-            };
-            for file in files {
-                let Some(name) = file.get("filename").and_then(|name| name.as_str()) else {
-                    return Err("Expected a nonempty LLVM coverage export".to_owned());
-                };
-                observed.insert(
-                    absolutize(Path::new(name), &cwd)
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-        }
-        let missing: Vec<String> = wanted.difference(&observed).cloned().collect();
+        let observed: BTreeSet<String> = units
+            .iter()
+            .flatten()
+            .map(|name| {
+                absolutize(Path::new(name), &cwd)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let missing: Vec<String> = wanted
+            .into_iter()
+            .filter(|file| !observed.contains(file))
+            .collect();
         if !missing.is_empty() {
             return Err(format!(
                 "Missing production sources: {}",
@@ -1315,6 +1905,13 @@ pub fn totals(
             ));
         }
     }
+    totals_with(raw_json, exclusions)
+}
+
+fn totals_with(
+    raw_json: &serde_json::Value,
+    exclusions: Option<&TotalsExclusions<'_>>,
+) -> std::result::Result<Vec<String>, String> {
     let declared = exclusions.filter(|declared| {
         declared.exclusions.iter().any(|entry| {
             entry
@@ -1355,7 +1952,6 @@ pub fn totals(
                 lines += count;
             }
             match &accounted {
-                // Every file balanced in `accounted`, so its unit does as well.
                 Some(units) => {
                     let [executed, emitted, excluded] = units[index][slot];
                     output.push(format!(
@@ -1378,28 +1974,6 @@ pub fn totals(
         return Err(failures.join("; "));
     }
     Ok(output)
-}
-
-fn collect_sources(
-    root: &Path,
-    directory: &Path,
-    out: &mut BTreeSet<String>,
-) -> std::result::Result<(), String> {
-    let entries = fs::read_dir(directory).map_err(|error| error.to_string())?;
-    for entry in entries {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let path = entry.path();
-        let is_link = entry
-            .file_type()
-            .map(|kind| kind.is_symlink())
-            .unwrap_or(false);
-        if path.is_dir() && !is_link {
-            collect_sources(root, &path, out)?;
-        } else if path.extension().and_then(|suffix| suffix.to_str()) == Some("rs") {
-            out.insert(absolutize(&path, root).to_string_lossy().into_owned());
-        }
-    }
-    Ok(())
 }
 
 /// Move a JSON value into TOML. Legacy exclusion files only carry strings,
@@ -1616,6 +2190,55 @@ pub enum Action {
         #[arg(long)]
         require_sources: Option<PathBuf>,
     },
+    /// Gate the uncovered lines and branch arms of one LLVM execution
+    /// against its floor file; with `--write`, write that floor file from
+    /// the reports instead, raising numbers and adding rows as needed.
+    Floor {
+        /// LCOV report from `cargo llvm-cov report --lcov`.
+        lcov: PathBuf,
+        /// Companion raw JSON export from `cargo llvm-cov --json`.
+        json: PathBuf,
+        /// Same-execution annotated text report from `cargo llvm-cov report --text`.
+        annotated: PathBuf,
+        /// Coverage target (floor file `coverage-floor.<target>.tsv`).
+        #[arg(default_value = "native")]
+        target: String,
+        /// Write the floor file from the reports, instead of only judging.
+        #[arg(long)]
+        write: bool,
+        /// Repository root the reports and exclusions resolve against.
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Manifest carrying `[[coverage.exclusions]]`.
+        #[arg(long, default_value = ".ci/ccid.toml")]
+        manifest: PathBuf,
+        /// Every `**/*.rs` below this directory must be measured.
+        #[arg(long)]
+        require_sources: Option<PathBuf>,
+    },
+    /// Gate every emitted line and branch arm added or changed since the
+    /// base commit (`--base`, else `CCID_PUSH_BEFORE`, else the merge base
+    /// of `HEAD` with `origin/HEAD` or `origin/main`).
+    Diff {
+        /// LCOV report from `cargo llvm-cov report --lcov`.
+        lcov: PathBuf,
+        /// Companion raw JSON export from `cargo llvm-cov --json`.
+        json: PathBuf,
+        /// Same-execution annotated text report from `cargo llvm-cov report --text`.
+        annotated: PathBuf,
+        /// Coverage target the exclusions apply to.
+        #[arg(default_value = "native")]
+        target: String,
+        /// Repository root the reports and exclusions resolve against.
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Manifest carrying `[[coverage.exclusions]]`.
+        #[arg(long, default_value = ".ci/ccid.toml")]
+        manifest: PathBuf,
+        /// Base commit the changed lines are judged against.
+        #[arg(long)]
+        base: Option<String>,
+    },
     /// Convert a legacy coverage-exclusions JSON file to manifest TOML.
     ConvertExclusions {
         /// Legacy `.github/coverage-exclusions.json` or `docs/coverage-exclusions.json`.
@@ -1663,6 +2286,66 @@ struct ManifestFile {
     coverage: Option<Config>,
 }
 
+/// The reports, the target and the exclusions a command judges.
+struct Judged {
+    root: PathBuf,
+    target: Target,
+    lcov: String,
+    raw: serde_json::Value,
+    annotated: String,
+    exclusions: Vec<Exclusion>,
+    context: GateContext,
+    require_sources: Option<String>,
+}
+
+impl Judged {
+    /// The inner error is the text of a refusal; an invalid manifest is the outer one.
+    fn read(
+        target: &str,
+        repo: &Path,
+        reports: [&PathBuf; 3],
+        manifest: &Path,
+    ) -> Result<std::result::Result<Self, String>> {
+        let Ok(target) = Target::from_str(target) else {
+            return Ok(Err("Unknown coverage target".to_owned()));
+        };
+        let root = resolve_root(repo);
+        let read = |path: &PathBuf| {
+            let absolute = absolutize(path, &root);
+            fs::read_to_string(&absolute)
+                .map_err(|error| format!("{}: {error}", absolute.display()))
+        };
+        let read_all = || {
+            let [lcov, json, annotated] = reports;
+            let (lcov, json, annotated) = (read(lcov)?, read(json)?, read(annotated)?);
+            let raw = serde_json::from_str(&json).map_err(|error| error.to_string())?;
+            Ok((lcov, raw, annotated))
+        };
+        let (lcov, raw, annotated) = match read_all() {
+            Ok(texts) => texts,
+            Err(message) => return Ok(Err(message)),
+        };
+        let config = load_config(&absolutize(manifest, &root))?;
+        let require_sources = config.require_sources.clone();
+        let context = GateContext::from_config(&config, std::env::vars_os().collect(), None);
+        Ok(Ok(Self {
+            root,
+            target,
+            lcov,
+            raw,
+            annotated,
+            exclusions: config.exclusions,
+            context,
+            require_sources,
+        }))
+    }
+}
+
+fn refused(message: &str) -> Result<u8> {
+    eprintln!("Coverage gate: {message}");
+    Ok(1)
+}
+
 /// Run one coverage subcommand. `Ok(code)` is the process exit code;
 /// gate refusals print `Coverage gate: <message>` and return `Ok(1)`.
 pub fn run(action: Action) -> Result<u8> {
@@ -1676,53 +2359,18 @@ pub fn run(action: Action) -> Result<u8> {
             repo,
             manifest,
         } => {
-            let target = Target::from_str(&target);
-            let Ok(target) = target else {
-                eprintln!("Coverage gate: Unknown coverage target");
-                return Ok(1);
+            let judged = match Judged::read(&target, &repo, [&lcov, &json, &annotated], &manifest)?
+            {
+                Ok(judged) => judged,
+                Err(message) => return refused(&message),
             };
-            let root = resolve_root(&repo);
-            let read = |path: &PathBuf| {
-                let absolute = absolutize(path, &root);
-                fs::read_to_string(&absolute)
-                    .map_err(|error| format!("{}: {error}", absolute.display()))
-            };
-            let lcov_text = match read(&lcov) {
-                Ok(text) => text,
-                Err(error) => {
-                    eprintln!("Coverage gate: {error}");
-                    return Ok(1);
-                }
-            };
-            let json_text = match read(&json) {
-                Ok(text) => text,
-                Err(error) => {
-                    eprintln!("Coverage gate: {error}");
-                    return Ok(1);
-                }
-            };
-            let annotated_text = match read(&annotated) {
-                Ok(text) => text,
-                Err(error) => {
-                    eprintln!("Coverage gate: {error}");
-                    return Ok(1);
-                }
-            };
-            let raw: serde_json::Value = match serde_json::from_str(&json_text) {
-                Ok(raw) => raw,
-                Err(error) => {
-                    eprintln!("Coverage gate: {error}");
-                    return Ok(1);
-                }
-            };
-            let exclusions = load_config(&absolutize(&manifest, &root))?.exclusions;
             match gate(
-                &lcov_text,
-                &raw,
-                &annotated_text,
-                &root,
-                &exclusions,
-                target,
+                &judged.lcov,
+                &judged.raw,
+                &judged.annotated,
+                &judged.root,
+                &judged.exclusions,
+                judged.target,
             ) {
                 Ok(report) => {
                     for line in report.output {
@@ -1757,6 +2405,133 @@ pub fn run(action: Action) -> Result<u8> {
             match totals(&raw, require_sources.as_deref(), None) {
                 Ok(output) => {
                     for line in output {
+                        println!("{line}");
+                    }
+                    Ok(0)
+                }
+                Err(message) => {
+                    eprintln!("Coverage gate: {message}");
+                    Ok(1)
+                }
+            }
+        }
+        Action::Floor {
+            lcov,
+            json,
+            annotated,
+            target,
+            write,
+            repo,
+            manifest,
+            require_sources,
+        } => {
+            let judged = match Judged::read(&target, &repo, [&lcov, &json, &annotated], &manifest)?
+            {
+                Ok(judged) => judged,
+                Err(message) => return refused(&message),
+            };
+            let default_dir = judged.require_sources.clone();
+            let required_dir: Option<PathBuf> = require_sources
+                .clone()
+                .or_else(|| default_dir.as_ref().map(PathBuf::from))
+                .map(|d| {
+                    if d.is_absolute() {
+                        d
+                    } else {
+                        judged.root.join(d)
+                    }
+                });
+            let required_check = |raw: &serde_json::Value| -> std::result::Result<(), String> {
+                match &required_dir {
+                    Some(dir) => {
+                        let units = checked_units(raw)?;
+                        let mut measured = BTreeSet::new();
+                        for names in &units {
+                            for name in names {
+                                measured.insert(source_path(name, &judged.root)?);
+                            }
+                        }
+                        check_require_sources(&judged.root, dir, &measured, &judged.context.ignores)
+                    }
+                    None => Ok(()),
+                }
+            };
+            if write {
+                match required_check(&judged.raw).and_then(|()| {
+                    floor_write(
+                        &judged.lcov,
+                        &judged.raw,
+                        &judged.annotated,
+                        &judged.root,
+                        &judged.exclusions,
+                        judged.target,
+                        &judged.context,
+                    )
+                }) {
+                    Ok(written) => {
+                        for line in written.output {
+                            println!("{line}");
+                        }
+                        Ok(0)
+                    }
+                    Err(message) => {
+                        eprintln!("Coverage gate: {message}");
+                        Ok(1)
+                    }
+                }
+            } else {
+                match required_check(&judged.raw).and_then(|()| {
+                    floor(
+                        &judged.lcov,
+                        &judged.raw,
+                        &judged.annotated,
+                        &judged.root,
+                        &judged.exclusions,
+                        judged.target,
+                        &judged.context,
+                    )
+                }) {
+                    Ok(lines) => {
+                        for line in lines {
+                            println!("{line}");
+                        }
+                        Ok(0)
+                    }
+                    Err(message) => {
+                        eprintln!("Coverage gate: {message}");
+                        Ok(1)
+                    }
+                }
+            }
+        }
+        Action::Diff {
+            lcov,
+            json,
+            annotated,
+            target,
+            repo,
+            manifest,
+            base,
+        } => {
+            let judged = match Judged::read(&target, &repo, [&lcov, &json, &annotated], &manifest)?
+            {
+                Ok(judged) => judged,
+                Err(message) => return refused(&message),
+            };
+            let mut diff_config_context = judged.context.clone();
+            diff_config_context.base = base.clone();
+            let diff_context = &diff_config_context;
+            match diff_gate(
+                &judged.lcov,
+                &judged.raw,
+                &judged.annotated,
+                &judged.root,
+                &judged.exclusions,
+                judged.target,
+                diff_context,
+            ) {
+                Ok(lines) => {
+                    for line in lines {
                         println!("{line}");
                     }
                     Ok(0)
@@ -1951,8 +2726,26 @@ fn execute(command: &[OsString], environment: &Environment, root: &Path) -> Resu
     Ok(false)
 }
 
-/// The gates of one run over its three reports; prints like `gate` and `totals`.
-fn run_gates(root: &Path, reports: &Path, config: &Config, gates: &[Gate], target: Target) -> u8 {
+/// Whether a gate newer than 0.1.3 is named: only then are the required sources judged by the
+/// stricter rule of [`check_require_sources`].
+fn strict(gates: &[Gate]) -> bool {
+    gates
+        .iter()
+        .any(|gate| matches!(gate, Gate::Floor | Gate::Paths | Gate::Diff))
+}
+
+/// The gates of one run over its three reports; prints like `gate` and
+/// `totals`. Returns the lowered floor plan, if the floor gate ran, for
+/// `produce` to write after both stages passed, and the files this stage
+/// measured; writes nothing itself.
+fn run_gates(
+    root: &Path,
+    reports: &Path,
+    config: &Config,
+    gates: &[Gate],
+    target: Target,
+    environment: &Environment,
+) -> (u8, Option<FloorPlan>, BTreeSet<String>) {
     let mut texts = Vec::new();
     for name in REPORTS {
         let path = reports.join(name);
@@ -1960,7 +2753,7 @@ fn run_gates(root: &Path, reports: &Path, config: &Config, gates: &[Gate], targe
             Ok(text) => texts.push(text),
             Err(error) => {
                 eprintln!("Coverage gate: {}: {error}", path.display());
-                return 1;
+                return (1, None, BTreeSet::new());
             }
         }
     }
@@ -1968,27 +2761,68 @@ fn run_gates(root: &Path, reports: &Path, config: &Config, gates: &[Gate], targe
         Ok(raw) => raw,
         Err(error) => {
             eprintln!("Coverage gate: {error}");
-            return 1;
+            return (1, None, BTreeSet::new());
         }
     };
+    let mut context = GateContext::from_config(config, environment.clone(), None);
+    context.defer_unmeasured = config.wasm.is_some();
+    let mut plan: Option<FloorPlan> = None;
+    let mut measured: BTreeSet<String> = BTreeSet::new();
     for selected in gates {
-        let outcome = match selected {
-            Gate::Totals => {
-                let required = config
-                    .require_sources
-                    .as_ref()
-                    .map(|directory| root.join(directory));
-                let declared = TotalsExclusions {
-                    lcov: &texts[1],
+        let outcome =
+            match selected {
+                Gate::Totals => {
+                    let declared_exclusions = TotalsExclusions {
+                        lcov: &texts[1],
+                        root,
+                        exclusions: &config.exclusions,
+                        target,
+                    };
+                    // Beside a new gate `produce` judges the sources, over both stages.
+                    let required = config.require_sources.as_ref().filter(|_| !strict(gates));
+                    totals(
+                        &raw,
+                        required.map(|directory| root.join(directory)).as_deref(),
+                        Some(&declared_exclusions),
+                    )
+                }
+                Gate::Diff => diff_gate(
+                    &texts[1],
+                    &raw,
+                    &texts[2],
                     root,
-                    exclusions: &config.exclusions,
+                    &config.exclusions,
                     target,
-                };
-                totals(&raw, required.as_deref(), Some(&declared))
+                    &context,
+                ),
+                Gate::Source => gate(&texts[1], &raw, &texts[2], root, &config.exclusions, target)
+                    .map(|r| r.output),
+                Gate::Floor => {
+                    source_gaps(&texts[1], &raw, &texts[2], root, &config.exclusions, target)
+                        .and_then(|gaps| {
+                            measured = gaps.files.clone();
+                            plan = Some(floor_lower_plan(&gaps.gaps, root, target, &context)?);
+                            Ok(vec![])
+                        })
+                }
+                Gate::Paths => paths_gate(
+                    &texts[1],
+                    &raw,
+                    &texts[2],
+                    root,
+                    &config.exclusions,
+                    target,
+                    &context,
+                ),
+            };
+        // What the new gates and their required sources look at.
+        if strict(gates) && selected != &Gate::Floor {
+            if let Ok(gaps) =
+                source_gaps(&texts[1], &raw, &texts[2], root, &config.exclusions, target)
+            {
+                measured = gaps.files;
             }
-            Gate::Source => gate(&texts[1], &raw, &texts[2], root, &config.exclusions, target)
-                .map(|report| report.output),
-        };
+        }
         match outcome {
             Ok(lines) => {
                 for line in lines {
@@ -1997,8 +2831,27 @@ fn run_gates(root: &Path, reports: &Path, config: &Config, gates: &[Gate], targe
             }
             Err(message) => {
                 eprintln!("Coverage gate: {message}");
-                return 1;
+                return (1, None, measured);
             }
+        }
+    }
+    (0, plan, measured)
+}
+
+fn write_plans(plans: Vec<FloorPlan>) -> u8 {
+    for plan in plans {
+        let root = plan
+            .path
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        if let Err(error) = floor_paths::write_floor_rows(&root, &plan.path, &plan.rows) {
+            eprintln!("Coverage gate: {}: {error}", plan.path.display());
+            return 1;
+        }
+        for line in plan.output {
+            println!("{line}");
         }
     }
     0
@@ -2094,8 +2947,13 @@ fn produce(
             }
         }
     }
+    let mut plans: Vec<FloorPlan> = Vec::new();
+    let mut measured: BTreeSet<String> = BTreeSet::new();
     if matches!(outcome, Ok(0)) {
-        outcome = Ok(run_gates(root, root, config, gates, target));
+        let (code, plan, files) = run_gates(root, root, config, gates, target, environment);
+        outcome = Ok(code);
+        plans.extend(plan);
+        measured = files;
     }
     if matches!(outcome, Ok(0)) {
         if let Some(wasm) = &config.wasm {
@@ -2104,8 +2962,34 @@ fn produce(
                     "[coverage.wasm] runs with --target native: the wasm execution is gated as wasm itself",
                 ));
             }
-            outcome = wasm_stage(root, wasm, config, gates, &child, &parent);
+            let (code, plan, files) = wasm_stage(root, wasm, config, gates, &child, &parent)?;
+            outcome = Ok(code);
+            plans.extend(plan);
+            measured.extend(files);
         }
+    }
+    if matches!(outcome, Ok(0)) {
+        // Beside a new gate, the required sources are judged once, here, against the union of
+        // the files both stages mention.
+        let context = GateContext::from_config(config, environment.clone(), None);
+        let mut problem: Option<String> = None;
+        if let Some(dir) = config.require_sources.as_ref().filter(|_| strict(gates)) {
+            if let Err(message) =
+                check_require_sources(root, Path::new(dir), &measured, &context.ignores)
+            {
+                problem = Some(message);
+            }
+        }
+        if problem.is_none() && config.wasm.is_some() {
+            problem = unmeasured_in_both(root, config, gates, &context, &measured).err();
+        }
+        if let Some(message) = problem {
+            eprintln!("Coverage gate: {message}");
+            outcome = Ok(1);
+        }
+    }
+    if matches!(outcome, Ok(0)) {
+        outcome = Ok(write_plans(plans));
     }
     let kept = directory.path().to_path_buf();
     if let Err(error) = directory.close() {
@@ -2120,6 +3004,36 @@ fn produce(
     outcome
 }
 
+/// The unmeasured files of the `diff` and `paths` gates, judged against what
+/// the native and the wasm execution measured together.
+fn unmeasured_in_both(
+    root: &Path,
+    config: &Config,
+    gates: &[Gate],
+    context: &GateContext,
+    measured: &BTreeSet<String>,
+) -> std::result::Result<(), String> {
+    if gates.contains(&Gate::Diff) {
+        let before = context
+            .environment
+            .get(OsStr::new("CCID_PUSH_BEFORE"))
+            .map(|value| value.to_string_lossy().into_owned());
+        let (base, _) = diff::resolved_base(root, None, before.as_deref(), &context.ignores)?;
+        diff::refuse_unmeasured(root, &base, measured, &context.ignores)?;
+    }
+    if gates.contains(&Gate::Paths) {
+        let mut refusals = Vec::new();
+        for entry in config.full.iter().flatten() {
+            let entry = entry.trim_end_matches('/');
+            floor_paths::unmeasured_entry(root, entry, measured, &context.ignores, &mut refusals)?;
+        }
+        if !refusals.is_empty() {
+            return Err(refusals.join("; "));
+        }
+    }
+    Ok(())
+}
+
 /// The wasm execution: run the repository's command into a private report directory and gate
 /// its reports with target `wasm`. The directory is removed in every case.
 fn wasm_stage(
@@ -2129,7 +3043,7 @@ fn wasm_stage(
     gates: &[Gate],
     child: &Environment,
     parent: &Path,
-) -> Result<u8> {
+) -> Result<(u8, Option<FloorPlan>, BTreeSet<String>)> {
     let out = tempfile::Builder::new()
         .prefix("ccid-coverage-wasm-")
         .tempdir_in(parent)?;
@@ -2156,8 +3070,15 @@ fn wasm_stage(
     );
     let argv: Vec<OsString> = wasm.command.iter().map(OsString::from).collect();
     let outcome = match execute(&argv, &environment, root) {
-        Ok(true) => Ok(run_gates(root, out.path(), config, gates, Target::Wasm)),
-        Ok(false) => Ok(1),
+        Ok(true) => Ok(run_gates(
+            root,
+            out.path(),
+            config,
+            gates,
+            Target::Wasm,
+            child,
+        )),
+        Ok(false) => Ok((1, None, BTreeSet::new())),
         Err(error) => Err(error),
     };
     out.close()?;

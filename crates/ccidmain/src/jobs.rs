@@ -209,6 +209,9 @@ pub struct Plan {
     /// false, so inventories of manifests that do not use `"push"` render byte-identical.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub history_push_only: bool,
+    /// A check of the job runs the diff coverage gate: `job-run` fetches what its base needs and names a new branch to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history_diff: bool,
     /// The `portable-paths` standard check runs inside this job after its own command, in this mode; skipped when absent (the check is then a declared check of the job, or a job of its own).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fold_portable_paths: Option<String>,
@@ -611,6 +614,11 @@ pub(crate) fn plan_parsed(
         scheduler: effective,
         history,
         history_push_only,
+        history_diff: crate::has_diff_gate(manifest)
+            && checks
+                .iter()
+                .filter_map(|check| manifest.checks.get(check))
+                .any(|check| check.history.is_some() && crate::runs_coverage(check)),
         fold_portable_paths: job.fold_portable_paths.clone(),
         submodules: job.submodules,
         checks,

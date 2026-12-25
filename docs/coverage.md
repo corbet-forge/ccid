@@ -2,7 +2,10 @@
 
 `ccid coverage run` produces the three reports of one `cargo llvm-cov`
 execution and runs the declared gates on them. `ccid coverage gate` and
-`ccid coverage totals` evaluate reports a repository produced itself.
+`ccid coverage totals` evaluate reports a repository produced itself;
+`ccid coverage floor` judges or writes the floor of reports made the same
+way, and `ccid coverage diff` judges the changed lines of reports made the
+same way.
 
 ## Run
 
@@ -42,8 +45,9 @@ the shared verify scripts:
 | `llvm_cov` | `["--workspace", "--all-features", "--branch", "--no-cfg-coverage", "--no-cfg-coverage-nightly", "--ignore-filename-regex", "/tests/"]` | Arguments of the execution |
 | `report` | `["--branch", "--ignore-filename-regex", "/tests/"]` | Arguments of both reports |
 | `text` | `[]` | Extra arguments of the text report only (for example `["--show-instantiations"]`) |
-| `gates` | `["source"]` | Ordered subset of `"totals"`, `"source"`; empty, unknown or repeated names are refused |
-| `require_sources` | none | The totals gate's `--require-sources`, relative to `--repo`; needs `"totals"` in `gates`; holds next to exclusions, which the totals gate accounts for (see [Totals gate](#totals-gate)) |
+| `gates` | `["source"]` | Ordered subset of `"totals"`, `"source"`, `"floor"`, `"paths"`, `"diff"`; empty, unknown or repeated names are refused; `"source"` and `"floor"` cannot run together, and neither can `"source"` and `"diff"` |
+| `full` | none | The paths gate's files or folders that must be covered completely, relative to `--repo`; needs `"paths"` in `gates`, and `"paths"` needs `full` |
+| `require_sources` | none | Every `**/*.rs` below this directory (relative to `--repo`) must be measured, unless its syntax holds no code (see below); needs `"totals"`, `"floor"`, `"paths"` or `"diff"` in `gates`; holds next to exclusions, which the totals gate accounts for (see [Totals gate](#totals-gate) and [Floor gate](#floor-gate)) |
 | `wasm` | none | `[coverage.wasm]`: see below |
 | `artifacts` | `false` | Copy the reports that exist to `$ARTIFACT_ROOT` after the run, also on failure |
 
@@ -53,6 +57,27 @@ Arguments the run sets itself (`--json`, `--lcov`, `--text`, `--html`,
 Both gates of one repository read the reports of the one execution; there is
 never a second build for the second gate. A manifest without these keys keys
 and renders exactly as before.
+
+A production source no report mentions is refused by `diff` (when changed or
+new), by `paths` (below a `full` folder) and by `require_sources` next to a
+new gate, unless its syntax holds no code: it parses, and no function with a
+body, closure, macro call, async block or attribute macro (on an item, an
+associated constant or type, a `use`, an `extern` block or a function in it,
+or the file itself) stands outside
+`#[cfg(test)]`. Derives and the language's own attributes are no code. Beside a
+derive, an attribute of one segment is taken for a helper of it: that is a
+guess, and it can excuse a file whose attribute is in fact a macro that writes
+code. A `macro_rules!` definition is no code, nor are `cfg!`, `column!`,
+`concat!`, `env!`, `file!`, `include_bytes!`, `include_str!`, `line!`,
+`module_path!`, `option_env!` and `stringify!` in the value of a constant or a
+static; every other macro call is code. For these three, `examples/` and
+`benches/` are no production source, as `tests/` is not: cargo-llvm-cov leaves
+them out of its report. A file built for one platform only is refused when
+changed, and `--ignore-filename-regex` is the way to declare it.
+`#[cfg(windows)]` excuses nothing, and a file that does not parse is
+refused. A run judges this against the union of the files both executions
+mention, `diff` and `paths` included, after both passed their gates; `gate`,
+`floor` and `diff` on finished reports know only their own reports.
 
 Outcomes: gate output on stdout as below; a failing tool prints
 `ccid coverage run: <command> failed (exit N)` and exits 1, the first gate
@@ -184,7 +209,8 @@ Checks exact LLVM line and branch counts per unit: each unit prints
 `lines: <covered>/<count>` and `branches: <covered>/<count>`, and any
 shortfall refuses. With `--require-sources`, every `**/*.rs` below `DIR`
 (resolved against the current directory) must appear among the report's file
-names, else `Missing production sources: <sorted absolute paths>`. Refusals
+names (this command, and a run whose gates
+are only `totals` and `source`, excuse no file for holding no code), else `Missing production sources: <sorted absolute paths>`. Refusals
 print `Coverage gate: <message>` and exit 1.
 
 Inside `ccid coverage run`, the totals gate accounts for the declared
@@ -208,6 +234,179 @@ group that maps it (an async fn and its body closure share lines) and a
 group's arms by its best instantiation. On a real report the summary said
 3497 lines and 468 arms for 3339 `DA` lines and 468 `BRDA` arms, of which
 3317 lines and 399 arms executed but only 367 arms by the summary.
+
+## Floor gate
+
+```sh
+ccid coverage floor <LCOV> <JSON> <ANNOTATED> [TARGET]
+ccid coverage floor --write <LCOV> <JSON> <ANNOTATED> [TARGET]
+```
+
+The three reports are the source gate's and are cross-checked exactly as
+there, and the manifest's exclusions apply as there. From the uncovered
+lines and branch arms of each file the gate holds the floor file
+`.ci/coverage-floor.<target>.tsv` (`TARGET` is `native` by default, `wasm`
+for the wasm execution): a first comment line naming the command that
+writes it, then one row per source file with a gap, sorted by path,
+`<path>TAB<uncovered lines>TAB<uncovered branch arms>` with numbers, never
+percentages. A file may not have more uncovered lines or branch arms than
+its row says; a file without a row has 0 and 0, so a new file starts at
+full coverage.
+
+Every refusal prints `Coverage gate: <message>` and exits 1, naming the
+file and both numbers: no floor file (the write command is named); a line
+that does not parse; a path twice; a row out of order; a path outside the
+repository or not a production Rust source; more gaps than the row says; a
+row for a file that exists in the tree, holds code and is not in the report —
+"not measured" is never "no gap" (a file whose syntax holds no code has nothing
+to measure: its row is dropped like that of a gone file); and a row for a file that no longer exists,
+which names `ccid coverage floor --write` as the command that removes it.
+Judging writes nothing and prints
+`floor: <rows> rows, <lines> uncovered lines, <arms> uncovered branch arms`
+on success.
+
+Inside `ccid coverage run` the floor gate first judges as above, without
+the `floor: <rows> rows, ...` line. When a file has fewer gaps than its
+row, the run plans the lower number; the floor file is written once, after
+every gate of the run passed (the wasm stage included), so a failing run
+changes no tracked file. It removes a row that reached 0/0, prints one line
+per change (`floor: <path>: <old> lines, <old> branch arms -> <new> lines,
+<new> branch arms`, `-> removed (fully covered)` or `-> removed (holds no
+code)`) and passes; a run that wrote a changed floor also prints
+`floor: <floor file> has to be committed`. It never raises a number and
+never adds a row, and a row for a file that no longer exists refuses in
+a run too. With `require_sources`, every `**/*.rs` below that directory
+must be among the measured files, else the run refuses with `Missing
+production sources: <paths relative to the repository>` before anything is
+written.
+A `require_sources` directory that does not exist, or holds no source,
+refuses next to the new gates; with only `source` or `totals` a missing
+directory stays as before (those messages and the missing-source list
+are unchanged). Next to a new gate the comparison is exact:
+repository-relative paths are compared whole against the measured files, so
+`src/lib.rs` never excuses `a/src/lib.rs`. `ccid coverage floor` takes
+`--require-sources`, and otherwise takes `require_sources`
+from the manifest, as the run does.
+
+A moved file is judged by its old row: the gate itself recognises the
+move with `git diff --find-renames --name-status -z <base>` over the
+whole range from the base the diff gate resolves (the flag, else
+`CCID_PUSH_BEFORE`, else the merge bases) to the working tree; only
+status `R` is a move, a copy leaves the original judged by its own row.
+More gaps than the old row says refuses. On a passing run the row is
+always written under the new path, also when the numbers are equal:
+`floor: <new>: moved from <old> (...)` plus the line that the floor file
+has to be committed. `ccid coverage floor --write` prints `moved` only
+when the numbers did not rise. Only when no base can be found are
+moves unknown: then the floor is judged without moves, and a row whose
+file is gone says that no base was found to look for a move, with the
+reason.
+
+`ccid coverage floor --write` is the explicit command: it writes the floor
+file from the reports with the measured numbers, also raising numbers and
+adding new rows, and prints every number that rises (`floor: <path>:
+<lines> lines, <arms> branch arms (was ...)`, or `new row ...` for a file
+that had none). A row whose file is gone, or holds no code and is not measured, is removed.
+The row of an existing file with code that these reports do not measure stays (`floor: <n> rows of existing files
+this run did not measure kept`): remove it by hand if the file is meant to
+stay unmeasured. When a move is
+recognised (see above) and the numbers did not rise, the line prints as
+a move (`floor: <new>: moved from <old> (...)`) instead; a rise past the
+old row prints as a rise. Floor files with CRLF line endings are read.
+`source` and `floor` in `gates` together are refused as an invalid
+manifest: full coverage leaves no room for a floor.
+
+The wasm execution runs the same gates with target `wasm` and its own
+floor file, `.ci/coverage-floor.wasm.tsv`.
+
+## Diff gate
+
+```sh
+ccid coverage diff <LCOV> <JSON> <ANNOTATED> [TARGET] [--base <commit>]
+```
+
+The three reports are the source gate's and are cross-checked exactly as
+there, and the manifest's exclusions apply as there. From the uncovered
+lines and branch arms the gate starts from, every emitted line and every
+branch arm on a line added or changed since the base must be covered.
+
+The changed lines come from `git diff --unified=0 --find-renames --relative
+<base>` of the working tree in the repository; `diff.renames` and
+`diff.interHunkContext` from the repository's own configuration are
+overridden, so a copy cannot pass for a rename and hunks do not grow. A
+changed or new production source (by the same rule the reports and
+exclusions use, with the run's `--ignore-filename-regex` respected) that
+no report mentions refuses by name, unless its syntax holds no code; a
+renamed file counts only with its changed lines, and a measured source
+git does not track counts whole. A file moved from a path that is no
+production source (`tests/`, or a path the run ignores) to one that is
+counts as new: every line.
+
+A named base, `--base`, else `CCID_PUSH_BEFORE` (the commit before the push,
+exported by `job-run` for a check with `history`), is never replaced by a
+guess. An ancestor of `HEAD` is the base. A commit that is there but no
+ancestor (a forced push) gives its merge base with `HEAD`. A commit that is
+not there refuses by name. All zeros (a new branch) is the merge base with the
+default branch (`origin/HEAD`, else `origin/main`), refused when the checkout
+has none. An empty variable names nothing. Only when nothing is named is the
+base that merge base, and, when it is `HEAD` or there is none, the first
+parent. The very first commit of a repository is judged whole (a shallow
+checkout that hides the parent refuses). A named base that comes to `HEAD`
+with no production source changed or untracked refuses: there is nothing to
+judge (a changed lock file, text or test is nothing to look at). A shallow
+checkout without a merge base refuses when nothing is named, since only its tip
+could be seen: declare `history = true` on the check, or pass `--base`. A
+submodule is not compared with the base: a changed one is not looked at, and
+a source in one that the reports measure counts whole. A rewound branch
+(`HEAD` is behind the named commit) passes and says that nothing new came in.
+A new branch whose `HEAD` the default branch already holds refuses, because the
+first push of a default branch looks the same: push a commit, or name a base
+with `--base`. The gate fetches nothing; `job-run` fetches the
+replaced tip of a forced push and, where the event names no previous tip, the
+default branch. A manifest whose `[coverage]` names `diff` needs a check
+running `ccid coverage run` to declare `history`, or the manifest is refused.
+Inside `ccid coverage run` there is no flag, so `CCID_PUSH_BEFORE` and
+the merge bases decide. The gate judges one push: a line a red push left
+uncovered is not judged again by the next one, and `floor` is what catches it.
+A number raised by hand in a floor file is seen in review, not by the gate. Known limit: lines that only a macro
+expansion or a `#[derive]` emits, mapped to an unchanged definition line,
+are not judged by this line-only gate.
+
+Refusals, all exit 1 naming the reason: git absent or failing; a base that
+is not a commit of this repository; no base at all; an unparseable diff. A
+quoted path refuses only when it ends in `.rs"`; other quoted paths are
+skipped with their hunks. "Cannot tell" is never "nothing changed". A
+refusal from the reports names each file with its uncovered changed lines,
+sorted, a line with several arms once. Success prints which base was used
+(12 characters), where it came from (`--base`, `CCID_PUSH_BEFORE`, merge
+base, first parent, first commit, or a rewind), and how many changed lines and branch arms were
+judged: `diff: base <12 characters> (<source>) (<n> changed lines, <m>
+changed branch arms judged)`. Inside `ccid coverage run` the diff gate
+runs with every other gate; with `source` it is refused as an invalid
+manifest, for the same reason as `floor`: full coverage leaves no room for
+a diff gate.
+
+## Paths gate
+
+```toml
+[coverage]
+gates = ["paths", "floor"]
+full = ["src/core", "src/seal.rs"]
+```
+
+Folders or files, relative to the repository, that must be covered
+completely: every emitted line and branch arm of every measured file they
+name, exclusions allowed as in the source gate. Every production source
+below a folder in `full` has to be measured, unless its syntax holds no
+code. An empty `full` is an invalid manifest. An
+entry that matches no measured file refuses, as does an entry outside
+the repository. Success
+prints `paths: <n> files fully covered`; a gap refuses with the file, both
+numbers and the entry that required it, exit 1. `full` without `"paths"` in
+`gates`, or `"paths"` without `full`, is an invalid manifest (exit 2), as
+`require_sources` is today. The gate runs in any order and combination
+that makes sense with `totals` or `floor`, and also with `source`; the
+wasm execution runs it with target `wasm`.
 
 ## Converter
 

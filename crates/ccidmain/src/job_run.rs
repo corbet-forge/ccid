@@ -762,15 +762,61 @@ pub fn stage_siblings(
     Ok((root, revisions.join(",")))
 }
 
-/// The environment variables a job's command runs with, besides the process environment.
-/// The previous tip of the push this run was started by: the `before` of the event payload `GITHUB_EVENT_PATH` names, when the
-/// event's `after` is the commit being checked and `before` is a real commit (a new branch has the all-zero id). Never a key input.
-fn push_before(sha: &str) -> Option<String> {
-    let path = std::env::var_os("GITHUB_EVENT_PATH")?;
-    let event: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    parse_push_before(&event, sha)
+/// The history a check with `history` reads: the commits of the push where every such check says `"push"` and the event
+/// names the previous tip, else the whole history. A job that runs the diff gate (`diff`) also gets what its base needs:
+/// the replaced tip of a forced push (the forge may not hand it out any more: the gate then refuses by its name), or,
+/// where the event names no previous tip, the default branch as `origin/HEAD`.
+pub fn fetch_history(
+    dir: &Path,
+    sha: &str,
+    event: Option<&serde_json::Value>,
+    push_only: bool,
+    diff: bool,
+    token: &str,
+    pace: &Pace,
+) -> Result<()> {
+    const EVERYTHING: &str = "2147483647";
+    let before = event.and_then(|event| parse_push_before(event, sha));
+    match before.as_deref().filter(|_| push_only) {
+        Some(before) => fetch_push_range(dir, sha, before, token, pace)?,
+        None => fetch_depth(dir, sha, token, pace, EVERYTHING)?,
+    }
+    if !diff {
+        return Ok(());
+    }
+    let Some(before) = before else {
+        let default = "+HEAD:refs/remotes/origin/HEAD";
+        return fetch_depth(dir, default, token, pace, EVERYTHING);
+    };
+    let reached = git(pace, dir)
+        .args(["merge-base", "--is-ancestor", &before, sha])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !reached {
+        if let Err(error) = fetch_depth(dir, &before, token, pace, EVERYTHING) {
+            eprintln!("the previous tip {before} is not to be had: {error}");
+        }
+    }
+    Ok(())
 }
 
+/// What `CCID_PUSH_BEFORE` holds: the previous tip, or all zeros for a new branch where the diff gate reads it.
+fn named_before(event: &serde_json::Value, sha: &str, diff: bool) -> Option<String> {
+    parse_push_before(event, sha).or_else(|| {
+        let new = event.get("after")?.as_str()? == sha
+            && event.get("before")?.as_str()? == "0".repeat(40);
+        (diff && new).then(|| "0".repeat(40))
+    })
+}
+
+/// The event payload `GITHUB_EVENT_PATH` names, when it can be read.
+fn event_payload() -> Option<serde_json::Value> {
+    let path = std::env::var_os("GITHUB_EVENT_PATH")?;
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+/// The previous tip of the push an event names: its `before`, when `after` is this commit and `before` is a real commit.
 fn parse_push_before(event: &serde_json::Value, sha: &str) -> Option<String> {
     if event.get("after")?.as_str()? != sha {
         return None;
@@ -782,6 +828,7 @@ fn parse_push_before(event: &serde_json::Value, sha: &str) -> Option<String> {
     real.then(|| before.to_owned())
 }
 
+/// The environment variables a job's command runs with, besides the process environment.
 fn command_environment(
     plan: &jobs::Plan,
     options: &Options,
@@ -806,7 +853,9 @@ fn command_environment(
         env.insert("CI_RETAINED_ROOT".into(), root.display().to_string());
     }
     if plan.history {
-        if let Some(before) = push_before(&options.sha) {
+        let before =
+            event_payload().and_then(|event| named_before(&event, &options.sha, plan.history_diff));
+        if let Some(before) = before {
             env.insert("CCID_PUSH_BEFORE".into(), before);
         }
     }
@@ -1994,12 +2043,17 @@ pub fn run(options: &Options, pace: &Pace) -> Result<ExitCode> {
         checkout_submodules(&dir, &token, fetch_command.as_deref(), pace)?;
     }
     if plan.history {
-        // A check that reads git history (push range, signatures) gets history, not the depth-1 checkout: only the commits
-        // of the push when every such check says `"push"` and the event names the previous tip, else the whole history.
-        match push_before(&options.sha).filter(|_| plan.history_push_only) {
-            Some(before) => fetch_push_range(&dir, &options.sha, &before, &token, pace)?,
-            None => fetch_depth(&dir, &options.sha, &token, pace, "2147483647")?,
-        }
+        // A check that reads git history (push range, signatures) gets history, not the depth-1 checkout.
+        let event = event_payload();
+        fetch_history(
+            &dir,
+            &options.sha,
+            event.as_ref(),
+            plan.history_push_only,
+            plan.history_diff,
+            &token,
+            pace,
+        )?;
     }
     execute_job(
         options,
@@ -3118,6 +3172,130 @@ mod tests {
         fetch_push_range(&checkout, &shas[3], &shas[1], "t", &quick()).unwrap();
         let range = run(&checkout, &["rev-list", &format!("{}..HEAD", shas[1])]);
         assert_eq!(range.lines().count(), 2, "{range}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_history_checkout_holds_the_base_of_every_way_a_run_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |dir: &Path, args: &[&str]| -> String {
+            let output = Command::new("git")
+                .current_dir(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        run(&source, &["init", "--quiet", "-b", "trunk"]);
+        let commit = |name: &str| {
+            fs::write(source.join(name), name).unwrap();
+            run(&source, &["add", name]);
+            run(&source, &["commit", "--quiet", "-m", name]);
+            run(&source, &["rev-parse", "HEAD"])
+        };
+        let fork = commit("fork");
+        run(&source, &["checkout", "--quiet", "-b", "replaced"]);
+        let replaced = commit("replaced");
+        run(&source, &["checkout", "--quiet", "-b", "feature", &fork]);
+        let first = commit("first");
+        let tip = commit("tip");
+        run(&source, &["checkout", "--quiet", "trunk"]);
+        run(&source, &["branch", "--quiet", "-D", "replaced"]);
+        run(
+            &source,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        let zeros = "0".repeat(40);
+        let push = |before: &str| serde_json::json!({"before": before, "after": tip});
+        // (name, event, the named base the checkout must relate to HEAD, its merge base)
+        let cases = [
+            ("push", Some(push(&first)), Some(&first), &first),
+            ("new branch", Some(push(&zeros)), None, &fork),
+            ("force push", Some(push(&replaced)), Some(&replaced), &fork),
+            ("dispatch", Some(serde_json::json!({})), None, &fork),
+            ("schedule", None, None, &fork),
+        ];
+        for push_only in [true, false] {
+            for (number, (name, event, named, base)) in cases.iter().enumerate() {
+                let checkout = root.join(format!("checkout-{push_only}-{number}"));
+                fs::create_dir_all(&checkout).unwrap();
+                run(&checkout, &["init", "--quiet"]);
+                let url = format!("file://{}", source.display());
+                run(&checkout, &["remote", "add", "origin", &url]);
+                fetch_depth(&checkout, &tip, "t", &quick(), "1").unwrap();
+                run(&checkout, &["checkout", "--quiet", "--detach", &tip]);
+                fetch_history(
+                    &checkout,
+                    &tip,
+                    event.as_ref(),
+                    push_only,
+                    true,
+                    "t",
+                    &quick(),
+                )
+                .unwrap();
+                let named = match named {
+                    Some(named) => named.as_str(),
+                    None => "origin/HEAD",
+                };
+                let found = run(&checkout, &["merge-base", "HEAD", named]);
+                assert_eq!(&found, *base, "{name}, push only {push_only}");
+                // A job whose checks run no diff gate gets no further fetch.
+                let plain = root.join(format!("plain-{push_only}-{number}"));
+                fs::create_dir_all(&plain).unwrap();
+                run(&plain, &["init", "--quiet"]);
+                run(&plain, &["remote", "add", "origin", &url]);
+                fetch_depth(&plain, &tip, "t", &quick(), "1").unwrap();
+                run(&plain, &["checkout", "--quiet", "--detach", &tip]);
+                fetch_history(
+                    &plain,
+                    &tip,
+                    event.as_ref(),
+                    push_only,
+                    false,
+                    "t",
+                    &quick(),
+                )
+                .unwrap();
+                assert_eq!(run(&plain, &["for-each-ref", "refs/remotes"]), "", "{name}");
+                assert!(
+                    !Command::new("git")
+                        .current_dir(&plain)
+                        .args(["cat-file", "-e", &replaced])
+                        .output()
+                        .unwrap()
+                        .status
+                        .success(),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_branch_is_named_as_zeros_only_where_the_diff_gate_reads_it() {
+        let sha = "a".repeat(40);
+        let zeros = "0".repeat(40);
+        let old = "b".repeat(40);
+        let event = |before: &str| serde_json::json!({"before": before, "after": sha});
+        assert_eq!(named_before(&event(&old), &sha, false), Some(old.clone()));
+        assert_eq!(
+            named_before(&event(&zeros), &sha, true),
+            Some(zeros.clone())
+        );
+        assert_eq!(named_before(&event(&zeros), &sha, false), None);
+        assert_eq!(named_before(&event(&zeros), &old, true), None);
+        assert_eq!(named_before(&serde_json::json!({}), &sha, true), None);
     }
 
     #[cfg(unix)]

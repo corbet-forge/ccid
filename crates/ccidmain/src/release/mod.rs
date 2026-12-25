@@ -162,6 +162,7 @@ pub(crate) fn job_plan(
         scheduler: crate::jobs::Scheduler::Forgejo,
         history: false,
         history_push_only: false,
+        history_diff: false,
         checks,
         workflow: config.workflow(),
         command: vec![command.to_owned()],
