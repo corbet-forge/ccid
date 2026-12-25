@@ -2147,9 +2147,10 @@ fn a_proven_run_that_moved_a_file_outside_the_read_set_stores_nothing() {
     assert!(read_record(&directory, &entry.key).unwrap().is_none());
 }
 
-/// What the stubs add to the receipt, as `ccid check` does after a run in which no test was skipped.
+/// What the stubs add to the receipt, as `ccid check` does: the skipped tests are those of the file `skipped` beside
+/// the stubs, none when there is no such file.
 #[cfg(unix)]
-const RECEIPT_LINE: &str = r#"[ -z "$CCID_RECEIPT" ] || echo '{"event":"check-success","check":"verify","skips":{"known":true,"skipped":[]}}' >> "$CCID_RECEIPT""#;
+const RECEIPT_LINE: &str = r#"[ -z "$CCID_RECEIPT" ] || printf '{"event":"check-success","check":"verify","skips":{"known":true,"skipped":[%s]}}\n' "$(cat "$(dirname "$(command -v ccid)")/skipped" 2>/dev/null)" >> "$CCID_RECEIPT""#;
 
 /// A `ccid` on PATH for the executor's nested call: it names this build's revision and runs the
 /// check's script, from the working directory the executor chose (the checkout or a proving copy).
@@ -3280,6 +3281,46 @@ fn a_new_staleness_drops_the_candidate_measured_for_the_old_one() {
             ..
         }
     ));
+}
+
+/// A run with a skipped test leaves no verdict, and read less than the check does: neither its trace
+/// nor its proof says anything about the check's read-set.
+#[cfg(unix)]
+#[test]
+fn a_run_with_a_skipped_test_measures_and_proves_nothing() {
+    let run = ProofRun::new("stale-skipped");
+    go_stale(&run);
+    let skipped = run.scratch.path().join("bin/skipped");
+    run.tracer("ok", &["src/lib.rs", "Cargo.toml", "docs/guide.md"]);
+
+    fs::write(&skipped, "\"t_guide: no guide\"").unwrap();
+    touch_source(run.root(), 1);
+    proof_run(run.root(), &run.env).unwrap();
+    assert_eq!(run.traced(), 1);
+    assert!(run.slot().candidate(&run.env).is_none());
+    assert!(run.slot().marker().is_some());
+
+    // Every test ran: now the trace is a measurement.
+    fs::remove_file(&skipped).unwrap();
+    touch_source(run.root(), 2);
+    proof_run(run.root(), &run.env).unwrap();
+    assert_eq!(run.traced(), 2);
+    let candidate = run.slot().candidate(&run.env).expect("the measured set");
+
+    // It passes in the copy, but a test was skipped there: the set stays unproven.
+    fs::write(&skipped, "\"t_guide: no guide\"").unwrap();
+    touch_source(run.root(), 3);
+    proof_run(run.root(), &run.env).unwrap();
+    assert!(run.slot().proven(&run.env).is_none());
+    assert_eq!(run.slot().candidate(&run.env), Some(candidate));
+    assert!(run.slot().marker().is_some());
+
+    fs::remove_file(&skipped).unwrap();
+    touch_source(run.root(), 4);
+    proof_run(run.root(), &run.env).unwrap();
+    assert!(run.slot().proven(&run.env).is_some());
+    let key = run.narrowed().key;
+    assert!(read_record(&run.directory(), &key).unwrap().is_some());
 }
 
 /// Two runs at once: the one that started earlier ends later. What it found is about a state the

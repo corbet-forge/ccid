@@ -133,37 +133,39 @@ everything its verdict key says except the tree: see [a refusal ends with its de
    commit; `read-set-stale` reports it.
 2. **Skip.** While the marker applies to a key's read-set, a miss does **not** attempt the proof:
    the check runs once on the whole tree, never twice (`read-set-skip`).
-3. **Trace once.** The next executing run of that check runs once on the whole tree under the
-   `ccid measure-inputs` tracer (`strace --seccomp-bpf`: it stops only at the traced system calls)
-   with every compile cache off, instead of in the cached executor. That run is the check's run
-   and its pass is stored under the whole-tree key like any whole-tree pass. The read-set it
-   touched becomes the check's **candidate** in the store, with its provenance (the same
-   `tool`, `commands`, `inputs`, `layout` and `date` a manifest carries, plus the commit, the
-   producer and the producing binary). Nothing is written to the repository. Cost: one traced run
-   per staleness event. A check that fails under the tracer leaves no candidate and runs once more
-   without it, and that run decides: red, the check is red and the marker stays; green, the check cannot
-   be traced and its read-set is `refused`. An attempt is counted in the marker before the trace, so a traced run that is
-   killed has counted; after two of them the read-set is `refused`. One run traces a check at a time; another run
-   that comes meanwhile is an ordinary one. When the tracer cannot run here (no `strace` on `PATH`, ptrace refused, a local
-   build, a run inside a `ccid check`) the run is the ordinary one, `read-set-measure` reports
-   `unavailable`, and the next executing run tries again.
+3. **Trace once.** The next executing run of that check runs once on the whole tree under the `ccid
+   measure-inputs` tracer (`strace --seccomp-bpf`: it stops only at the traced system calls) with
+   every compile cache off, instead of in the cached executor. That run is the check's run and its
+   pass is stored under the whole-tree key like any whole-tree pass. The read-set it touched becomes
+   the check's **candidate** in the store, with its provenance (the same `tool`, `commands`,
+   `inputs`, `layout` and `date` a manifest carries, plus the commit, the producer and the producing
+   binary). Nothing is written to the repository. Cost: one traced run per staleness event. The
+   candidate is stored only after the run's pass is: a run with a skipped test, or one that moved
+   its inputs, leaves no verdict and no candidate, and counts as an attempt. A check that fails
+   under the tracer leaves no candidate and runs once more without it, and that run decides: red,
+   the check is red and the marker stays; green, the check cannot be traced and its read-set is
+   `refused`. An attempt is counted in the marker before the trace, so a traced run that is killed
+   has counted; after two of them the read-set is `refused`. One run traces a check at a time;
+   another run that comes meanwhile is an ordinary one. When the tracer cannot run here (no `strace`
+   on `PATH`, ptrace refused, a local build, a run inside a `ccid check`) the run is the ordinary
+   one, `read-set-measure` reports `unavailable`, and the next executing run tries again.
 4. **Prove and clear.** The next miss proves the candidate exactly as a manifest's read-set is
-   proven. A pass makes the candidate the check's proven set, stores the verdict under its
-   narrowed key with the proof, and clears the marker: **the passing proof is the clearing
-   rule** (`read-set-proven`). A failure refuses the measurement (`refused`, `read-set-refused`):
-   the tracer missed a read it cannot see, so measuring it again would only repeat itself, and
-   neither a proof nor a trace is attempted for that read-set again; a person measures the check
-   with `ccid measure-inputs`, whose new `inputs` digest ends the refusal. A traced check that
-   lists the repository root narrows like any other; its set says `root_listed`, and its key binds
-   the top-level names with their kinds (see `measure-inputs.md`). A traced run whose set is empty
-   stores the whole tree as its measured set, which ends the staleness.
+   proven. A pass stores the verdict under its narrowed key with the proof, and then, only when it
+   was stored, makes the candidate the check's proven set and clears the marker: **the passing proof
+   is the clearing rule** (`read-set-proven`). A failure refuses the measurement (`refused`,
+   `read-set-refused`): the tracer missed a read it cannot see, so measuring it again would only
+   repeat itself, and neither a proof nor a trace is attempted for that read-set again; a person
+   measures the check with `ccid measure-inputs`, whose new `inputs` digest ends the refusal. A
+   traced check that lists the repository root narrows like any other; its set says `root_listed`,
+   and its key binds the top-level names with their kinds (see `measure-inputs.md`). A traced run
+   whose set is empty stores the whole tree as its measured set, which ends the staleness.
 5. **Lookup.** A key's read-set is the newest proven set in the store for the check's definition,
    else the manifest's own. A stored set applies only while the manifest still carries the
    measurement it descends from (`base`), only to a check that declares both `cache_inputs` and
-   their provenance, and only while it validates as a manifest's would (the definition's digest,
-   the list's digest, the layout). A new measurement a person puts on the check, a hand edit of
-   the list and an edited check each start over. `verdict-narrowing` reports which set keyed the
-   check (`measured`: `manifest` or `store`).
+   their provenance, and only while it validates as a manifest's would (the definition's digest, the
+   list's digest, the layout). A new measurement a person puts on the check, a hand edit of the list
+   and an edited check each start over. `verdict-narrowing` reports which set keyed the check
+   (`measured`: `manifest` or `store`).
 
 ##### A refusal ends with its definition
 

@@ -582,13 +582,22 @@ fn run_selection(
                 }
                 remaining.push(name);
             }
-            Measure::Passed => hit_metrics.push(json!({
-                "event": "cache-check",
-                "check": entry.check,
-                "key": entry.key,
-                "status": "computed",
-                "computed": 1,
-            })),
+            Measure::Passed(measured) => {
+                if let (Some(slot), Some(record)) = (entry.slot(), measured) {
+                    follow_up.push(FollowUp::Measured {
+                        slot,
+                        marker,
+                        record,
+                    });
+                }
+                hit_metrics.push(json!({
+                    "event": "cache-check",
+                    "check": entry.check,
+                    "key": entry.key,
+                    "status": "computed",
+                    "computed": 1,
+                }));
+            }
         }
     }
     let executor_ran = !remaining.is_empty();
@@ -624,7 +633,7 @@ fn run_selection(
         .map_err(|error| failure(format!("moon failed for checks {remaining_names}: {error}")));
     if outcome.is_ok() {
         if let Some(producer) = &producer {
-            cached_verdict::record_success(
+            let recorded = cached_verdict::record_success(
                 &prepared,
                 &bypassed,
                 &executed,
@@ -634,7 +643,7 @@ fn run_selection(
             )?;
             // The whole-tree runs passed: what the failed proofs found is now known to be
             // staleness, and not a red check.
-            apply_follow_ups(&follow_up, producer, &environment);
+            apply_follow_ups(&follow_up, &recorded, producer, &environment);
         }
     }
     if use_verdicts {
@@ -668,6 +677,18 @@ pub(crate) enum FollowUp {
         inputs: String,
         base: String,
         since: String,
+    },
+    /// A traced run passed and measured `record`: a candidate, or the whole tree when it is empty.
+    Measured {
+        slot: Slot,
+        marker: Box<Marker>,
+        record: Box<SetRecord>,
+    },
+    /// A run passed in the copy that holds only the candidate's files.
+    Proven {
+        slot: Slot,
+        candidate: Box<SetRecord>,
+        proof: SetProof,
     },
     /// The traced read-set failed its proof as well.
     Refuse {
@@ -828,13 +849,11 @@ pub(crate) fn prove_runnable(
                                 of,
                                 commit: proving.commit.clone(),
                             };
-                            if let Err(error) = slot.promote(&candidate, proof) {
-                                event(json!({
-                                    "event": "verdict-store-error",
-                                    "check": name,
-                                    "reason": error.to_string(),
-                                }));
-                            }
+                            proofs.follow_up.push(FollowUp::Proven {
+                                slot,
+                                candidate,
+                                proof,
+                            });
                             proofs.executed.insert(name.clone(), true);
                             proofs.metrics.push(computed(&proving));
                             prepared[index] = proving;
@@ -856,14 +875,45 @@ pub(crate) fn prove_runnable(
     proofs
 }
 
-/// Record what the failed proofs meant, now that the whole-tree runs passed.
+/// Record what the proofs and the traced runs meant, now that the whole-tree runs passed. `recorded`
+/// are the checks whose pass the store kept. What a run measured or proved counts only for those: a
+/// run with a skipped test, or one that moved its inputs, says nothing about what the check reads.
 fn apply_follow_ups(
     follow_up: &[FollowUp],
+    recorded: &BTreeSet<String>,
     producer: &cached_verdict::Producer,
     environment: &Environment,
 ) {
     for change in follow_up {
         let (check, outcome) = match change {
+            FollowUp::Measured { slot, .. } | FollowUp::Proven { slot, .. }
+                if !recorded.contains(slot.check()) =>
+            {
+                event(json!({
+                    "event": "read-set-measure",
+                    "check": slot.check(),
+                    "status": "dropped",
+                    "reason": "the run's pass was not kept, so what it read is no measurement",
+                }));
+                continue;
+            }
+            FollowUp::Measured {
+                slot,
+                marker,
+                record,
+            } => (
+                slot.check(),
+                if record.cache_inputs.is_empty() {
+                    slot.store_whole_tree(record, marker, environment)
+                } else {
+                    slot.store_candidate(record, marker, environment)
+                },
+            ),
+            FollowUp::Proven {
+                slot,
+                candidate,
+                proof,
+            } => (slot.check(), slot.promote(candidate, proof.clone())),
             FollowUp::Stale {
                 slot,
                 inputs,
@@ -971,8 +1021,8 @@ fn prove_narrowed(
 enum Measure {
     /// The tracer cannot run here; the check runs as usual and the next executing run tries again.
     Unavailable(String),
-    /// The check passed, traced.
-    Passed,
+    /// The check passed, traced; what it read, if that could be measured.
+    Passed(Option<Box<SetRecord>>),
     /// The check failed under the tracer. A tracer can be the reason (a leak checker refuses to run
     /// under one, a slow run meets a time limit), so a run without it decides.
     Failed(String),
@@ -1080,7 +1130,7 @@ fn measure_whole_tree(
                 "status": "unmeasured",
                 "reason": reason,
             }));
-            Measure::Passed
+            Measure::Passed(None)
         }
         Ok(Traced::Measured {
             observations,
@@ -1088,30 +1138,24 @@ fn measure_whole_tree(
             root_listed,
             whole_tree: _,
         }) => {
-            let stored = slot
-                .record(
-                    globs.clone(),
-                    (entry.layout(root_listed), root_listed),
-                    &marker.base,
-                    &entry.commit,
-                    observations,
-                    producer,
-                )
-                .and_then(|record| {
-                    if globs.is_empty() {
-                        slot.store_whole_tree(&record, marker, environment)
-                    } else {
-                        slot.store_candidate(&record, marker, environment)
-                    }
-                });
-            if let Err(error) = stored {
-                event(json!({
-                    "event": "verdict-store-error",
-                    "check": entry.check,
-                    "reason": error.to_string(),
-                }));
+            match slot.record(
+                globs,
+                (entry.layout(root_listed), root_listed),
+                &marker.base,
+                &entry.commit,
+                observations,
+                producer,
+            ) {
+                Ok(record) => Measure::Passed(Some(Box::new(record))),
+                Err(error) => {
+                    event(json!({
+                        "event": "verdict-store-error",
+                        "check": entry.check,
+                        "reason": error.to_string(),
+                    }));
+                    Measure::Passed(None)
+                }
             }
-            Measure::Passed
         }
     }
 }

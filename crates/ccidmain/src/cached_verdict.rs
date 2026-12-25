@@ -2384,6 +2384,9 @@ pub fn lookup_chain(
 /// whole tree. The first is recorded under the narrowed key with its proof, the second under the
 /// whole-tree key; a narrowed check that did not run (it was answered from the store) records
 /// nothing, because no run has proven anything about this tree.
+///
+/// Returns the checks whose pass is now in the store. Only their runs say anything about a read-set
+/// (see `read_sets`): a run in which a test was skipped read less than the check does.
 pub fn record_success(
     prepared: &[Prepared],
     bypassed: &BTreeSet<String>,
@@ -2391,12 +2394,13 @@ pub fn record_success(
     producer: &Producer,
     started_at: u64,
     environment: &Environment,
-) -> Result<()> {
+) -> Result<BTreeSet<String>> {
+    let mut recorded = BTreeSet::new();
     let tool = match own_tool() {
         Ok(tool) => tool,
         Err(error) => {
             event(json!({"event":"verdict-store-error","reason":error.to_string()}));
-            return Ok(());
+            return Ok(recorded);
         }
     };
     let finished_at = now();
@@ -2503,17 +2507,20 @@ pub fn record_success(
             }),
         };
         match publish_record(directory, &record, entry, producer) {
-            Ok(()) => event(json!({
-                "event": "verdict-record",
-                "check": entry.check,
-                "key": entry.key,
-                "producer": producer.kind.as_str(),
-                "tool": tool.sha256,
-                "result": "success",
-                "scope": entry.scope(),
-                "proof": record.proof.as_ref().map(|proof| proof.method.as_str()),
-                "outputs": entry.outputs.len(),
-            })),
+            Ok(()) => {
+                recorded.insert(entry.check.clone());
+                event(json!({
+                    "event": "verdict-record",
+                    "check": entry.check,
+                    "key": entry.key,
+                    "producer": producer.kind.as_str(),
+                    "tool": tool.sha256,
+                    "result": "success",
+                    "scope": entry.scope(),
+                    "proof": record.proof.as_ref().map(|proof| proof.method.as_str()),
+                    "outputs": entry.outputs.len(),
+                }));
+            }
             // The check itself passed; a store failure must not turn it red. CI will recompute,
             // and a declared output set that cannot be stored deliberately leaves no verdict.
             Err(error) => event(json!({
@@ -2524,7 +2531,7 @@ pub fn record_success(
         }
     }
     let _ = environment;
-    Ok(())
+    Ok(recorded)
 }
 
 /// The producer of a run: explicit `--producer`, else CI when the scheduler sets `CI`, else lane.
