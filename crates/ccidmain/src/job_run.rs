@@ -667,29 +667,61 @@ pub fn checkout_submodules(
     fetch_ssh_command: Option<&str>,
     pace: &Pace,
 ) -> Result<()> {
-    if dir.join(".gitmodules").is_file() {
-        let header = format!("http.extraHeader=Authorization: token {token}");
-        // The runner's near-copy rewrite (a file URL) is for the checkout itself; submodules come from the forge.
+    if !dir.join(".gitmodules").is_file() {
+        return Ok(());
+    }
+    let header = format!("http.extraHeader=Authorization: token {token}");
+    // The runner's near-copy rewrite (a file URL) is for the checkout itself; submodules come from the forge.
+    let submodule = || {
         let mut command = git(pace, dir);
         command
             .env("GIT_LFS_SKIP_SMUDGE", "1")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("GIT_CONFIG_COUNT", "0");
-        if let Some(ssh) = fetch_ssh_command {
-            command.env("GIT_SSH_COMMAND", ssh);
-        }
-        command.args([
-            "-c",
-            &header,
+        command
+    };
+    // A reused slot keeps a submodule's old address in its configuration; `.gitmodules` names the current one.
+    run_ok(
+        submodule().args(["submodule", "sync", "--quiet"]),
+        "git submodule sync",
+    )?;
+    let mut update = submodule();
+    if let Some(ssh) = fetch_ssh_command {
+        update.env("GIT_SSH_COMMAND", ssh);
+    }
+    update.args([
+        "-c",
+        &header,
+        "submodule",
+        "update",
+        "--init",
+        "--depth",
+        "1",
+        "--quiet",
+    ]);
+    run_ok(&mut update, "git submodule update")?;
+    // One level at a time, not `--recursive`: a nested address is read from its parent's `.gitmodules`, so the parent
+    // has to stand on its new commit before the level below is synchronized.
+    let listed = submodule()
+        .args([
             "submodule",
-            "update",
-            "--init",
-            "--recursive",
-            "--depth",
-            "1",
+            "foreach",
             "--quiet",
-        ]);
-        run_ok(&mut command, "git submodule update")?;
+            "printf '%s\\0' \"$sm_path\"",
+        ])
+        .output()
+        .map_err(|error| failure(format!("git submodule foreach: {error}")))?;
+    if !listed.status.success() {
+        return Err(failure(format!(
+            "git submodule foreach failed ({})",
+            listed.status
+        )));
+    }
+    for path in String::from_utf8_lossy(&listed.stdout)
+        .split('\0')
+        .filter(|path| !path.is_empty())
+    {
+        checkout_submodules(&dir.join(path), token, fetch_ssh_command, pace)?;
     }
     Ok(())
 }
@@ -3707,11 +3739,12 @@ mod tests {
             .expect("a fetch command");
         checkout_submodules(&work, "tok", Some(&command), &pace).unwrap();
 
-        let arguments = "-c http.extraHeader=Authorization: token tok submodule update --init --recursive --depth 1 --quiet";
+        let arguments = "-c http.extraHeader=Authorization: token tok submodule update --init --depth 1 --quiet";
         checkout_submodules(&work, "tok", None, &pace).unwrap();
         let calls: Vec<String> = fs::read_to_string(&log)
             .unwrap()
             .lines()
+            .filter(|line| line.contains("submodule update"))
             .map(str::to_owned)
             .collect();
         assert_eq!(calls.len(), 2, "{calls:?}");
@@ -3851,6 +3884,105 @@ mod tests {
             "{ssh_call}"
         );
         assert!(ssh_call.contains("READ_KEY.key"), "{ssh_call}");
+    }
+
+    /// Real Git in a slot that is reused: a submodule's address in `.gitmodules` changes, at the top and one
+    /// level down, and the address the slot's configuration still holds no longer exists.
+    #[cfg(unix)]
+    #[test]
+    fn a_reused_slot_fetches_a_renamed_submodule_from_its_new_address() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("gitconfig");
+        fs::write(
+            &config,
+            "[user]\n\tname = t\n\temail = t@example.invalid\n[protocol \"file\"]\n\tallow = always\n",
+        )
+        .unwrap();
+        let wrapper = root.path().join("git-wrapper");
+        write_stub(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\nexport GIT_CONFIG_GLOBAL={}\nexport GIT_CONFIG_NOSYSTEM=1\nexec git \"$@\"\n",
+                shell_quote_path(&config)
+            ),
+        );
+        let run = |dir: &Path, args: &[&str]| {
+            let output = Command::new(&wrapper)
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let commit = |name: &str, text: &str| {
+            let dir = root.path().join(name);
+            fs::write(dir.join("text"), text).unwrap();
+            run(&dir, &["add", "text"]);
+            run(&dir, &["commit", "--quiet", "-m", text]);
+        };
+        let create = |name: &str| {
+            let dir = root.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            run(&dir, &["init", "--quiet", "-b", "main"]);
+            commit(name, "first");
+        };
+        // Points `parent`'s submodule `path` at `source`, whose head becomes the recorded commit.
+        let point = |parent: &str, path: &str, source: &str| {
+            let dir = root.path().join(parent);
+            let source = root.path().join(source);
+            let head = Command::new("git")
+                .current_dir(&source)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            let head = String::from_utf8(head.stdout).unwrap();
+            fs::write(
+                dir.join(".gitmodules"),
+                format!(
+                    "[submodule \"{path}\"]\n\tpath = {path}\n\turl = file://{}\n",
+                    source.display()
+                ),
+            )
+            .unwrap();
+            let entry = format!("160000,{},{path}", head.trim());
+            run(&dir, &["update-index", "--add", "--cacheinfo", &entry]);
+            run(&dir, &["add", ".gitmodules"]);
+            run(&dir, &["commit", "--quiet", "-m", "point"]);
+        };
+        for name in ["leaf", "inner", "mid", "slot"] {
+            create(name);
+        }
+        point("inner", "leaf", "leaf");
+        point("mid", "inner", "inner");
+        point("slot", "mid", "mid");
+        let slot = root.path().join("slot");
+        let mut pace = quick();
+        pace.git = wrapper.clone().into();
+        let text = |path: &str| fs::read_to_string(slot.join(path)).unwrap();
+        checkout_submodules(&slot, "tok", None, &pace).unwrap();
+        assert_eq!(text("mid/inner/leaf/text"), "first");
+
+        // Each repository is renamed in turn, the deepest first, and each parent names the new address.
+        let rename = |from: &str, to: &str| {
+            fs::rename(root.path().join(from), root.path().join(to)).unwrap();
+        };
+        rename("leaf", "leaf2");
+        commit("leaf2", "second");
+        point("inner", "leaf", "leaf2");
+        point("mid", "inner", "inner");
+        point("slot", "mid", "mid");
+        checkout_submodules(&slot, "tok", None, &pace).unwrap();
+        assert_eq!(text("mid/inner/leaf/text"), "second");
+
+        rename("mid", "mid2");
+        commit("mid2", "second");
+        point("slot", "mid", "mid2");
+        checkout_submodules(&slot, "tok", None, &pace).unwrap();
+        assert_eq!(text("mid/text"), "second");
     }
 
     #[test]
