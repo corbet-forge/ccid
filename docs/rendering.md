@@ -396,6 +396,26 @@ git-fetch-with-cli = true
 
 or with `CARGO_NET_GIT_FETCH_WITH_CLI=true`.
 
+## Two checks that run the same tests
+
+`ccid render` and `ccid render --check` say, on standard error, when two checks of the manifest run the same tests:
+
+```
+ccid render: notice: checks default-features and test run the same tests (same packages, features, targets and toolchain); their declarations differ in actions, all_features
+```
+
+It is a notice, never a failure, and changes no rendered file. Without optional features, "all features" and "the default
+features" are one and the same build. The line names the keys in which the two declarations differ; whether one of them
+can go is the repository's to decide.
+
+Read are `cargo` checks with the `test` action and `cargo test` commands of `commands` checks. Compared are the
+packages, the features each gets, the targets, `--target`, the toolchain, the profile and the test filters and
+arguments; Cargo itself names the packages and their features (`cargo metadata --no-deps --offline`, nothing is
+resolved or built). A command with an option ccid does not read is left alone, and without Cargo nothing is said.
+
+A coverage run is not counted: it builds another program (instrumented, for branches on nightly) and judges what a
+plain run does not, while the plain run judges the code as it ships. Neither replaces the other.
+
 ## Crow is retired
 
 `ccid render` refuses a job with `scheduler = "crow"`: Crow is retired, set `scheduler = "forgejo"`

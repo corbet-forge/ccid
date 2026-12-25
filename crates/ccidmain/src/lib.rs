@@ -30,6 +30,7 @@ pub(crate) mod ccmpcheck;
 mod checks;
 pub mod contributed;
 mod dependency;
+mod duplicate_runs;
 #[cfg(unix)]
 pub mod fixture_run;
 #[cfg(unix)]

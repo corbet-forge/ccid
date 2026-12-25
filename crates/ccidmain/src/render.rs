@@ -878,6 +878,9 @@ pub(crate) fn render_in_with_stamp(
     if parsed.jobs.is_empty() {
         return Err(failure("Rendering requires at least one declared job"));
     }
+    for said in crate::duplicate_runs::notices(repo, &parsed.checks, environment) {
+        eprintln!("ccid render: notice: {said}");
+    }
     let outputs = render_outputs_with_stamp(
         repo,
         manifest,

@@ -28,6 +28,7 @@ mod contributed;
 mod coverage_run;
 mod declared_fixtures;
 mod dependency_resolution;
+mod duplicate_runs;
 #[cfg(unix)]
 mod fake_forge;
 mod first_party;
