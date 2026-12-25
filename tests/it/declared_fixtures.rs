@@ -616,4 +616,35 @@ mod fixture_run {
         assert_ne!(end(child), Some(0));
         assert_eq!(log(root), ["stopped"]);
     }
+
+    #[test]
+    fn a_check_interrupted_during_its_teardown_reports_no_success() {
+        let temp = repository(
+            &(slow_teardown(2)
+                + "[checks.other]\nkind='commands'\nfixtures=['slow']\ncommands=[['true']]\n"),
+        );
+        let root = temp.path();
+        let events = fs::File::create(root.join("events")).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ccid"))
+            .args(["check", "--repo", ".", "--check", "other"])
+            .current_dir(root)
+            .env(
+                "CI_REPOSITORY_URL",
+                "https://example.invalid/checks/fixtures",
+            )
+            .env("CI_CACHE_ROOT", root.join("targets"))
+            .env("CARGO_TARGET_DIR", root.join("targets"))
+            .env("CI_TIMEOUT", "60")
+            .stdout(events.try_clone().unwrap())
+            .stderr(events)
+            .spawn()
+            .unwrap();
+        wait_for(&root.join("stopping"), &mut child);
+        signal(&child, "-TERM");
+        assert_ne!(end(child), Some(0));
+        assert_eq!(log(root), ["stopped"], "the teardown ran to its end");
+        let events = fs::read_to_string(root.join("events")).unwrap();
+        assert!(!events.contains("check-success"), "{events}");
+        assert!(events.contains("check other interrupted"), "{events}");
+    }
 }

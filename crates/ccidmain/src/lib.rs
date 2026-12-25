@@ -945,6 +945,10 @@ fn run_checks_inner(
                 "check {name} failed while stopping its fixtures: {error}"
             ))
         })?;
+        // A teardown outlives an interrupt and may pass: the check was interrupted all the same.
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            return Err(failure(format!("check {name} interrupted")));
+        }
         let report = skips::report(&skips_file, runner.notices.as_ref());
         if let Some(file) = &caller_skips {
             skips::tell(Path::new(file), name, skips::said(&report).as_deref())?;
