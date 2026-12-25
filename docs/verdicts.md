@@ -94,6 +94,12 @@ whole-tree key, so it keys every file and never gets `cache_inputs`: by a list t
 the check was edited, or only guessed, it would answer with the pass of a tree that differs elsewhere. Only the verdict
 key narrows, and only by a read-set that is proven.
 
+The executor finds the files itself and leaves some out by name (`target`, `node_modules`, `.moon`, `.ccid`, `moon.yml`).
+So every one of its keys also holds a digest of everything git tracks: the committed tree, the index with its modes, links
+and submodule commits, and each tracked file as it is where it differs from the index; the same for a submodule that is
+checked out, with the commit it stands on. A commit that changes nothing keeps the key. Untracked files are keyed by the
+executor alone, ignored ones too.
+
 #### The proof, on the run that stores the verdict
 
 A narrowed key is a claim made from an earlier measurement, and a source change can make a check

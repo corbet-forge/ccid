@@ -619,9 +619,9 @@ fn run_selection(
     let outcome = if remaining.is_empty() {
         Ok(())
     } else {
-        // The executor's key leaves files out by name, and a submodule's commit: what git tracks is bound here.
+        // The executor keys the files it finds and leaves some out by name. What git tracks is bound here.
         let mut tool_revision = executor_semantics(&environment);
-        if let Some(tracked) = crate::cache::tracked_despite_name(&root)? {
+        if let Some(tracked) = crate::cache::tracked_digest(&root)? {
             tool_revision = format!("{tool_revision} tracked {tracked}");
         }
         let request = cmnp::executor::Request {

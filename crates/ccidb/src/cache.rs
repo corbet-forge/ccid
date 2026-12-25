@@ -994,62 +994,92 @@ const LEFT_OUT: [&str; 6] = [
     "moon.yml",
 ];
 
-/// What `git ls-files` lists in the checkout at `root` (nothing without a repository).
-fn listed(root: &Path, how: &str) -> Result<Vec<String>> {
-    if !root.join(".git").exists() {
-        return Ok(Vec::new());
-    }
-    let output = at(
+fn git_output(root: &Path, arguments: &[&str]) -> Result<std::process::Output> {
+    at(
         std::process::Command::new("git")
-            .args(["ls-files", how, "-z"])
+            .args(arguments)
             .current_dir(root)
             .output(),
-        "list the tracked files of",
+        "run git in",
         root,
-    )?;
+    )
+}
+
+/// What git answers in the checkout at `root` (nothing without a repository).
+fn git(root: &Path, arguments: &[&str]) -> Result<String> {
+    if !root.join(".git").exists() {
+        return Ok(String::new());
+    }
+    let output = git_output(root, arguments)?;
     if !output.status.success() {
         return Err(failure(format!(
-            "git cannot list the tracked files of {}: {}",
+            "git {} failed in {}: {}",
+            arguments.join(" "),
             root.display(),
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    let entries = String::from_utf8(output.stdout)?;
-    Ok(entries.split('\0').map(str::to_owned).collect())
+    Ok(String::from_utf8(output.stdout)?)
 }
 
 /// The tracked files whose path holds a name that is otherwise left out.
 fn tracked_left_out(root: &Path) -> Result<Vec<String>> {
-    let mut paths = listed(root, "--cached")?;
-    paths.retain(|path| path.split('/').any(|part| LEFT_OUT.contains(&part)));
-    Ok(paths)
+    Ok(git(root, &["ls-files", "--cached", "-z"])?
+        .split('\0')
+        .filter(|path| path.split('/').any(|part| LEFT_OUT.contains(&part)))
+        .map(str::to_owned)
+        .collect())
 }
 
-/// The digest of what a cache key would leave out although git tracks it: files, by their name, and the
-/// commits of submodules, of which it sees the files only. `None` when there is neither.
-pub fn tracked_despite_name(root: &Path) -> Result<Option<String>> {
-    let mut hash = Sha256::new();
-    let mut found = false;
-    for path in tracked_left_out(root)? {
-        // A file that was removed without a commit is not an input.
-        if fs::symlink_metadata(root.join(&path)).is_err() {
-            continue;
-        }
-        found = true;
-        hash.update(path.as_bytes());
-        hash.update([0]);
-        hash.update(scan(root, Path::new(&path), &mut BTreeMap::new())?);
-        hash.update([0]);
-    }
-    for submodule in listed(root, "--stage")? {
-        if submodule.starts_with("160000 ") {
-            found = true;
-            hash.update(submodule.as_bytes());
-            hash.update([0]);
-        }
-    }
-    if !found {
+/// The digest of everything git tracks in the checkout at `root`: the committed tree, the index with its
+/// modes, links and submodule commits, and each tracked file as it is where it differs from the index. A
+/// submodule that is checked out counts the same way, with the commit it stands on. Untracked files and the
+/// commit id of `root` itself are not in it. `None` without a repository.
+pub fn tracked_digest(root: &Path) -> Result<Option<String>> {
+    if !root.join(".git").exists() {
         return Ok(None);
+    }
+    let mut hash = Sha256::new();
+    let mut part = |bytes: &[u8]| {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+    // Before the first commit there is none, and git says so with an error.
+    part(&git_output(root, &["rev-parse", "--verify", "--quiet", "HEAD^{tree}"])?.stdout);
+    let index = git(root, &["ls-files", "--stage", "-v", "-z"])?;
+    part(index.as_bytes());
+    let changed = git(root, &["ls-files", "--modified", "-z"])?;
+    let mut changed: std::collections::BTreeSet<&str> = changed
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .collect();
+    let mut submodules = Vec::new();
+    for entry in index.split('\0') {
+        let Some((state, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        if state.contains(" 160000 ") {
+            submodules.push(path);
+        } else if !state.starts_with('H') {
+            // Git was told not to look at this file, so it does not report a change.
+            changed.insert(path);
+        }
+    }
+    for path in changed {
+        part(path.as_bytes());
+        if fs::symlink_metadata(root.join(path)).is_err() {
+            part(b"removed");
+        } else {
+            part(scan(root, Path::new(path), &mut BTreeMap::new())?.as_bytes());
+        }
+    }
+    for path in submodules {
+        let module = root.join(path);
+        part(path.as_bytes());
+        if let Some(files) = tracked_digest(&module)? {
+            part(files.as_bytes());
+            part(&git_output(&module, &["rev-parse", "--verify", "--quiet", "HEAD"])?.stdout);
+        }
     }
     Ok(Some(format!("{:x}", hash.finalize())))
 }
@@ -1951,7 +1981,6 @@ mod tests {
             fs::write(file, path).unwrap();
         }
         git(&["init", "--quiet"]);
-        assert_eq!(tracked_despite_name(&source).unwrap(), None);
         git(&[&["add", "--force", "--"][..], &tracked].concat());
         let copy = temp.path().join("copy");
         fs::create_dir(&copy).unwrap();
@@ -1962,24 +1991,95 @@ mod tests {
         for path in left.iter().chain(&[".git/HEAD"]) {
             assert!(!copy.join(path).exists(), "{path}");
         }
+    }
 
-        // The digest that stands for those files where a key leaves them out by name.
-        let digest = tracked_despite_name(&source).unwrap();
-        assert!(digest.is_some());
-        fs::write(source.join("src/a"), "changed").unwrap();
-        fs::write(source.join("src/target/built"), "changed").unwrap();
-        assert_eq!(tracked_despite_name(&source).unwrap(), digest);
-        fs::write(source.join("src/target/kept"), "changed").unwrap();
-        assert_ne!(tracked_despite_name(&source).unwrap(), digest);
-
-        // The index shows the commit of a submodule, and its files need not differ.
-        let mut digests = std::collections::BTreeSet::new();
-        for commit in ["1", "2"] {
-            let entry = format!("160000,{},module", commit.repeat(40));
-            git(&["update-index", "--add", "--cacheinfo", &entry]);
-            digests.insert(tracked_despite_name(&source).unwrap());
+    #[cfg(unix)]
+    #[test]
+    fn the_digest_of_a_checkout_holds_everything_git_tracks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::TempDir::new().unwrap();
+        let git_in = |root: &Path, arguments: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "protocol.file.allow=always"
+                ])
+                .args(arguments)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success());
+        };
+        let module = temp.path().join("module");
+        let source = temp.path().join("source");
+        for (root, file) in [(&module, "part"), (&source, "a")] {
+            fs::create_dir_all(root.join("target")).unwrap();
+            fs::write(root.join(file), "one").unwrap();
+            fs::write(root.join("target/kept"), "one").unwrap();
+            git_in(root, &["init", "--quiet"]);
         }
-        assert_eq!(digests.len(), 2);
+        assert_eq!(tracked_digest(temp.path()).unwrap(), None);
+        let digest = || tracked_digest(&source).unwrap().unwrap();
+        // Before the first commit.
+        let mut seen = std::collections::BTreeSet::from([digest()]);
+        let mut is_new = |what: &str| assert!(seen.insert(digest()), "{what}");
+
+        git_in(&module, &["add", "--force", "."]);
+        git_in(&module, &["commit", "--quiet", "-m", "1"]);
+        symlink("a", source.join("link")).unwrap();
+        git_in(&source, &["add", "--force", "."]);
+        is_new("added");
+        git_in(
+            &source,
+            &[
+                "submodule",
+                "--quiet",
+                "add",
+                module.to_str().unwrap(),
+                "dep",
+            ],
+        );
+        is_new("a submodule");
+        git_in(&source, &["commit", "--quiet", "-m", "1"]);
+        is_new("committed");
+
+        // Neither a commit without a change nor what git does not track.
+        let before = digest();
+        git_in(&source, &["commit", "--quiet", "--allow-empty", "-m", "2"]);
+        fs::write(source.join("target/built"), "x").unwrap();
+        fs::write(source.join("moon.yml"), "x").unwrap();
+        assert_eq!(digest(), before);
+
+        for file in ["a", "target/kept", "dep/part", "dep/target/kept"] {
+            fs::write(source.join(file), "two!").unwrap();
+            is_new(file);
+        }
+        fs::set_permissions(source.join("a"), fs::Permissions::from_mode(0o755)).unwrap();
+        is_new("executable");
+        fs::remove_file(source.join("link")).unwrap();
+        is_new("removed");
+        symlink("target/kept", source.join("link")).unwrap();
+        is_new("another target");
+        git_in(
+            &source,
+            &["update-index", "--assume-unchanged", "target/kept"],
+        );
+        is_new("not looked at");
+        fs::write(source.join("target/kept"), "three").unwrap();
+        is_new("changed where git does not look");
+        git_in(
+            &source.join("dep"),
+            &["commit", "--quiet", "--allow-empty", "-m", "2"],
+        );
+        is_new("the submodule stands on another commit");
+        git_in(&source, &["add", "dep"]);
+        is_new("the index names that commit");
+        fs::remove_dir_all(source.join("dep")).unwrap();
+        fs::create_dir(source.join("dep")).unwrap();
+        is_new("the submodule is not checked out");
     }
 
     #[cfg(unix)]
