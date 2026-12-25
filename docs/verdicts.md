@@ -140,8 +140,11 @@ everything its verdict key says except the tree: see [a refusal ends with its de
    touched becomes the check's **candidate** in the store, with its provenance (the same
    `tool`, `commands`, `inputs`, `layout` and `date` a manifest carries, plus the commit, the
    producer and the producing binary). Nothing is written to the repository. Cost: one traced run
-   per staleness event; a check that fails under the tracer is a failed check and leaves
-   no candidate. When the tracer cannot run here (no `strace` on `PATH`, ptrace refused, a local
+   per staleness event. A check that fails under the tracer leaves no candidate and runs once more
+   without it, and that run decides: red, the check is red and the marker stays; green, the check cannot
+   be traced and its read-set is `refused`. An attempt is counted in the marker before the trace, so a traced run that is
+   killed has counted; after two of them the read-set is `refused`. One run traces a check at a time; another run
+   that comes meanwhile is an ordinary one. When the tracer cannot run here (no `strace` on `PATH`, ptrace refused, a local
    build, a run inside a `ccid check`) the run is the ordinary one, `read-set-measure` reports
    `unavailable`, and the next executing run tries again.
 4. **Prove and clear.** The next miss proves the candidate exactly as a manifest's read-set is

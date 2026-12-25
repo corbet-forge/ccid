@@ -540,6 +540,7 @@ fn run_selection(
     );
     let executed = proofs.executed;
     let mut remaining = proofs.remaining;
+    let mut follow_up = proofs.follow_up;
     hit_metrics.extend(proofs.metrics);
     for (name, marker) in proofs.measure {
         let Some(entry) = prepared.iter().find(|entry| entry.check == name) else {
@@ -564,12 +565,24 @@ fn run_selection(
                 }));
                 remaining.push(name);
             }
-            // The traced run is the check's run: a failure is the check's failure, as for any
-            // check that runs outside the cached executor.
-            Measure::Ran(Err(error)) => {
-                return Err(failure(format!("check {name} failed: {error}")))
+            Measure::Failed(reason) => {
+                event(json!({
+                    "event": "read-set-measure",
+                    "check": name,
+                    "status": "failed",
+                    "reason": reason,
+                }));
+                // Green without the tracer: the check cannot be traced. Red: it is a red check.
+                if let Some(slot) = entry.slot() {
+                    follow_up.push(FollowUp::Refuse {
+                        slot,
+                        marker,
+                        candidate: None,
+                    });
+                }
+                remaining.push(name);
             }
-            Measure::Ran(Ok(())) => hit_metrics.push(json!({
+            Measure::Passed => hit_metrics.push(json!({
                 "event": "cache-check",
                 "check": entry.check,
                 "key": entry.key,
@@ -621,7 +634,7 @@ fn run_selection(
             )?;
             // The whole-tree runs passed: what the failed proofs found is now known to be
             // staleness, and not a red check.
-            apply_follow_ups(&proofs.follow_up, producer, &environment);
+            apply_follow_ups(&follow_up, producer, &environment);
         }
     }
     if use_verdicts {
@@ -660,7 +673,8 @@ pub(crate) enum FollowUp {
     Refuse {
         slot: Slot,
         marker: Box<Marker>,
-        candidate: Box<SetRecord>,
+        /// `None`: the check failed under the tracer and passed without it.
+        candidate: Option<Box<SetRecord>>,
     },
 }
 
@@ -830,7 +844,7 @@ pub(crate) fn prove_runnable(
                             proofs.follow_up.push(FollowUp::Refuse {
                                 slot,
                                 marker,
-                                candidate,
+                                candidate: Some(candidate),
                             });
                         }
                         Proof::Unavailable => proofs.remaining.push(name.clone()),
@@ -863,7 +877,10 @@ fn apply_follow_ups(
                 slot,
                 marker,
                 candidate,
-            } => (slot.check(), slot.refuse(marker, candidate, producer)),
+            } => (
+                slot.check(),
+                slot.refuse(marker, candidate.as_deref(), producer),
+            ),
         };
         if let Err(error) = outcome {
             event(json!({
@@ -954,8 +971,11 @@ fn prove_narrowed(
 enum Measure {
     /// The tracer cannot run here; the check runs as usual and the next executing run tries again.
     Unavailable(String),
-    /// The check ran, traced. `Ok`: it passed.
-    Ran(Result<()>),
+    /// The check passed, traced.
+    Passed,
+    /// The check failed under the tracer. A tracer can be the reason (a leak checker refuses to run
+    /// under one, a slow run meets a time limit), so a run without it decides.
+    Failed(String),
 }
 
 /// The one traced whole-tree run per staleness event: `check` runs once on the whole tree under
@@ -1016,6 +1036,11 @@ fn measure_whole_tree(
         return Measure::Unavailable(format!("no receipt directory: {error}"));
     }
     traced.insert("CCID_RECEIPT".into(), receipt.into_os_string());
+    let _trace = match slot.begin_trace(marker, producer) {
+        Ok(Ok(lock)) => lock,
+        Ok(Err(reason)) => return Measure::Unavailable(reason),
+        Err(error) => return Measure::Unavailable(error.to_string()),
+    };
     event(json!({
         "event": "read-set-measure",
         "check": entry.check,
@@ -1036,10 +1061,18 @@ fn measure_whole_tree(
     });
     match outcome {
         Err(error) => Measure::Unavailable(error.to_string()),
-        Ok(Traced::Failed(status)) => Measure::Ran(Err(failure(format!(
-            "Check {} failed under the read-set tracer ({status})",
-            entry.check
-        )))),
+        Ok(Traced::Failed(status)) => {
+            if let Err(error) = slot.trace_ended(marker) {
+                event(json!({
+                    "event": "verdict-store-error",
+                    "check": entry.check,
+                    "reason": error.to_string(),
+                }));
+            }
+            Measure::Failed(format!(
+                "the check failed under the read-set tracer ({status}); a run without it decides"
+            ))
+        }
         Ok(Traced::Unmeasured(reason)) => {
             event(json!({
                 "event": "read-set-measure",
@@ -1047,7 +1080,7 @@ fn measure_whole_tree(
                 "status": "unmeasured",
                 "reason": reason,
             }));
-            Measure::Ran(Ok(()))
+            Measure::Passed
         }
         Ok(Traced::Measured {
             observations,
@@ -1078,7 +1111,7 @@ fn measure_whole_tree(
                     "reason": error.to_string(),
                 }));
             }
-            Measure::Ran(Ok(()))
+            Measure::Passed
         }
     }
 }

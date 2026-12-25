@@ -50,6 +50,9 @@ use std::{
 pub(crate) const DIR: &str = "measured";
 /// Schema of the three file kinds. Unknown schemas are ignored.
 const SCHEMA: u32 = 1;
+/// How many traced runs one staleness event gets. A trace that ends says what it found; one that is
+/// killed (a time limit, a lost runner) says nothing, and without a bound every run would try again.
+const TRACES: u32 = 2;
 
 /// A measured read-set: the `cache_inputs` globs and the provenance a key narrows on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,11 +117,19 @@ pub(crate) struct Marker {
     /// The `inputs` digest of the manifest's measurement the stale lineage descends from.
     pub base: String,
     pub state: MarkerState,
+    /// Traced runs that began for this marker and have not ended with a result.
+    #[serde(default, skip_serializing_if = "none_yet")]
+    pub attempts: u32,
     /// The commit whose run found the read-set stale.
     pub since: String,
     pub at: u64,
     pub producer: Producer,
     pub tool: Tool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde calls it with a reference
+fn none_yet(attempts: &u32) -> bool {
+    *attempts == 0
 }
 
 /// Where a check's measured set stands for the key being looked up or stored.
@@ -134,6 +145,17 @@ pub(crate) enum State {
     },
     /// The automatic measurement failed its proof: runs neither prove nor measure.
     Refused,
+}
+
+/// The lock of a traced run. Dropping the file alone would leave the lock to a child that was forked
+/// and has not started its program yet, so it is released by name.
+#[derive(Debug)]
+pub(crate) struct TraceLock(File);
+
+impl Drop for TraceLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// The files of one (repository, check, check definition).
@@ -403,6 +425,7 @@ impl Slot {
             stale_inputs: stale_inputs.to_owned(),
             base: base.to_owned(),
             state,
+            attempts: 0,
             since: since.to_owned(),
             at: now(),
             producer: producer.clone(),
@@ -454,26 +477,23 @@ impl Slot {
 
     /// The measurement did not prove either: stop measuring and proving for this read-set. Only
     /// while `candidate`, the set this run tried, is still the slot's: a newer one is not judged by
-    /// the failure of an older one.
+    /// the failure of an older one. `None`: the check cannot be traced (it failed under the tracer
+    /// and passed without it), so there is no set.
     pub(crate) fn refuse(
         &self,
         marker: &Marker,
-        candidate: &SetRecord,
+        candidate: Option<&SetRecord>,
         producer: &Producer,
     ) -> Result<()> {
-        let refused = self.marker_record(
-            &marker.stale_inputs,
-            &marker.base,
-            &marker.since,
-            MarkerState::Refused,
-            producer,
-        )?;
         let done = self.locked(|| {
-            if !self.holds(marker) || !self.stands(candidate) {
+            let same = match candidate {
+                Some(candidate) => self.stands(candidate),
+                None => !self.path("candidate").exists(),
+            };
+            if !self.holds(marker) || !same {
                 return Ok(false);
             }
-            self.remove("candidate")?;
-            self.publish("stale", &refused)?;
+            self.publish_refusal(marker, producer)?;
             Ok(true)
         })?;
         if !done {
@@ -485,9 +505,84 @@ impl Slot {
             "check": self.check,
             "definition": self.definition,
             "inputs": marker.stale_inputs,
-            "reason": "the traced read-set failed its proof as well; measure the check by hand with `ccid measure-inputs`",
+            "reason": if candidate.is_some() {
+                "the traced read-set failed its proof as well; measure the check by hand with `ccid measure-inputs`"
+            } else {
+                "the check fails under the tracer and passes without it, so its reads cannot be measured"
+            },
         }));
         Ok(())
+    }
+
+    /// Begin the traced run `marker` asks for. The attempt is counted before the trace, so a run that
+    /// is killed has counted. Hold the lock returned until the result is
+    /// stored; the system frees it when the process dies. `Err` says why this run does not trace.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn begin_trace(
+        &self,
+        marker: &Marker,
+        producer: &Producer,
+    ) -> Result<std::result::Result<TraceLock, String>> {
+        self.locked(|| {
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(self.directory.join(format!("{}.trace.lock", self.id)))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if fs::metadata(&self.directory).is_ok_and(|meta| meta.mode() & 0o020 != 0) {
+                    let _ = lock.set_permissions(fs::Permissions::from_mode(0o660));
+                }
+            }
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Ok(Err("another run is tracing this check now".into()))
+                }
+                Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+            let Some(mut now) = self.marker().filter(|_| self.holds(marker)) else {
+                return Ok(Err(
+                    "another run has changed the check's read-set state".into()
+                ));
+            };
+            if now.attempts >= TRACES {
+                self.publish_refusal(marker, producer)?;
+                return Ok(Err(format!(
+                    "{TRACES} traced runs ended without a result; the read-set is refused"
+                )));
+            }
+            now.attempts += 1;
+            self.publish("stale", &now)?;
+            Ok(Ok(TraceLock(lock)))
+        })
+    }
+
+    /// The traced run ended with a result (the check failed under the tracer): it is not one that was cut off.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn trace_ended(&self, marker: &Marker) -> Result<()> {
+        self.locked(|| match self.marker().filter(|_| self.holds(marker)) {
+            Some(mut now) => {
+                now.attempts = 0;
+                self.publish("stale", &now)
+            }
+            None => Ok(()),
+        })
+    }
+
+    fn publish_refusal(&self, marker: &Marker, producer: &Producer) -> Result<()> {
+        let refused = self.marker_record(
+            &marker.stale_inputs,
+            &marker.base,
+            &marker.since,
+            MarkerState::Refused,
+            producer,
+        )?;
+        self.remove("candidate")?;
+        self.publish("stale", &refused)
     }
 
     /// A traced whole-tree run measured the check: keep the set for the next miss to prove. The
@@ -505,6 +600,10 @@ impl Slot {
                 return Ok(false);
             }
             self.publish("candidate", record)?;
+            if let Some(mut now) = self.marker() {
+                now.attempts = 0;
+                self.publish("stale", &now)?;
+            }
             Ok(true)
         })?;
         if !stored {

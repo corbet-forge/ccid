@@ -2166,8 +2166,9 @@ fn stub_ccid(directory: &Path) {
 
 /// A `strace` on PATH for the traced run. It is no tracer: it runs the check's script itself and
 /// writes the trace of what the test says the check read (`strace-reads`, one path per line;
-/// `LISTROOT` lists the repository root). `strace-mode` is `ok`, or `broken` (the tracer cannot
-/// run here). Every traced check run leaves a line in `strace-traced`, every call its arguments in
+/// `LISTROOT` lists the repository root). `strace-mode` is `ok`, `broken` (the tracer cannot run
+/// here), or `red` (whatever runs under it fails). Every traced check run leaves a line in
+/// `strace-traced`, every call its arguments in
 /// `strace-log`. The probe (`... -- true`) succeeds in the `ok` mode and leaves no trace line.
 #[cfg(unix)]
 fn stub_strace(directory: &Path) {
@@ -2195,6 +2196,7 @@ if [ "$1" = true ]; then
   exit 0
 fi
 echo traced >> "$here/strace-traced"
+[ "$mode" != red ] || exit 23
 env > "$here/strace-env"
 sh .ci/check.sh
 code=$?
@@ -2949,9 +2951,13 @@ fn a_check_that_fails_under_the_tracer_leaves_nothing_and_the_next_pass_measures
     commit_all(run.root(), "a red check");
     assert!(proof_run(run.root(), &run.env).is_err());
     assert_eq!(run.traced(), 1);
-    assert_eq!(run.runs(), runs + 1);
+    assert_eq!(run.runs(), runs + 2, "a run without the tracer decides");
     assert!(run.slot().candidate(&run.env).is_none());
-    assert!(run.slot().marker().is_some(), "still stale");
+    let marker = run.slot().marker().expect("still stale");
+    assert_eq!(
+        (marker.state, marker.attempts),
+        (read_sets::MarkerState::Stale, 0)
+    );
 
     // Green again, on a tree that no earlier run has left a pass for: the next executing run measures.
     start_reading_docs(run.root());
@@ -2959,6 +2965,54 @@ fn a_check_that_fails_under_the_tracer_leaves_nothing_and_the_next_pass_measures
     proof_run(run.root(), &run.env).unwrap();
     assert_eq!(run.traced(), 2);
     assert!(run.slot().candidate(&run.env).is_some());
+}
+
+/// A check that only the tracer makes fail is a green check that cannot be measured.
+#[cfg(unix)]
+#[test]
+fn a_check_that_fails_only_under_the_tracer_passes_and_is_not_traced_again() {
+    let run = ProofRun::new("stale-traced-only-red");
+    let runs = go_stale(&run);
+    run.tracer("red", &[]);
+    touch_source(run.root(), 1);
+    proof_run(run.root(), &run.env).unwrap();
+    assert_eq!((run.traced(), run.runs()), (1, runs + 1));
+    let marker = run.slot().marker().expect("the marker");
+    assert_eq!(marker.state, read_sets::MarkerState::Refused);
+    let whole = run.narrowed().whole_tree().unwrap();
+    assert!(read_record(&run.directory(), &whole.key).unwrap().is_some());
+
+    touch_source(run.root(), 2);
+    proof_run(run.root(), &run.env).unwrap();
+    assert_eq!((run.traced(), run.runs()), (1, runs + 2));
+}
+
+/// A traced run that is killed says nothing. It has counted, and after the second there is no third.
+#[cfg(unix)]
+#[test]
+fn a_trace_that_never_ends_is_tried_twice_and_two_runs_never_trace_one_check_together() {
+    let run = ProofRun::new("stale-traced-killed");
+    let runs = go_stale(&run);
+    run.tracer("ok", &["src/lib.rs", "Cargo.toml", "docs/guide.md"]);
+    let slot = run.slot();
+    let marker = slot.marker().expect("the marker");
+    let first = slot.begin_trace(&marker, &lane()).unwrap().unwrap();
+    // While it traces, another run does the check's work without a trace, and counts nothing.
+    touch_source(run.root(), 1);
+    proof_run(run.root(), &run.env).unwrap();
+    assert_eq!((run.traced(), run.runs()), (0, runs + 1));
+    assert_eq!(slot.marker().unwrap().attempts, 1);
+    // It dies, and so does the next one.
+    drop(first);
+    drop(slot.begin_trace(&marker, &lane()).unwrap().unwrap());
+    assert_eq!(slot.marker().unwrap().attempts, 2);
+    touch_source(run.root(), 2);
+    proof_run(run.root(), &run.env).unwrap();
+    assert_eq!((run.traced(), run.runs()), (0, runs + 2));
+    assert_eq!(
+        slot.marker().unwrap().state,
+        read_sets::MarkerState::Refused
+    );
 }
 
 #[cfg(unix)]
@@ -3263,7 +3317,7 @@ fn a_run_that_ends_late_undoes_nothing_another_run_stored() {
     // It traced as well, or it tried an older measurement: the newer one stays, and is not refused.
     slot.store_candidate(&older, &marker, &run.env).unwrap();
     slot.store_whole_tree(&older, &marker, &run.env).unwrap();
-    slot.refuse(&marker, &older, &lane()).unwrap();
+    slot.refuse(&marker, Some(&older), &lane()).unwrap();
     slot.drop_candidate(&older).unwrap();
     let proof = |commit: &str| read_sets::SetProof {
         method: crate::narrowing::PROOF.to_owned(),
