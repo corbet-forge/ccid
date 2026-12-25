@@ -511,6 +511,13 @@ impl Prepared {
                 fs::create_dir_all(parent)?;
             }
             if entry.submodule.is_some() {
+                // Its files are in no list and not in the copy: a check that reads them would pass without.
+                if fs::read_dir(&source).is_ok_and(|mut files| files.next().is_some()) {
+                    return Err(failure(format!(
+                        "the submodule {} is checked out, and a copy does not hold its files",
+                        entry.path
+                    )));
+                }
                 fs::create_dir_all(&destination)?;
                 absent.push(entry);
                 continue;
@@ -839,6 +846,7 @@ fn digest_of<'a>(root: &Path, entries: impl IntoIterator<Item = &'a TreeEntry>) 
 /// The digest of the path and mode of every entry of a commit's tree, in the order of the paths: the list
 /// git's index holds for a clean checkout of it. A link counts with what it names: a list of inputs holds
 /// the files behind a link and not always the link itself, and one on the way to a file is in none.
+/// A submodule counts with its commit, which the index shows, and a file with whether it is empty.
 fn names_digest(root: &Path, entries: &[TreeEntry]) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update(b"tracked-names-1\0");
@@ -847,8 +855,16 @@ fn names_digest(root: &Path, entries: &[TreeEntry]) -> Result<String> {
         hash.update([0]);
         hash.update(entry.mode.as_bytes());
         hash.update([0]);
-        if entry.mode == "120000" {
+        if let Some(commit) = &entry.submodule {
+            hash.update(commit.as_bytes());
+        } else if entry.mode == "120000" {
             hash.update(link_target(root, entry)?.as_bytes());
+        } else if fs::symlink_metadata(root.join(&entry.path))
+            .map_err(|error| failure(format!("Verdict key cannot read {}: {error}", entry.path)))?
+            .len()
+            == 0
+        {
+            hash.update(b"empty");
         }
         hash.update([0]);
     }

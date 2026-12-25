@@ -67,9 +67,14 @@ and the `proof` that backs the key (`watched-copy-1`).
 names therefore has a read-set that says nothing about a new file, and it passes in the proving copy, which holds every
 name. So a narrowed key also binds, in `read_set.names`, the digest of the **path and mode of every file of the commit**
 (from the commit's tree, sorted by path; never from the working folder's index), and **what every link names**: a
-read-set holds the files behind a link and not always the link itself, and a link on the way to a file is in none. A file
-that is added, removed, renamed or gets another mode, and a link that points elsewhere, make the check run once; a changed
-content outside the read-set does not.
+read-set holds the files behind a link and not always the link itself, and a link on the way to a file is in none. A
+submodule counts with its commit, and a file with whether it is empty. A file that is added, removed, renamed, emptied
+or gets another mode, a link that points elsewhere and a submodule that moves make the check run once; a changed content
+outside the read-set does not. The read-set of a repository with a checked-out submodule is not proven: the copy does not
+hold the submodule's files.
+
+Limit: the index also holds the object id of every file (`git ls-files --stage`), and the key does not. Such a check
+depends on every content; declare it without `cache_inputs`.
 
 A list of names does not cover a check that opens git's objects or packs, which hold every file's content: such a check is
 [measured as the whole tree](measure-inputs.md#what-no-list-of-paths-covers). That holds for measurements made since the

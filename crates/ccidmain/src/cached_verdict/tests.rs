@@ -2681,7 +2681,12 @@ fn the_names_of_all_files_are_bound() {
         mode,
         submodule: None,
     };
-    let names = |entries: &[TreeEntry]| names_digest(Path::new("/nonexistent"), entries).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    fs::create_dir(folder.path().join("b")).unwrap();
+    for file in ["a", "b/c", "b/d", "b/c.orig"] {
+        fs::write(folder.path().join(file), "x").unwrap();
+    }
+    let names = |entries: &[TreeEntry]| names_digest(folder.path(), entries).unwrap();
     let bound = names(&[entry("a", "100644"), entry("b/c", "100644")]);
     for other in [
         &[entry("a", "100644")][..],
@@ -2730,6 +2735,62 @@ fn a_link_that_points_elsewhere_is_another_key() {
         git(root, &["revert", "--no-edit", "HEAD"]);
         assert_eq!(prepared_for(root, &env, &declared).key, first.key);
     }
+}
+
+/// The index shows the commit of a submodule, and a look at a file shows whether it is empty: both are in
+/// the key, also outside the read-set.
+#[test]
+fn a_moved_submodule_and_an_emptied_file_are_other_keys() {
+    let fixture = narrow_fixture("shown");
+    let root = fixture.path();
+    let env = environment();
+    let pin = |commit: &str| {
+        let entry = format!("160000,{commit},docs/module");
+        git(root, &["update-index", "--add", "--cacheinfo", &entry]);
+        git(root, &["commit", "--quiet", "-m", "pin"]);
+    };
+    fs::create_dir_all(root.join("docs/module")).unwrap();
+    pin(&"1".repeat(40));
+    let narrowed = measured(root, &env);
+    let mut keys = BTreeSet::new();
+    let mut ask = || {
+        let prepared = prepared_for(root, &env, &narrowed);
+        assert_eq!(prepared.scope(), "read-set");
+        keys.insert(prepared.key)
+    };
+    assert!(ask());
+    pin(&"2".repeat(40));
+    assert!(ask(), "another commit of the submodule");
+    fs::write(root.join("docs/guide.md"), "").unwrap();
+    commit_all(root, "emptied");
+    assert!(ask(), "an emptied file");
+    fs::write(root.join("docs/guide.md"), "one\n").unwrap();
+    commit_all(root, "a content");
+    fs::write(root.join("docs/guide.md"), "two\n").unwrap();
+    commit_all(root, "another content");
+    assert!(!ask(), "back to a file that is not empty");
+}
+
+/// The copy holds no file of a submodule. Where the checkout does, a run in the copy proves nothing.
+#[cfg(unix)]
+#[test]
+fn a_checked_out_submodule_is_not_proven_without_its_files() {
+    let fixture = narrow_fixture("module-files");
+    let root = fixture.path();
+    let env = environment();
+    let module = root.join("docs/module");
+    fs::create_dir_all(&module).unwrap();
+    git(&module, &["init", "--quiet"]);
+    fs::write(module.join("page.md"), "page\n").unwrap();
+    git(&module, &["add", "page.md"]);
+    git(&module, &["commit", "--quiet", "-m", "page"]);
+    git(root, &["add", "docs/module"]);
+    git(root, &["commit", "--quiet", "-m", "module"]);
+    let prepared = prepared_for(root, &env, &measured(root, &env));
+    assert!(prepared.proving_copy().is_err());
+    fs::remove_dir_all(&module).unwrap();
+    fs::create_dir(&module).unwrap();
+    assert!(prepared.proving_copy().is_ok());
 }
 
 /// The key binds the names of the commit. A lock whose content differs leaves them alone; one that was
