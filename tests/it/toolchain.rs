@@ -1008,9 +1008,11 @@ echo "path=$PATH"
             return;
         }
         // A grandchild that ignores SIGTERM, as a browser that does not answer.
-        let project = Project::new(
-            "PATH=/usr/bin:/bin\nsh -c 'trap \"\" TERM; exec sleep 50' & echo $! > grandchild\ntrap 'echo \"test result: ok. 1 passed; 0 failed\"; exit 0' TERM\ntouch ready; wait",
-        );
+        // The tools of the test's own PATH: a runner has no `touch` and no `sleep` in /usr/bin.
+        let project = Project::new(&format!(
+            "PATH='{}'\nsh -c 'trap \"\" TERM; exec sleep 50' & echo $! > grandchild\ntrap 'echo \"test result: ok. 1 passed; 0 failed\"; exit 0' TERM\ntouch ready; wait",
+            std::env::var("PATH").unwrap()
+        ));
         let mut child = Command::new(env!("CARGO_BIN_EXE_ccid"))
             .env_clear()
             .env("PATH", project.root().join("bin"))
