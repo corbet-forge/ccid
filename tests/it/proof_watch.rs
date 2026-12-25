@@ -33,7 +33,7 @@ struct Measured {
 }
 
 /// Runs what it is asked to trace and says that it read `src/a.txt`.
-const TRACER: &str = r#"#!/bin/sh
+pub(crate) const TRACER: &str = r#"#!/bin/sh
 while [ "$1" != -- ]; do [ "$1" != -o ] || prefix=$2; shift; done
 shift; "$@" || exit $?
 {

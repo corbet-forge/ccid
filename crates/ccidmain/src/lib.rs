@@ -978,7 +978,11 @@ fn run_checks_inner(
         ));
     }
     if let Some(freshness) = freshness {
-        freshness.complete()?;
+        // A proving run is still watched: what ccid opened now would count as the check's.
+        let watched = proving
+            .as_deref()
+            .map_or_else(Vec::new, proof_watch::left_out);
+        freshness.complete(&watched)?;
     }
     if let Some(resolution) = floated {
         float::report_moved_locks(&runner.root, resolution)?;

@@ -696,7 +696,7 @@ pub(crate) fn generalise(
 #[cfg(unix)]
 pub use run::{run, Options};
 #[cfg(unix)]
-pub(crate) use run::{trace_check, tracer_works, Trace, Traced, CACHES};
+pub(crate) use run::{trace_check, tracer_works, Trace, Traced, CACHES, COMPILE_CACHES};
 
 #[cfg(unix)]
 mod run {
@@ -721,16 +721,18 @@ mod run {
         pub verify: bool,
     }
 
-    /// Variables that would route the measured run through a cache or mark it as nested.
-    pub(crate) const CACHES: [&str; 8] = [
-        "CCID_RESULT_CACHE",
-        "CCID_REMOTE_CACHE",
+    /// Variables that would route the measured run through ccid's own caches or mark it as nested.
+    pub(crate) const CACHES: [&str; 3] =
+        ["CCID_RESULT_CACHE", "CCID_REMOTE_CACHE", "CCID_CACHE_CHILD"];
+
+    /// Variables that put a cache in front of the compiler. What it opens for its own keys is not what the
+    /// check reads, and a hit hides what the compiler would have read.
+    pub(crate) const COMPILE_CACHES: [&str; 5] = [
         "CCID_COMPILE_CACHE_CONFIG",
         "RUSTC_WRAPPER",
         "CARGO_BUILD_RUSTC_WRAPPER",
         "RUSTC_WORKSPACE_WRAPPER",
         "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
-        "CCID_CACHE_CHILD",
     ];
 
     /// One traced run of a check: which ccid runs it, where, and how the trace is taken.
@@ -741,7 +743,7 @@ mod run {
         /// The manifest, relative to `root`.
         pub manifest: &'a Path,
         pub check: &'a str,
-        /// The check's whole environment, already without the caches (see [`CACHES`]).
+        /// The check's whole environment, already without the caches (see [`CACHES`], [`COMPILE_CACHES`]).
         pub environment: &'a Environment,
         pub strace: &'a Path,
         /// Stop only at the traced system calls (`strace --seccomp-bpf`): a tenth of the run's CPU
@@ -1045,7 +1047,7 @@ mod run {
                 "measure-inputs runs a check itself; it never runs inside a ccid check",
             ));
         }
-        for name in CACHES {
+        for name in CACHES.iter().chain(&COMPILE_CACHES) {
             environment.remove(OsStr::new(name));
         }
         let root = options.repo.canonicalize()?;

@@ -1013,6 +1013,11 @@ fn prove_narrowed(
     // What a cached run gets: no variable makes this pass that the key does not name.
     let declared = cmnp::inputs::execution_environment(&executor_checks[&entry.check], environment);
     let mut proving = crate::proof_watch::relocated(&declared, root, copy.path());
+    // Nor a compile cache, as in the traced run: one may hash every file of the repository for its own key.
+    #[cfg(unix)]
+    for name in crate::read_set::COMPILE_CACHES {
+        proving.remove(std::ffi::OsStr::new(name));
+    }
     let watched = crate::proof_watch::Watched {
         files: &copy.left_out,
         copy: copy.path(),
@@ -1122,7 +1127,7 @@ fn measure_whole_tree(
     environment: &Environment,
     producer: Option<&cached_verdict::Producer>,
 ) -> Measure {
-    use crate::read_set::{trace_check, tracer_works, Trace, Traced, CACHES};
+    use crate::read_set::{trace_check, tracer_works, Trace, Traced, CACHES, COMPILE_CACHES};
     let (Some(slot), Some(producer)) = (entry.slot(), producer) else {
         return Measure::Unavailable("the verdict store is not provisioned".into());
     };
@@ -1151,7 +1156,7 @@ fn measure_whole_tree(
     // The traced run is the check as the executor would run it, minus the caches (a cache hit
     // would hide the compiler's reads), with the variables and the receipt the executor would give it.
     let mut traced = cmnp::inputs::execution_environment(&executor_check(declared), environment);
-    for name in CACHES {
+    for name in CACHES.iter().chain(&COMPILE_CACHES) {
         traced.remove(std::ffi::OsStr::new(name));
     }
     let receipt = root

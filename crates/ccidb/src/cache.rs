@@ -1175,6 +1175,20 @@ struct State {
 }
 
 fn scan(root: &Path, relative: &Path, entries: &mut BTreeMap<PathBuf, Entry>) -> Result<String> {
+    scan_except(root, relative, entries, &BTreeMap::new())
+}
+
+/// [`scan`] that opens no file `known` has an entry for: that entry stands for it.
+fn scan_except(
+    root: &Path,
+    relative: &Path,
+    entries: &mut BTreeMap<PathBuf, Entry>,
+    known: &BTreeMap<PathBuf, Entry>,
+) -> Result<String> {
+    if let Some(entry) = known.get(relative) {
+        entries.insert(relative.into(), entry.clone());
+        return Ok(entry.digest.clone());
+    }
     let path = root.join(relative);
     let metadata = at(fs::symlink_metadata(&path), "inspect", &path)?;
     let mut hash = Sha256::new();
@@ -1212,7 +1226,7 @@ fn scan(root: &Path, relative: &Path, entries: &mut BTreeMap<PathBuf, Entry>) ->
             let name = child.file_name();
             hash.update((name.as_encoded_bytes().len() as u64).to_le_bytes());
             hash.update(name.as_encoded_bytes());
-            hash.update(scan(root, &relative.join(name), entries)?.as_bytes());
+            hash.update(scan_except(root, &relative.join(name), entries, known)?.as_bytes());
         }
         "directory"
     } else {
@@ -1327,7 +1341,9 @@ impl Freshness {
         })
     }
 
-    pub fn complete(mut self) -> Result<()> {
+    /// Publish what this run built from, unless it changed on the way. A file of `unread` is not opened, and it is
+    /// not published: the next run gives it a new time, so what was built from it is built again and opens it.
+    pub fn complete(mut self, unread: &[PathBuf]) -> Result<()> {
         // Cheaply detect added/generated children before hashing potentially huge outputs.
         for (relative, entry) in &self.state.entries {
             let path = self.root.join(relative);
@@ -1353,7 +1369,12 @@ impl Freshness {
             }
         }
         let mut observed = BTreeMap::new();
-        scan(&self.root, Path::new(""), &mut observed)?;
+        let known = unread
+            .iter()
+            .filter_map(|path| Some((path.clone(), self.state.entries.get(path)?.clone())))
+            .filter(|(_, entry)| entry.kind == "file")
+            .collect();
+        scan_except(&self.root, Path::new(""), &mut observed, &known)?;
         if observed.len() != self.state.entries.len()
             || observed.iter().any(|(path, entry)| {
                 self.state
@@ -1363,6 +1384,9 @@ impl Freshness {
             })
         {
             return Ok(());
+        }
+        for path in unread {
+            self.state.entries.remove(path);
         }
         self.state.completed = self
             .state
@@ -2365,6 +2389,30 @@ mod tests {
         releaser.join().unwrap();
     }
 
+    /// A watched proving run may build from a placeholder, and the next check of the same commit from the same
+    /// one. With the same time nothing would be built again, and nobody would see that the file is an input.
+    #[test]
+    fn a_file_that_may_not_be_opened_gets_a_new_time_in_the_next_run() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let target = temp.path().join("target");
+        let root = temp.path().join("root");
+        fs::create_dir_all(target.join(".ccid")).unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("input"), "same").unwrap();
+        fs::write(root.join("docs/guide"), "same").unwrap();
+        let run = || {
+            Freshness::prepare(&root, &target, "forge/owner/repo")
+                .unwrap()
+                .complete(&["docs/guide".into()])
+                .unwrap();
+            ["input", "docs/guide"]
+                .map(|file| fs::metadata(root.join(file)).unwrap().modified().unwrap())
+        };
+        let (first, second) = (run(), run());
+        assert_eq!(first[0], second[0]);
+        assert!(first[1] < second[1]);
+    }
+
     #[test]
     fn freshness_reuses_only_the_same_canonical_source_root() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -2379,7 +2427,7 @@ mod tests {
 
         Freshness::prepare(&first, &target, "forge/owner/repo")
             .unwrap()
-            .complete()
+            .complete(&[])
             .unwrap();
         let retained = fs::metadata(first.join("input"))
             .unwrap()
@@ -2387,7 +2435,7 @@ mod tests {
             .unwrap();
         Freshness::prepare(&first, &target, "forge/owner/repo")
             .unwrap()
-            .complete()
+            .complete(&[])
             .unwrap();
         assert_eq!(
             fs::metadata(first.join("input"))
@@ -2404,7 +2452,7 @@ mod tests {
         fs::write(&state_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         Freshness::prepare(&first, &target, "forge/owner/repo")
             .unwrap()
-            .complete()
+            .complete(&[])
             .unwrap();
         let legacy_rebuilt = fs::metadata(first.join("input"))
             .unwrap()
@@ -2414,7 +2462,7 @@ mod tests {
 
         Freshness::prepare(&moved, &target, "forge/owner/repo")
             .unwrap()
-            .complete()
+            .complete(&[])
             .unwrap();
         assert!(
             fs::metadata(moved.join("input"))

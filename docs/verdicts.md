@@ -145,7 +145,13 @@ opening of one means the run has proven nothing.
   opens no file of the tree), and the same files in the checkout itself, which a script may name by an absolute path. An
   environment variable that names the checkout names the copy in this run.
 * **ccid's own copying does not count.** It is over before the watches are set: the run announces itself right before
-  its first command and waits until all of them stand. They are read when every process of the run has ended.
+  its first command and waits until all of them stand. They are read when every process of the run has ended. What a
+  staged run records after the check, so that the next one builds only what changed, opens no watched file; such a file
+  gets a new time in the next run, so what was built from it is built again.
+* **No compile cache runs in it**, as in the traced run (`RUSTC_WRAPPER` and its like are removed). One may hash every
+  file of the repository for its own key, and that cannot be told from the check's reading. With a warm target directory
+  this costs nothing that could be measured; with an empty one the dependencies are compiled: 35 instead of 14 to 18
+  seconds for 96 crates, 72 to 75 instead of 23 to 30 for 368. A run on the whole tree keeps the cache.
 * **What is not known is no proof:** an event the system lost, a process that outlives the check, a run that did not
   say how it ended. The check runs on the whole tree and the read-set counts as stale, as after an opening. Where no
   watch can be set (no inotify: macOS, Windows; or the limit `fs.inotify.max_user_watches` is reached half way) no

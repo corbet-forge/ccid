@@ -2470,6 +2470,34 @@ fn a_proving_run_is_not_told_the_commit_judged() {
     assert!(record.is_some_and(|record| record.proof.is_some()));
 }
 
+/// A cache in front of the compiler opens files for its own keys, some of them every file of the repository.
+/// Those are not the check's: neither the run that measures nor the one that proves gets one.
+#[cfg(unix)]
+#[test]
+fn a_proving_run_and_a_traced_run_get_no_compile_cache() {
+    let mut run = ProofRun::new("compile-cache");
+    for name in crate::read_set::COMPILE_CACHES {
+        run.env.insert(name.into(), "/nonexistent/cache".into());
+    }
+    run.tracer("ok", &["src/lib.rs", "docs/guide.md"]);
+    let without = "! env | grep /nonexistent/cache";
+    fs::write(run.root().join(".ci/check.sh"), script(without)).unwrap();
+    commit_all(run.root(), "the check looks at its environment");
+    proof_run(run.root(), &run.env).unwrap();
+    assert_eq!(run.runs(), 1, "proven in the copy, no second run");
+
+    let edit = |more: &str| {
+        fs::write(run.root().join(".ci/check.sh"), script(more)).unwrap();
+        commit_all(run.root(), "the check is edited");
+        proof_run(run.root(), &run.env).unwrap();
+    };
+    edit("grep -q '^# guide' docs/guide.md");
+    edit(&format!("{without}; test $? = 0"));
+    assert_eq!(run.traced(), 1);
+    let traced = fs::read_to_string(run.scratch.path().join("bin/strace-env")).unwrap();
+    assert!(!traced.contains("/nonexistent/cache"), "{traced}");
+}
+
 /// A cached run gets the declared variables only, so its pass holds wherever they are the same. The proving
 /// run and the traced run leave a verdict too: a variable that only this machine has makes neither green.
 #[cfg(unix)]

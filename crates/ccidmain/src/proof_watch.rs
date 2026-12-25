@@ -36,6 +36,8 @@ const READY: &str = "ready";
 const ARMED: &str = "armed";
 /// Every process of the run has ended, or (when it holds a text) one has not.
 const ENDED: &str = "ended";
+/// The watched files, relative to the folder of the run, each with a zero byte after it.
+const LEFT_OUT: &str = "left-out";
 
 /// Files outside the read-set, as the watch needs them.
 pub(crate) struct Watched<'a> {
@@ -84,6 +86,15 @@ fn get(folder: &Path, name: &str) -> Option<String> {
 pub(crate) fn take(environment: &mut Environment) -> Option<PathBuf> {
     environment.remove(OsStr::new(SUPERVISED));
     environment.remove(OsStr::new(VARIABLE)).map(PathBuf::from)
+}
+
+/// The files that nobody in this proving run may open, ccid's own steps after the check included.
+pub(crate) fn left_out(folder: &Path) -> Vec<PathBuf> {
+    get(folder, LEFT_OUT)
+        .unwrap_or_default()
+        .split_terminator('\0')
+        .map(PathBuf::from)
+        .collect()
 }
 
 /// Say that the first command is about to run in `root`, and wait until the watch stands.
@@ -236,6 +247,12 @@ mod linux {
             }
         };
         let folder = folder.path();
+        let mut names = watched.files.join("\0");
+        names.push('\0');
+        if let Err(error) = put(folder, LEFT_OUT, &names) {
+            let reason = format!("no folder for the watch: {error}");
+            return (Err(failure(reason.clone())), Answer::Refused(reason));
+        }
         let over = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let watcher = scope.spawn(|| arm(folder, watched, &over));

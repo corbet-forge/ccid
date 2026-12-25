@@ -1354,3 +1354,96 @@ fn two_floats_of_the_same_world_give_the_same_bytes() {
         "same lock bytes"
     );
 }
+
+/// A run with floated dependencies works in a staged copy. The read-set of its check is proven there: ccid's own
+/// steps after the check are not the check's, and a file outside the list is watched there too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_check_in_the_staged_copy_is_proven_and_watched() {
+    let world = World::new(&["forge.example"]);
+    let repo = &world.consumer;
+    let tracer = world.temp.path().join("tracer");
+    crate::write_program(&tracer, crate::proof_watch::TRACER);
+    let write = |path: &str, text: &str| {
+        let path = repo.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("docs/guide.md", "guide\n");
+    write("src/a.txt", "a\n");
+    write(".ci/show.sh", "cat src/a.txt >/dev/null\n");
+    let manifest = "schema = 1\nproject = 'float-fixture'\n\n[checks.show]\nkind = 'commands'\n\
+                    commands = [['sh', '.ci/show.sh']]\ncache_tools = [['git', '--version']]\n";
+    write(".ci/ccid.toml", manifest);
+    commit_all(repo, "to be measured");
+    let measured = world.run(&[
+        "measure-inputs",
+        "--check",
+        "show",
+        "--no-verify",
+        "--strace",
+        tracer.to_str().unwrap(),
+    ]);
+    let line = String::from_utf8_lossy(&measured.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|line| line["manifest"].is_string())
+        .unwrap_or_else(|| panic!("{}", text(&measured)));
+    // Only a released ccid's measurement narrows.
+    let lines = line["manifest"]
+        .as_str()
+        .unwrap()
+        .replace("\"unversioned\"", &format!("{:?}", "a".repeat(40)));
+    write(".ci/ccid.toml", &format!("{manifest}{lines}\n"));
+    commit_all(repo, "measured");
+    // The lock names another commit than the branch does: the run is staged.
+    world.publish("dep", "2");
+
+    let store = world.temp.path().join("store");
+    fs::create_dir(&store).unwrap();
+    let run = || {
+        world
+            .ccid(&["cached", "--repo", ".", "--check", "show"])
+            .env("CCID_RESULT_CACHE", &store)
+            .env("CI_REPOSITORY_URL", "https://forge.example/org/consumer")
+            .env("CI_MIN_AVAILABLE_MB", "1")
+            .output()
+            .unwrap()
+    };
+    let recorded = |output: &Output, scope: &str| {
+        let records = events(output, "verdict-record");
+        assert_eq!(records.len(), 1, "{}", text(output));
+        assert_eq!(records[0]["scope"], scope, "{}", text(output));
+    };
+    let reused = |output: &Output| {
+        events(output, "source-freshness")[0]["reused_inputs"]
+            .as_u64()
+            .unwrap()
+    };
+    let first = run();
+    assert!(
+        !events(&first, "stable-source").is_empty(),
+        "{}",
+        text(&first)
+    );
+    recorded(&first, "read-set");
+    assert_eq!(reused(&first), 0);
+
+    write("src/a.txt", "another\n");
+    commit_all(repo, "a file of the read-set");
+    let second = run();
+    recorded(&second, "read-set");
+    // The proving run before left the times of its files behind: nothing is built again for this one.
+    assert!(reused(&second) > 0, "{}", text(&second));
+
+    write(
+        ".ci/show.sh",
+        "cat src/a.txt >/dev/null\n! grep -q refused docs/guide.md\n",
+    );
+    commit_all(repo, "it reads a file outside the list");
+    recorded(&run(), "tree");
+    write("docs/guide.md", "refused\n");
+    commit_all(repo, "a refused content");
+    let refused = run();
+    assert!(!refused.status.success(), "{}", text(&refused));
+}
