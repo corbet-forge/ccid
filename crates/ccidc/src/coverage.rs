@@ -154,16 +154,54 @@ pub struct Config {
 
 /// `[coverage.wasm]`: the second execution of `ccid coverage run`.
 ///
-/// `command` runs in the repository root after the native gates passed, with the private
+/// Either `command` or `runs`. `command` runs in the repository root after the native gates passed, with the private
 /// directory `CCID_COVERAGE_OUT` it must fill with `coverage.json`, `coverage.lcov` and
 /// `coverage.txt` of the wasm execution (the same three reports as the native one). The same
 /// `gates` read them with target `wasm`, so an exclusion with `targets = ["wasm"]` applies here and
 /// one with `["native"]` does not. A line that only the wasm tests reach is judged by this
 /// execution instead of counting as uncovered natively.
-#[derive(Debug, Deserialize, Clone)]
+///
+/// With `runs`, the commands only run the instrumented tests; ccid writes the three reports over
+/// all of them (`coverage/wasm_runs.rs`).
+#[derive(Debug, Deserialize, Clone, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Wasm {
-    pub command: Vec<String>,
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
+    #[serde(default)]
+    pub runs: Option<Vec<Vec<String>>>,
+    /// A further `--ignore-filename-regex` of the reports of `runs`, beside the test code.
+    #[serde(default)]
+    pub ignore: Option<String>,
+}
+
+impl Wasm {
+    fn validate(&self) -> std::result::Result<(), String> {
+        let commands: &[Vec<String>] = match (&self.command, &self.runs) {
+            (Some(_), Some(_)) => {
+                return Err("[coverage.wasm] takes command or runs, not both".to_owned())
+            }
+            (Some(command), None) => std::slice::from_ref(command),
+            (None, Some(runs)) if !runs.is_empty() => runs,
+            _ => return Err("[coverage.wasm] needs command or runs".to_owned()),
+        };
+        if commands.iter().any(|command| {
+            command.first().is_none_or(String::is_empty)
+                || command.iter().any(|arg| arg.contains('\0'))
+        }) {
+            return Err("[coverage.wasm] every command needs a nonempty executable".to_owned());
+        }
+        if let Some(pattern) = &self.ignore {
+            if self.runs.is_none() {
+                return Err(
+                    "[coverage.wasm] ignore needs runs: a command writes its reports itself"
+                        .to_owned(),
+                );
+            }
+            validate_ignore_pattern(pattern).map_err(|error| format!("[coverage.wasm] {error}"))?;
+        }
+        Ok(())
+    }
 }
 
 /// Default `[coverage] llvm_cov`.
@@ -293,11 +331,7 @@ impl Config {
             }
         }
         if let Some(wasm) = &self.wasm {
-            if wasm.command.first().is_none_or(String::is_empty)
-                || wasm.command.iter().any(|arg| arg.contains('\0'))
-            {
-                return Err("[coverage.wasm] command needs a nonempty executable".to_owned());
-            }
+            wasm.validate()?;
         }
         let gates = self.gate_order()?;
         if self.require_sources.is_some()
@@ -1692,6 +1726,8 @@ pub fn gate(
 
 pub(crate) mod diff;
 pub(crate) mod floor_paths;
+#[cfg(unix)]
+mod wasm_runs;
 
 pub use diff::diff as diff_gate;
 use floor_paths::floor_lower_plan;
@@ -3034,8 +3070,8 @@ fn unmeasured_in_both(
     Ok(())
 }
 
-/// The wasm execution: run the repository's command into a private report directory and gate
-/// its reports with target `wasm`. The directory is removed in every case.
+/// The wasm execution: run the repository's command or runs, with reports into a private directory,
+/// and gate them with target `wasm`. The directory is removed in every case.
 fn wasm_stage(
     root: &Path,
     wasm: &Wasm,
@@ -3048,28 +3084,43 @@ fn wasm_stage(
         .prefix("ccid-coverage-wasm-")
         .tempdir_in(parent)?;
     let mut environment = child.clone();
-    environment.insert(
-        "CCID_COVERAGE_OUT".into(),
-        out.path().as_os_str().to_owned(),
-    );
+    #[cfg(unix)]
+    ccidb::toolchain::wasm::defaults(&mut environment);
     // The wasm tests build their own target tree: never the native one.
     environment.remove(OsStr::new("CARGO_TARGET_DIR"));
     // The browser runner is ccid's own, unless the repository chose another.
     let runner = OsStr::new("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER");
-    if !environment.contains_key(runner) {
+    let own_runner = environment.contains_key(runner);
+    if !own_runner {
         if let Ok(exe) = std::env::current_exe() {
             let mut value = exe.into_os_string();
             value.push(" coverage wasm-runner");
             environment.insert(runner.to_owned(), value);
         }
     }
-    eprintln!(
-        "ccid coverage run: wasm execution {} into {}",
-        wasm.command.join(" "),
-        out.path().display()
-    );
-    let argv: Vec<OsString> = wasm.command.iter().map(OsString::from).collect();
-    let outcome = match execute(&argv, &environment, root) {
+    let reported = match (&wasm.command, &wasm.runs) {
+        (Some(command), _) => {
+            environment.insert(
+                "CCID_COVERAGE_OUT".into(),
+                out.path().as_os_str().to_owned(),
+            );
+            eprintln!(
+                "ccid coverage run: wasm execution {} into {}",
+                command.join(" "),
+                out.path().display()
+            );
+            let argv: Vec<OsString> = command.iter().map(OsString::from).collect();
+            execute(&argv, &environment, root)
+        }
+        #[cfg(unix)]
+        (None, Some(runs)) => {
+            wasm_runs::prepare(root, own_runner, &mut environment).and_then(|()| {
+                wasm_runs::run(root, wasm, runs, config, environment, out.path(), parent)
+            })
+        }
+        _ => Err(failure("[coverage.wasm] needs command or runs")),
+    };
+    let outcome = match reported {
         Ok(true) => Ok(run_gates(
             root,
             out.path(),

@@ -7,6 +7,7 @@ description = "ccid c: policy checks"
 publish = false
 
 [dependencies]
+ccidb = { path = "../ccidb" }
 ccidl = { path = "../ccidl" }
 clap = { version = "4.5", features = ["derive", "env"] }
 fantoccini = { version = "0.22.1", default-features = false }

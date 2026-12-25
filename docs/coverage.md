@@ -104,6 +104,48 @@ judged by its own reports. A line that only the wasm tests reach therefore no lo
 from the native run, and the repository needs no separate wasm gate. The native execution must pass first;
 a failing command or gate is exit 1. `[coverage.wasm]` needs `--target native` (the default).
 
+### Several runs: `runs`
+
+```toml
+[coverage.wasm]
+runs = [
+  ["cargo", "llvm-cov", "test", "--no-report", "--coverage-target-only", "--locked", "--branch",
+   "--target", "wasm32-unknown-unknown", "-p", "store"],
+  ["bash", ".ci/pages.sh", "--coverage"],
+]
+ignore = "/native-only/"   # optional
+```
+
+`command` and `runs` exclude each other; `command` writes its own reports, `runs` leaves them to ccid. Each
+run gets the environment below, one private `CARGO_LLVM_COV_TARGET_DIR` (removed afterwards) and the
+runner; the first failing run ends the check. Then ccid writes one report over all runs
+(`cargo llvm-cov report --locked --branch --target wasm32-unknown-unknown`, with the `text` arguments on the
+text report), leaving out `/tests/`, `/tests.rs` and `ignore`.
+
+Each run and each of these reports has a process group of its own: a signal ends the whole group
+(`SIGTERM`, ten seconds, `SIGKILL`) at once, not after the current tool, and the private target directory
+is removed.
+
+A gate must not pass on less data than was asked for, so after each run ccid demands:
+
+- a new profile of a wasm program (a 32-bit LLVM raw profile; one of a build script does not count);
+- every profile of the earlier runs still unchanged: give each `cargo llvm-cov test` `--no-report`,
+  without which it removes them.
+
+One run that drives several test programs is judged as a whole.
+
+| Variable of `runs` | Default (a value the caller has set wins) |
+|---|---|
+| `PATH` | the test runner of the `wasm-bindgen` version in `Cargo.lock`: the one of `PATH` when it has that version, else fetched and put first. With a runner of the caller's own, nothing is fetched and the lock needs no `wasm-bindgen` |
+| `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS` | `-Zno-profiler-runtime -Clink-args=--no-gc-sections --cfg=owned_browser_coverage` |
+| `WASM_BINDGEN_TEST_ONLY_WEB`, `WASM_BINDGEN_SPLIT_LINKED_MODULES` | `1` |
+| `WASM_BINDGEN_TEST_TIMEOUT` | `300` |
+
+For `command` and `runs` alike: `CC_wasm32_unknown_unknown=clang`, `CARGO_INCREMENTAL=0` and `CHROME_BIN`
+(`chromium` of `PATH`). A variable for one run only goes in front of it (`["env", "NAME=value", ...]`).
+
+### The runner
+
 The command's environment carries `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=<ccid> coverage wasm-runner`
 unless the repository already sets it. The stock headless `wasm-bindgen-test-runner` closes the browser
 when the test summary appears, before the page uploads its profile, so no profraw is written (verified

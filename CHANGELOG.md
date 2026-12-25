@@ -8,6 +8,7 @@
 - New subcommand `ccid fixture-run NAME... -- COMMAND` (unix): one command with declared fixtures started around it and stopped after it, without a check; it exits with the command's status (`128 + signal` when interrupted), keeps standard output to the command and caches nothing. See `docs/fixtures.md`.
 - A fixture's `setup` now sees the variables the fixtures started before it exported. A `teardown` now also runs after an interrupt and after the check's time limit (before, it was refused then and the fixture stayed up); after either it has 60 seconds, and a second signal ends it at once.
 - New subcommand `ccid toolchain wasm-test [--in node|browser|both] [--timeout S] -- <cargo test arguments>` (unix): the tests for `wasm32-unknown-unknown` with the test runner of `Cargo.lock`, in Node.js, headless Chrome or both; a missing tool or a run without a passed test fails. See `docs/wasm-test.md`.
+- `[coverage.wasm]` takes `runs`, a list of commands, instead of `command`: ccid prepares the environment, runs each, demands a wasm profile of every one and gates one report over all; `ignore` leaves further files out. Every wasm execution now defaults to `CC_wasm32_unknown_unknown=clang`, `CARGO_INCREMENTAL=0` and `CHROME_BIN`. See `docs/coverage.md`.
 
 ## 0.1.4 — 2026-12-25
 

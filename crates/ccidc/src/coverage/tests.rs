@@ -4745,7 +4745,8 @@ fn a_failed_wasm_stage_hands_back_no_floor_plan() {
         child.insert("PATH".into(), path);
     }
     let wasm = crate::coverage::Wasm {
-        command: vec!["sh".to_owned(), "-c".to_owned(), "exit 1".to_owned()],
+        command: Some(vec!["sh".to_owned(), "-c".to_owned(), "exit 1".to_owned()]),
+        ..Default::default()
     };
     let parent = case.root.parent().expect("parent").to_path_buf();
     let (code, plan, _measured) =

@@ -162,6 +162,7 @@ dependencies = [
 name = "ccidc"
 version = "0.1.4"
 dependencies = [
+ "ccidb",
  "ccidl",
  "clap",
  "fantoccini",

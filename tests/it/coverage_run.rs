@@ -85,9 +85,10 @@ case " $* " in
   *" --text "*) kind=txt ;;
   *) exit 65 ;;
 esac
-[ -d "$CARGO_TARGET_DIR" ] || exit 66
-echo "$CARGO_TARGET_DIR" > {s}/target
-touch "$CARGO_TARGET_DIR/built"
+folder=${{CARGO_TARGET_DIR:-${{CARGO_LLVM_COV_TARGET_DIR:-}}}}
+[ -d "$folder" ] || exit 66
+echo "$folder" > {s}/target
+touch "$folder/built"
 [ -e {s}/fail_$kind ] && exit 7
 cp {s}/coverage.$kind "$out"
 "#
@@ -663,4 +664,330 @@ fn run_stops_when_the_wasm_command_fails() {
     let fixture = Fixture::new(&wasm_manifest("exit 7"));
     let output = fixture.run();
     assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+}
+
+/// A run of `[coverage.wasm] runs` that writes the profile of a wasm test program, as the browser runner does.
+const PROFILE: &str = r#"printf '\201Rforpl\377data' > "$CARGO_LLVM_COV_TARGET_DIR/$1.profraw""#;
+
+/// The fixture of a run with `runs`: a lock, an already fetched test runner and a browser.
+fn runs_fixture(runs: &[(&str, &str)], more: &str) -> Fixture {
+    let runs: Vec<String> = runs
+        .iter()
+        .map(|(script, name)| format!("[\"sh\", \"-c\", {script:?}, \"sh\", {name:?}]"))
+        .collect();
+    let fixture = Fixture::new(&format!(
+        "schema = 1\nproject = \"p\"\n[coverage.wasm]\nruns = [{}]\n{more}",
+        runs.join(", ")
+    ));
+    fs::write(
+        fixture.repo().join("Cargo.lock"),
+        "[[package]]\nname = \"wasm-bindgen\"\nversion = \"0.2.105\"\n",
+    )
+    .unwrap();
+    let runner = fixture.root.join("tmp/ccid-wasm-bindgen/0.2.105");
+    fs::create_dir_all(&runner).unwrap();
+    write_stub(
+        &runner.join("wasm-bindgen-test-runner"),
+        "#!/bin/sh\necho 'wasm-bindgen-test-runner 0.2.105'\n",
+    );
+    write_stub(&fixture.root.join("bin/chromium"), "#!/bin/sh\n");
+    fixture
+}
+
+fn runs_output(fixture: &Fixture, environment: &[(&str, &str)]) -> Output {
+    fixture
+        .command(&["coverage", "run"])
+        .env("STATE", fixture.state_dir())
+        .envs(environment.iter().copied())
+        .output()
+        .unwrap()
+}
+
+/// The `cargo llvm-cov report` calls of the wasm execution.
+fn wasm_reports(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .argv()
+        .into_iter()
+        .filter(|line| line.contains("wasm32-unknown-unknown"))
+        .collect()
+}
+
+const SEEN: &str = r#"{ echo "browser=$WASM_BINDGEN_TEST_ONLY_WEB split=$WASM_BINDGEN_SPLIT_LINKED_MODULES timeout=$WASM_BINDGEN_TEST_TIMEOUT"; echo "cc=$CC_wasm32_unknown_unknown incremental=$CARGO_INCREMENTAL chrome=$CHROME_BIN"; echo "flags=$CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS"; echo "runner=$CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER"; echo "path=$PATH"; } > "$STATE/seen-$1""#;
+
+#[test]
+fn run_runs_each_wasm_command_prepared_and_reports_once_over_all() {
+    if std::env::consts::ARCH != "x86_64" {
+        return;
+    }
+    let script = format!("{SEEN}; {PROFILE}");
+    let fixture = runs_fixture(&[(&script, "one"), (&script, "two")], "");
+    let output = runs_output(&fixture, &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let chrome = fixture.root.join("bin/chromium");
+    for name in ["one", "two"] {
+        let seen = fs::read_to_string(fixture.state_dir().join(format!("seen-{name}"))).unwrap();
+        for expected in [
+            "browser=1 split=1 timeout=300".to_owned(),
+            format!("cc=clang incremental=0 chrome={}", chrome.display()),
+            "flags=-Zno-profiler-runtime -Clink-args=--no-gc-sections --cfg=owned_browser_coverage"
+                .to_owned(),
+            format!(
+                "path={}",
+                fixture.root.join("tmp/ccid-wasm-bindgen/0.2.105").display()
+            ),
+        ] {
+            assert!(seen.contains(&expected), "{expected}: {seen}");
+        }
+        assert!(seen.contains(" coverage wasm-runner\n"), "{seen}");
+    }
+    let reports = wasm_reports(&fixture);
+    assert_eq!(reports.len(), 3, "{reports:?}");
+    for (report, kind) in reports.iter().zip(["--json", "--lcov", "--text"]) {
+        assert!(
+            report.starts_with("llvm-cov report --locked --branch --target wasm32-unknown-unknown --ignore-filename-regex /tests/|/tests\\.rs$ ")
+                && report.contains(kind),
+            "{report}"
+        );
+    }
+    assert!(!fixture.target().exists(), "the private target is removed");
+}
+
+#[test]
+fn run_takes_the_callers_values_and_a_further_pattern() {
+    if std::env::consts::ARCH != "x86_64" {
+        return;
+    }
+    let script = format!("{SEEN}; {PROFILE}");
+    let fixture = runs_fixture(&[(&script, "one")], "ignore = \"/other/\"\n");
+    let output = runs_output(
+        &fixture,
+        &[
+            ("CC_wasm32_unknown_unknown", "own-cc"),
+            ("CARGO_INCREMENTAL", "1"),
+            ("CHROME_BIN", "/own/chrome"),
+            ("WASM_BINDGEN_TEST_TIMEOUT", "600"),
+            ("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS", "--cfg=own"),
+            ("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER", "own-runner"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let seen = fs::read_to_string(fixture.state_dir().join("seen-one")).unwrap();
+    for expected in [
+        "timeout=600",
+        "cc=own-cc incremental=1 chrome=/own/chrome",
+        "flags=--cfg=own\n",
+        "runner=own-runner\n",
+    ] {
+        assert!(seen.contains(expected), "{expected}: {seen}");
+    }
+    assert!(wasm_reports(&fixture)[0].contains("/tests/|/tests\\.rs$|/other/"));
+}
+
+#[test]
+fn run_stops_at_a_failing_wasm_run() {
+    if std::env::consts::ARCH != "x86_64" {
+        return;
+    }
+    let fixture = runs_fixture(
+        &[
+            (PROFILE, "one"),
+            ("exit 7", "two"),
+            ("touch \"$STATE/third\"", "three"),
+        ],
+        "",
+    );
+    let output = runs_output(&fixture, &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(!fixture.state_dir().join("third").exists());
+    assert!(wasm_reports(&fixture).is_empty(), "no report");
+}
+
+#[test]
+fn run_refuses_a_wasm_run_without_a_wasm_profile_of_its_own() {
+    if std::env::consts::ARCH != "x86_64" {
+        return;
+    }
+    // Nothing at all; a profile of the build host (a build script's); an empty file.
+    for second in [
+        "true",
+        r#"printf '\201rforpl\377data' > "$CARGO_LLVM_COV_TARGET_DIR/host.profraw""#,
+        r#": > "$CARGO_LLVM_COV_TARGET_DIR/empty.profraw""#,
+    ] {
+        let fixture = runs_fixture(&[(PROFILE, "one"), (second, "two")], "");
+        let output = runs_output(&fixture, &[]);
+        assert_eq!(output.status.code(), Some(1), "{second}: {}", text(&output));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("wasm run 2 wrote no wasm profile"),
+            "{second}: {}",
+            text(&output)
+        );
+        assert!(wasm_reports(&fixture).is_empty());
+    }
+}
+
+#[test]
+fn run_refuses_a_wasm_run_that_removes_the_data_of_an_earlier_one() {
+    if std::env::consts::ARCH != "x86_64" {
+        return;
+    }
+    let cleaning = format!("rm \"$CARGO_LLVM_COV_TARGET_DIR\"/*.profraw; {PROFILE}");
+    let fixture = runs_fixture(&[(PROFILE, "one"), (&cleaning, "two")], "");
+    let output = runs_output(&fixture, &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("wasm run 2 removed or replaced") && stderr.contains("--no-report"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn run_gates_the_report_over_all_wasm_runs() {
+    if std::env::consts::ARCH != "x86_64" {
+        return;
+    }
+    // The native reports are complete, the wasm ones leave line 2 open.
+    let short = r#"cp "$STATE"/short/coverage.* "$STATE"/"#;
+    let fixture = runs_fixture(&[(&format!("{short}; {PROFILE}"), "one")], "");
+    fixture.reports(0);
+    fs::create_dir_all(fixture.state_dir().join("short")).unwrap();
+    for name in ["coverage.json", "coverage.lcov", "coverage.txt"] {
+        fs::copy(
+            fixture.state_dir().join(name),
+            fixture.state_dir().join("short").join(name),
+        )
+        .unwrap();
+    }
+    fixture.reports(1);
+    let output = runs_output(&fixture, &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Uncovered source lines"),
+        "{}",
+        text(&output)
+    );
+}
+
+#[test]
+fn run_refuses_a_report_over_all_runs_that_names_no_file() {
+    if std::env::consts::ARCH != "x86_64" {
+        return;
+    }
+    let empty = r#"echo '{"type":"llvm.coverage.json.export","data":[{"files":[],"functions":[]}]}' > "$STATE"/coverage.json"#;
+    let fixture = runs_fixture(&[(&format!("{empty}; {PROFILE}"), "one")], "");
+    let output = runs_output(&fixture, &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("names no file"),
+        "{}",
+        text(&output)
+    );
+}
+
+#[test]
+fn run_refuses_a_wasm_table_that_is_not_one_of_the_two_forms() {
+    for (table, message) in [
+        ("command = [\"true\"]\nruns = [[\"true\"]]", "not both"),
+        ("", "command or runs"),
+        ("runs = []", "command or runs"),
+        ("runs = [[]]", "nonempty executable"),
+        ("command = [\"true\"]\nignore = \"x\"", "ignore needs runs"),
+        ("runs = [[\"true\"]]\nignore = \"(\"", "invalid"),
+    ] {
+        let fixture = Fixture::new(&format!(
+            "schema = 1\nproject = \"p\"\n[coverage.wasm]\n{table}\n"
+        ));
+        let output = fixture.run();
+        assert_eq!(output.status.code(), Some(2), "{table}: {}", text(&output));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{table}: {}",
+            text(&output)
+        );
+        assert!(fixture.argv().is_empty(), "{table}");
+    }
+}
+
+#[test]
+fn run_with_the_callers_wasm_runner_asks_for_no_runner_of_the_lock() {
+    let fixture = runs_fixture(&[(PROFILE, "one")], "");
+    fs::write(fixture.repo().join("Cargo.lock"), "").unwrap();
+    fs::remove_dir_all(fixture.root.join("tmp/ccid-wasm-bindgen")).unwrap();
+    let output = runs_output(
+        &fixture,
+        &[("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER", "own-runner")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert!(!fixture.root.join("tmp/ccid-wasm-bindgen").exists());
+}
+
+#[test]
+fn run_uses_the_wasm_runner_of_the_locks_version_on_path() {
+    let fixture = runs_fixture(&[(PROFILE, "one")], "");
+    let fetched = fixture.root.join("tmp/ccid-wasm-bindgen");
+    fs::rename(
+        fetched.join("0.2.105/wasm-bindgen-test-runner"),
+        fixture.root.join("bin/wasm-bindgen-test-runner"),
+    )
+    .unwrap();
+    fs::remove_dir_all(&fetched).unwrap();
+    let output = runs_output(&fixture, &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert!(!fetched.exists(), "nothing is fetched");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn run_ends_a_wasm_run_with_everything_it_started_on_a_signal() {
+    if std::env::consts::ARCH != "x86_64" {
+        return;
+    }
+    // A grandchild that ignores SIGTERM, under a run that does not.
+    let fixture = runs_fixture(
+        &[(
+            "sh -c 'trap \"\" TERM; exec sleep 50' & echo $! > \"$STATE\"/grandchild; echo \"$CARGO_LLVM_COV_TARGET_DIR\" > \"$STATE\"/target; touch \"$STATE\"/ready; wait",
+            "one",
+        )],
+        "",
+    );
+    let mut child = fixture
+        .command(&["coverage", "run"])
+        .env("STATE", fixture.state_dir())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
+    while !fixture.state_dir().join("ready").exists() {
+        assert!(child.try_wait().unwrap().is_none(), "ccid ended early");
+        assert!(std::time::Instant::now() < deadline);
+        pause();
+    }
+    assert!(std::process::Command::new("sh")
+        .args(["-c", "kill -TERM \"$1\"", "sh"])
+        .arg(child.id().to_string())
+        .status()
+        .unwrap()
+        .success());
+    let ended = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(std::time::Instant::now() < ended, "ccid did not end");
+        pause();
+    };
+    assert!(!status.success());
+    let grandchild = fs::read_to_string(fixture.state_dir().join("grandchild")).unwrap();
+    let state = fs::read_to_string(format!("/proc/{}/status", grandchild.trim()));
+    assert!(
+        state.map_or(true, |state| state.contains("State:\tZ")),
+        "the grandchild still runs"
+    );
+    let target = fs::read_to_string(fixture.state_dir().join("target")).unwrap();
+    assert!(
+        !Path::new(target.trim()).exists(),
+        "the private target stays"
+    );
 }
