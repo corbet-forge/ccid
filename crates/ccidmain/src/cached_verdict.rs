@@ -489,8 +489,8 @@ impl ProvingCopy {
 impl Prepared {
     /// Build the proving copy: every committed file is present, so the copy has the tree's shape
     /// (a probe for a file that exists finds it, a probe for one that does not still fails), but
-    /// only the read-set, `.ci/**`, the locks and manifests, and git's own plumbing keep their
-    /// content. Every other file holds [`crate::narrowing::PLACEHOLDER`] and the original mode.
+    /// only the read-set, `.ci/**`, the locks and manifests, git's own plumbing and empty files keep
+    /// their content. Every other file holds [`crate::narrowing::PLACEHOLDER`] and the original mode.
     pub(crate) fn proving_copy(&self) -> Result<ProvingCopy> {
         use std::os::unix::fs::symlink;
         let Some(selected) = &self.narrowed else {
@@ -527,7 +527,11 @@ impl Prepared {
             })?;
             if meta.file_type().is_symlink() {
                 symlink(fs::read_link(&source)?, &destination)?;
-            } else if chosen.contains(&index) || crate::narrowing::is_plumbing(&entry.path) {
+            } else if chosen.contains(&index)
+                || crate::narrowing::is_plumbing(&entry.path)
+                // The key says which files are empty, and nothing more is to be known of one.
+                || meta.len() == 0
+            {
                 ccidl::copy::copy_file(&source, &destination)?;
                 files += 1;
             } else {

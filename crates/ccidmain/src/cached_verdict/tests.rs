@@ -2883,6 +2883,24 @@ fn a_moved_submodule_and_an_emptied_file_are_other_keys() {
     assert!(!ask(), "back to a file that is not empty");
 }
 
+/// Whether a file is empty shows without opening it, by its size or by the id in the index. The key binds it
+/// outside the read-set too, so an empty file is empty in the copy.
+#[cfg(unix)]
+#[test]
+fn an_empty_file_is_empty_in_the_proving_copy() {
+    let fixture = narrow_fixture("empty");
+    let root = fixture.path();
+    let env = environment();
+    fs::write(root.join("docs/empty.md"), "").unwrap();
+    commit_all(root, "an empty file");
+    let copy = prepared_for(root, &env, &measured(root, &env))
+        .proving_copy()
+        .unwrap();
+    let shown = |root: &Path| git_text(root, &["ls-files", "--stage", "docs/empty.md"]);
+    assert_eq!(shown(copy.path()), shown(root));
+    assert!(!copy.left_out.contains(&"docs/empty.md".to_owned()));
+}
+
 /// The copy holds no file of a submodule. Where the checkout does, a run in the copy proves nothing.
 #[cfg(unix)]
 #[test]

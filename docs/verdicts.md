@@ -104,8 +104,8 @@ on that run, that the read-set suffices:
    size): a repository of its own in which every committed file is present, so a probe for a file
    that exists finds it and a probe for one that does not still fails, but only the read-set,
    `.ci/**`, the locks and manifests, and git's own plumbing (`.gitignore`, `.gitattributes`,
-   `.gitmodules`) keep their content. Every other file holds placeholder bytes (not valid UTF-8,
-   never empty) and its original mode, so a check that reads one fails instead of passing on
+   `.gitmodules`) keep their content, and an empty file stays empty (the key says which files are). Every
+   other file holds placeholder bytes (not valid UTF-8, never empty) and its original mode, so a check that reads one fails instead of passing on
    content it did not have. The run is forced past the moon result cache: a replayed result
    executes nothing and would prove nothing on this run.
    The run gets the variables a cached run gets and no others, as the traced run does.
