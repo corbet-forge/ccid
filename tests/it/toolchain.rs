@@ -639,3 +639,418 @@ mod wasm {
         assert!(String::from_utf8_lossy(&out.stderr).contains("several"));
     }
 }
+
+/// `ccid toolchain wasm-test` against stub tools on a `PATH` that holds nothing else.
+mod wasm_test {
+    use crate::Command;
+    use std::{
+        fs,
+        path::PathBuf,
+        process::Output,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const VERSION: &str = "0.2.105";
+    const PASSED: &str = "echo 'test result: ok. 2 passed; 0 failed; 0 ignored'";
+
+    struct Project {
+        temp: tempfile::TempDir,
+    }
+
+    impl Project {
+        /// Tools, a lock and an already fetched test runner; `cargo` runs `body` after logging.
+        fn new(body: &str) -> Project {
+            let temp = tempfile::tempdir().unwrap();
+            let project = Project { temp };
+            let root = project.root();
+            fs::write(
+                root.join("Cargo.lock"),
+                format!("[[package]]\nname = \"wasm-bindgen\"\nversion = \"{VERSION}\"\n"),
+            )
+            .unwrap();
+            for tool in ["node", "chromium", "chromedriver"] {
+                crate::write_program(&root.join("bin").join(tool), "#!/bin/sh\n");
+            }
+            crate::write_program(
+                &project.runner().join("wasm-bindgen-test-runner"),
+                format!("#!/bin/sh\necho 'wasm-bindgen-test-runner {VERSION}'\n"),
+            );
+            crate::write_program(
+                &root.join("bin/cargo"),
+                format!(
+                    r#"#!/bin/sh
+if [ -n "${{WASM_BINDGEN_TEST_WEBDRIVER_JSON:-}}" ]; then read -r capabilities < "$WASM_BINDGEN_TEST_WEBDRIVER_JSON"; fi
+{{
+echo "args=$*"
+echo "runner=${{CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER:-}}"
+echo "browser=${{WASM_BINDGEN_USE_BROWSER:-}}"
+echo "timeout=${{WASM_BINDGEN_TEST_TIMEOUT:-}}"
+echo "cc=${{CC_wasm32_unknown_unknown:-}}"
+echo "incremental=${{CARGO_INCREMENTAL:-}}"
+echo "chrome=${{CHROME_BIN:-}}"
+echo "driver=${{CHROMEDRIVER:-}}"
+echo "capabilities=${{capabilities:-}}"
+echo "capabilities_file=${{WASM_BINDGEN_TEST_WEBDRIVER_JSON:-}}"
+echo "path=$PATH"
+}} >> log
+{body}
+"#
+                ),
+            );
+            project
+        }
+
+        fn root(&self) -> PathBuf {
+            self.temp.path().to_owned()
+        }
+
+        fn runner(&self) -> PathBuf {
+            self.root().join("tmp/ccid-wasm-bindgen").join(VERSION)
+        }
+
+        fn run(&self, args: &[&str], environment: &[(&str, &str)]) -> Output {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+            command
+                .env_clear()
+                .env("PATH", self.root().join("bin"))
+                .env("TMPDIR", self.root().join("tmp"))
+                .envs(environment.iter().copied())
+                .current_dir(self.root())
+                .stdin(Stdio::null())
+                .args(["toolchain", "wasm-test"])
+                .args(args);
+            command.output().unwrap()
+        }
+
+        /// The values `cargo` logged under `name`, one per run.
+        fn seen(&self, name: &str) -> Vec<String> {
+            fs::read_to_string(self.root().join("log"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.strip_prefix(&format!("{name}=")))
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    fn stderr(output: &Output) -> String {
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
+    fn x86_64() -> bool {
+        std::env::consts::ARCH == "x86_64"
+    }
+
+    #[test]
+    fn node_is_the_default_and_the_environment_is_prepared() {
+        if !x86_64() {
+            return;
+        }
+        let project = Project::new(PASSED);
+        let bin = project.root().join("bin");
+        let output = project.run(&["--", "-p", "one", "--test", "it"], &[]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("2 passed"));
+        assert_eq!(
+            project.seen("args"),
+            ["test --locked --target wasm32-unknown-unknown -p one --test it"]
+        );
+        for (name, value) in [
+            ("runner", "wasm-bindgen-test-runner".to_owned()),
+            ("browser", String::new()),
+            ("timeout", "300".to_owned()),
+            ("cc", "clang".to_owned()),
+            ("incremental", "0".to_owned()),
+            ("chrome", bin.join("chromium").display().to_string()),
+            ("driver", bin.join("chromedriver").display().to_string()),
+        ] {
+            assert_eq!(project.seen(name), [value], "{name}");
+        }
+        let capabilities: serde_json::Value =
+            serde_json::from_str(&project.seen("capabilities")[0]).unwrap();
+        let chrome = &capabilities["goog:chromeOptions"];
+        assert_eq!(chrome["binary"], bin.join("chromium").to_str().unwrap());
+        assert_eq!(chrome["args"][0], "--no-sandbox");
+        assert!(project.seen("path")[0].starts_with(project.runner().to_str().unwrap()));
+    }
+
+    #[test]
+    fn browser_and_both_choose_where_and_a_failure_ends_the_run() {
+        if !x86_64() {
+            return;
+        }
+        let project = Project::new(PASSED);
+        let output = project.run(&["--in", "browser"], &[]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(project.seen("browser"), ["1"]);
+
+        let project = Project::new(PASSED);
+        let output = project.run(&["--in", "both"], &[("WASM_BINDGEN_USE_BROWSER", "1")]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(project.seen("browser"), ["", "1"]);
+
+        let project = Project::new("echo 'test result: FAILED. 1 passed; 1 failed'; exit 101");
+        let output = project.run(&["--in", "both"], &[]);
+        assert_eq!(output.status.code(), Some(101), "{}", stderr(&output));
+        assert_eq!(project.seen("args").len(), 1);
+    }
+
+    #[test]
+    fn a_missing_tool_is_named_and_nothing_runs() {
+        if !x86_64() {
+            return;
+        }
+        for (place, gone, entry) in [
+            ("node", "node", "nodejs"),
+            ("browser", "chromium", "chromium"),
+            ("browser", "chromedriver", "chromedriver"),
+            ("both", "node", "nodejs"),
+            ("both", "chromium", "chromium"),
+        ] {
+            let project = Project::new(PASSED);
+            fs::remove_file(project.root().join("bin").join(gone)).unwrap();
+            let output = project.run(&["--in", place], &[]);
+            assert_eq!(output.status.code(), Some(1), "{place} {gone}");
+            let text = stderr(&output);
+            assert!(
+                text.contains(&format!("`{gone}` is not on PATH"))
+                    && text.contains(&format!("[runtime] tools (\"{entry}")),
+                "{text}"
+            );
+            assert!(project.seen("args").is_empty());
+        }
+        // Without a browser the default still runs: nothing asks for one.
+        let project = Project::new(PASSED);
+        fs::remove_file(project.root().join("bin/chromium")).unwrap();
+        fs::remove_file(project.root().join("bin/chromedriver")).unwrap();
+        let output = project.run(&[], &[]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(project.seen("capabilities"), [""]);
+    }
+
+    #[test]
+    fn a_value_the_caller_has_set_wins() {
+        if !x86_64() {
+            return;
+        }
+        let project = Project::new(PASSED);
+        // The caller's runner hosts the tests itself: Node.js is not asked for.
+        fs::remove_file(project.root().join("bin/node")).unwrap();
+        let output = project.run(
+            &[],
+            &[
+                ("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER", "own-runner"),
+                ("CC_wasm32_unknown_unknown", "own-cc"),
+                ("CARGO_INCREMENTAL", "1"),
+                ("CHROME_BIN", "/own/chrome"),
+                ("CHROMEDRIVER", "/own/driver"),
+                ("WASM_BINDGEN_TEST_TIMEOUT", "120"),
+                ("WASM_BINDGEN_TEST_WEBDRIVER_JSON", "Cargo.lock"),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        for (name, value) in [
+            ("runner", "own-runner"),
+            ("cc", "own-cc"),
+            ("incremental", "1"),
+            ("chrome", "/own/chrome"),
+            ("driver", "/own/driver"),
+            ("timeout", "120"),
+            ("capabilities", "[[package]]"),
+        ] {
+            assert_eq!(project.seen(name), [value], "{name}");
+        }
+        // The option is the more explicit of the two.
+        let project = Project::new(PASSED);
+        let output = project.run(
+            &["--timeout", "900"],
+            &[("WASM_BINDGEN_TEST_TIMEOUT", "120")],
+        );
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(project.seen("timeout"), ["900"]);
+    }
+
+    #[test]
+    fn a_run_without_a_test_is_a_failure_also_with_the_callers_runner() {
+        if !x86_64() {
+            return;
+        }
+        for body in [
+            "exit 0",
+            "echo 'no tests to run!'",
+            "echo 'test result: FAILED. 0 passed; 2 failed; 0 ignored'",
+            "echo 'test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured'",
+        ] {
+            for environment in [
+                &[][..],
+                &[("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER", "own-runner")][..],
+            ] {
+                let project = Project::new(body);
+                let output = project.run(&[], environment);
+                assert_eq!(output.status.code(), Some(1), "{body}");
+                assert!(
+                    stderr(&output).contains("no test ran"),
+                    "{}",
+                    stderr(&output)
+                );
+            }
+        }
+        // In both places, each run has to run one.
+        let project = Project::new(&format!(
+            "[ -n \"${{WASM_BINDGEN_USE_BROWSER:-}}\" ] || {PASSED}"
+        ));
+        let output = project.run(&["--in", "both"], &[]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains("no test ran in the browser"));
+        // A summary in colour and after other text counts.
+        let project =
+            Project::new("printf 'x\\ntest result: \\033[32mok\\033[0m. 1 passed; 0 failed\\n'");
+        let output = project.run(&[], &[]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    }
+
+    #[test]
+    fn the_browser_variable_cannot_be_overruled_by_the_default() {
+        if !x86_64() {
+            return;
+        }
+        let project = Project::new(PASSED);
+        let output = project.run(&[], &[("WASM_BINDGEN_USE_BROWSER", "1")]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            stderr(&output).contains("--in browser"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(project.seen("args").is_empty());
+    }
+
+    #[test]
+    fn the_callers_runner_needs_no_runner_of_the_lock() {
+        // Nothing is fetched (there is no `curl` to fetch with) and no lock is asked about the runner.
+        let project = Project::new(PASSED);
+        fs::write(project.root().join("Cargo.lock"), "").unwrap();
+        fs::remove_dir_all(project.runner()).unwrap();
+        let output = project.run(
+            &[],
+            &[("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER", "own-runner")],
+        );
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(
+            project.seen("path"),
+            [project.root().join("bin").display().to_string()]
+        );
+    }
+
+    #[test]
+    fn the_runner_of_the_locks_version_on_path_is_used() {
+        if !x86_64() {
+            return;
+        }
+        let project = Project::new(PASSED);
+        let cached = project.runner().join("wasm-bindgen-test-runner");
+        let found = project.root().join("bin/wasm-bindgen-test-runner");
+        fs::rename(&cached, &found).unwrap();
+        let output = project.run(&[], &[]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(
+            project.seen("path"),
+            [project.root().join("bin").display().to_string()]
+        );
+        // Another version is not the one of the lock: it is fetched, which fails here.
+        crate::write_program(&found, "#!/bin/sh\necho 'wasm-bindgen-test-runner 0.0.1'\n");
+        let output = project.run(&[], &[]);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(project.seen("args").len(), 1);
+    }
+
+    #[test]
+    fn cargo_is_looked_for_before_anything_is_fetched() {
+        let project = Project::new(PASSED);
+        fs::remove_file(project.root().join("bin/cargo")).unwrap();
+        fs::remove_dir_all(project.runner()).unwrap();
+        let output = project.run(&[], &[]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            stderr(&output).contains("`cargo` is not on PATH"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(!project
+            .root()
+            .join("tmp/ccid-wasm-bindgen")
+            .join(VERSION)
+            .exists());
+    }
+
+    #[test]
+    fn temporary_files_go_under_runner_temp() {
+        if !x86_64() {
+            return;
+        }
+        let project = Project::new(PASSED);
+        let own = project.root().join("runner-temp");
+        fs::create_dir(&own).unwrap();
+        let cached = project.runner().join("wasm-bindgen-test-runner");
+        fs::rename(&cached, project.root().join("bin/wasm-bindgen-test-runner")).unwrap();
+        let output = project.run(&[], &[("RUNNER_TEMP", own.to_str().unwrap())]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let file = PathBuf::from(&project.seen("capabilities_file")[0]);
+        assert_eq!(file.parent(), Some(own.as_path()));
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_signal_ends_cargo_with_everything_it_started() {
+        if !x86_64() {
+            return;
+        }
+        // A grandchild that ignores SIGTERM, as a browser that does not answer.
+        let project = Project::new(
+            "PATH=/usr/bin:/bin\nsh -c 'trap \"\" TERM; exec sleep 50' & echo $! > grandchild\ntrap 'echo \"test result: ok. 1 passed; 0 failed\"; exit 0' TERM\ntouch ready; wait",
+        );
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ccid"))
+            .env_clear()
+            .env("PATH", project.root().join("bin"))
+            .env("TMPDIR", project.root().join("tmp"))
+            .current_dir(project.root())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .args(["toolchain", "wasm-test", "--in", "both"])
+            .spawn()
+            .unwrap();
+        let ready = project.root().join("ready");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ready.exists() {
+            assert!(child.try_wait().unwrap().is_none(), "ccid ended early");
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(std::process::Command::new("sh")
+            .args(["-c", "kill -TERM \"$1\"", "sh"])
+            .arg(child.id().to_string())
+            .status()
+            .unwrap()
+            .success());
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "ccid did not end");
+            thread::sleep(Duration::from_millis(20));
+        };
+        // Interrupted, although cargo passed; and the second place is not started.
+        assert_eq!(status.code(), Some(143));
+        assert_eq!(project.seen("args").len(), 1);
+        assert!(!PathBuf::from(&project.seen("capabilities_file")[0]).exists());
+        let grandchild = fs::read_to_string(project.root().join("grandchild")).unwrap();
+        let state = fs::read_to_string(format!("/proc/{}/status", grandchild.trim()));
+        assert!(
+            state.map_or(true, |state| state.contains("State:\tZ")),
+            "the grandchild still runs"
+        );
+    }
+}

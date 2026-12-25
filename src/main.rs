@@ -908,6 +908,15 @@ fn main() -> ExitCode {
         }
         #[cfg(unix)]
         Action::Toolchain { action } => {
+            // The tests run in a process group of their own, which ccid ends on a signal.
+            if matches!(action, ccid::toolchain::Action::WasmTest { .. }) {
+                if let Err(error) =
+                    ctrlc::set_handler(|| ccid::INTERRUPTED.store(true, Ordering::SeqCst))
+                {
+                    eprintln!("ccid: cannot install cancellation handler: {error}");
+                    return ExitCode::from(2);
+                }
+            }
             return match ccid::toolchain::run(action) {
                 Ok(code) => ExitCode::from(code),
                 Err(error) => {

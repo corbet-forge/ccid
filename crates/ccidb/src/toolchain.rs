@@ -44,6 +44,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod wasm;
+mod wasm_test;
+pub use wasm_test::{wasm_test, Place};
+
 const MAX_ROUNDS: u32 = 3;
 const POLL: Duration = Duration::from_millis(100);
 const DEFAULT_TIMEOUT_SECONDS: u64 = 2700;
@@ -850,6 +854,30 @@ pub enum Action {
         #[arg(long)]
         into: Option<PathBuf>,
     },
+    /// `cargo test --locked --target wasm32-unknown-unknown` with that runner; a missing tool or a run without a test fails.
+    WasmTest {
+        /// Where the tests run.
+        #[arg(long = "in", value_enum, default_value_t)]
+        place: Place,
+        /// Seconds the runner gives a test program (default 300, or WASM_BINDGEN_TEST_TIMEOUT).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: Option<u64>,
+        /// Arguments of `cargo test`, after `--`.
+        #[arg(last = true)]
+        arguments: Vec<OsString>,
+    },
+}
+
+/// Where the temporary files of a job go.
+fn temporary_base(environment: &Environment) -> PathBuf {
+    ["RUNNER_TEMP", "TMPDIR"]
+        .iter()
+        .find_map(|name| environment.get(OsStr::new(name)).filter(|v| !v.is_empty()))
+        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
+}
+
+fn wasm_bindgen_directory(environment: &Environment) -> PathBuf {
+    temporary_base(environment).join("ccid-wasm-bindgen")
 }
 
 fn want(no_nightly: bool, targets: &[String]) -> Result<Want> {
@@ -923,14 +951,18 @@ pub fn run(action: Action) -> Result<u8> {
             &version,
             &environment,
         ))),
+        Action::WasmTest {
+            place,
+            timeout,
+            arguments,
+        } => Ok(
+            match wasm_test(Path::new("."), place, timeout, &arguments, &environment) {
+                Ok(code) => code,
+                Err(error) => report(Err(error)),
+            },
+        ),
         Action::WasmBindgen { repo, into } => {
-            let into = into.unwrap_or_else(|| {
-                let base = ["RUNNER_TEMP", "TMPDIR"]
-                    .iter()
-                    .find_map(|name| environment.get(OsStr::new(name)).filter(|v| !v.is_empty()))
-                    .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
-                base.join("ccid-wasm-bindgen")
-            });
+            let into = into.unwrap_or_else(|| wasm_bindgen_directory(&environment));
             Ok(report(wasm_bindgen(&repo, &into, &environment).map(
                 |directory| {
                     println!("{}", directory.display());
