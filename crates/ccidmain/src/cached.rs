@@ -15,7 +15,7 @@
 use crate::{
     cached_verdict::{
         self,
-        read_sets::{Marker, SetProof, Slot, State},
+        read_sets::{Marker, SetProof, SetRecord, Slot, State},
     },
     checks, event, failure, load_manifest, select_checks, value, Environment, Result, Runner,
     SOURCE_REVISION,
@@ -621,7 +621,7 @@ fn run_selection(
             )?;
             // The whole-tree runs passed: what the failed proofs found is now known to be
             // staleness, and not a red check.
-            apply_follow_ups(&proofs.follow_up, producer);
+            apply_follow_ups(&proofs.follow_up, producer, &environment);
         }
     }
     if use_verdicts {
@@ -657,7 +657,11 @@ pub(crate) enum FollowUp {
         since: String,
     },
     /// The traced read-set failed its proof as well.
-    Refuse { slot: Slot, marker: Box<Marker> },
+    Refuse {
+        slot: Slot,
+        marker: Box<Marker>,
+        candidate: Box<SetRecord>,
+    },
 }
 
 /// How one proving run ended.
@@ -792,7 +796,7 @@ pub(crate) fn prove_runnable(
                             "state": "stale",
                             "reason": format!("the measured candidate does not narrow this tree: {reason}"),
                         }));
-                        if let Err(error) = slot.drop_candidate() {
+                        if let Err(error) = slot.drop_candidate(&candidate) {
                             event(json!({
                                 "event": "verdict-store-error",
                                 "check": name,
@@ -823,7 +827,11 @@ pub(crate) fn prove_runnable(
                         }
                         Proof::Failed => {
                             proofs.remaining.push(name.clone());
-                            proofs.follow_up.push(FollowUp::Refuse { slot, marker });
+                            proofs.follow_up.push(FollowUp::Refuse {
+                                slot,
+                                marker,
+                                candidate,
+                            });
                         }
                         Proof::Unavailable => proofs.remaining.push(name.clone()),
                     },
@@ -835,7 +843,11 @@ pub(crate) fn prove_runnable(
 }
 
 /// Record what the failed proofs meant, now that the whole-tree runs passed.
-fn apply_follow_ups(follow_up: &[FollowUp], producer: &cached_verdict::Producer) {
+fn apply_follow_ups(
+    follow_up: &[FollowUp],
+    producer: &cached_verdict::Producer,
+    environment: &Environment,
+) {
     for change in follow_up {
         let (check, outcome) = match change {
             FollowUp::Stale {
@@ -843,8 +855,15 @@ fn apply_follow_ups(follow_up: &[FollowUp], producer: &cached_verdict::Producer)
                 inputs,
                 base,
                 since,
-            } => (slot.check(), slot.mark_stale(inputs, base, since, producer)),
-            FollowUp::Refuse { slot, marker } => (slot.check(), slot.refuse(marker, producer)),
+            } => (
+                slot.check(),
+                slot.mark_stale(inputs, base, since, producer, environment),
+            ),
+            FollowUp::Refuse {
+                slot,
+                marker,
+                candidate,
+            } => (slot.check(), slot.refuse(marker, candidate, producer)),
         };
         if let Err(error) = outcome {
             event(json!({
@@ -1047,9 +1066,9 @@ fn measure_whole_tree(
                 )
                 .and_then(|record| {
                     if globs.is_empty() {
-                        slot.store_whole_tree(&record)
+                        slot.store_whole_tree(&record, marker, environment)
                     } else {
-                        slot.store_candidate(&record)
+                        slot.store_candidate(&record, marker, environment)
                     }
                 });
             if let Err(error) = stored {

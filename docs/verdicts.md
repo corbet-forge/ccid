@@ -176,6 +176,10 @@ lines on the check remains the other way out (the new `inputs` digest ends the r
 `read-set-stale` and `read-set-refused` carry the `definition` digest. The files of an old
 definition stay in the store, a few hundred bytes each.
 
+Two runs may work on one slot at the same time. Each change is made under the slot's lock and only while the slot
+still holds what the run read: the marker that asked for the trace, or the candidate that was tried. A run that ends
+later than another one drops its finding (`read-set-superseded`); the verdict it stored stands on its own proof.
+
 The files are read with the verdict record's discipline: a symlink, an oversized or malformed
 file, a file that describes another check definition or whose list is not the measured one, and a
 file written by a ccid the release channel does not name are ignored, never trusted. Ignoring a

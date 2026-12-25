@@ -360,6 +360,32 @@ impl Slot {
         }
     }
 
+    /// Whether the slot's marker is still the one this run read: a run that started earlier and ends
+    /// later must not undo what another run found since. Asked with the slot's lock held.
+    fn holds(&self, marker: &Marker) -> bool {
+        self.marker().is_some_and(|now| {
+            now.stale_inputs == marker.stale_inputs
+                && now.base == marker.base
+                && now.since == marker.since
+                && now.state == marker.state
+        })
+    }
+
+    /// Whether the slot's candidate is still exactly the one this run tried. Asked with the lock held.
+    fn stands(&self, candidate: &SetRecord) -> bool {
+        matches!(self.read::<SetRecord>("candidate"), Ok(Some(now)) if now == *candidate)
+    }
+
+    /// Another run changed the slot since this one read it: its finding stands, this one is dropped.
+    fn superseded(&self, what: &str) {
+        event(json!({
+            "event": "read-set-superseded",
+            "check": self.check,
+            "definition": self.definition,
+            "dropped": what,
+        }));
+    }
+
     fn marker_record(
         &self,
         stale_inputs: &str,
@@ -385,19 +411,36 @@ impl Slot {
     }
 
     /// A proof failed and the whole-tree run passed: the read-set with `stale_inputs` is stale
-    /// since `since`. Any earlier candidate was measured for another staleness and goes.
+    /// since `since`. A candidate measured for another staleness goes. When another run has marked
+    /// this very read-set already, or a proven set has replaced it since, there is nothing to say:
+    /// what that run stored (a newer candidate, a refusal, a proven set) stays.
     pub(crate) fn mark_stale(
         &self,
         stale_inputs: &str,
         base: &str,
         since: &str,
         producer: &Producer,
+        environment: &Environment,
     ) -> Result<()> {
         let marker = self.marker_record(stale_inputs, base, since, MarkerState::Stale, producer)?;
-        self.locked(|| {
+        let marked = self.locked(|| {
+            if self
+                .marker()
+                .is_some_and(|now| now.stale_inputs == stale_inputs)
+                || self
+                    .proven(environment)
+                    .is_some_and(|set| set.base == base && set.measured.inputs != stale_inputs)
+            {
+                return Ok(false);
+            }
             self.remove("candidate")?;
-            self.publish("stale", &marker)
+            self.publish("stale", &marker)?;
+            Ok(true)
         })?;
+        if !marked {
+            self.superseded("stale");
+            return Ok(());
+        }
         event(json!({
             "event": "read-set-stale",
             "check": self.check,
@@ -409,8 +452,15 @@ impl Slot {
         Ok(())
     }
 
-    /// The measurement did not prove either: stop measuring and proving for this read-set.
-    pub(crate) fn refuse(&self, marker: &Marker, producer: &Producer) -> Result<()> {
+    /// The measurement did not prove either: stop measuring and proving for this read-set. Only
+    /// while `candidate`, the set this run tried, is still the slot's: a newer one is not judged by
+    /// the failure of an older one.
+    pub(crate) fn refuse(
+        &self,
+        marker: &Marker,
+        candidate: &SetRecord,
+        producer: &Producer,
+    ) -> Result<()> {
         let refused = self.marker_record(
             &marker.stale_inputs,
             &marker.base,
@@ -418,10 +468,18 @@ impl Slot {
             MarkerState::Refused,
             producer,
         )?;
-        self.locked(|| {
+        let done = self.locked(|| {
+            if !self.holds(marker) || !self.stands(candidate) {
+                return Ok(false);
+            }
             self.remove("candidate")?;
-            self.publish("stale", &refused)
+            self.publish("stale", &refused)?;
+            Ok(true)
         })?;
+        if !done {
+            self.superseded("refused");
+            return Ok(());
+        }
         event(json!({
             "event": "read-set-refused",
             "check": self.check,
@@ -433,10 +491,26 @@ impl Slot {
     }
 
     /// A traced whole-tree run measured the check: keep the set for the next miss to prove. The
-    /// marker stays; only a proof clears it.
+    /// marker stays; only a proof clears it. Kept only while `marker`, which asked for the trace, is
+    /// the slot's and no other run has stored its measurement first.
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn store_candidate(&self, record: &SetRecord) -> Result<()> {
-        self.locked(|| self.publish("candidate", record))?;
+    pub(crate) fn store_candidate(
+        &self,
+        record: &SetRecord,
+        marker: &Marker,
+        environment: &Environment,
+    ) -> Result<()> {
+        let stored = self.locked(|| {
+            if !self.holds(marker) || self.candidate(environment).is_some() {
+                return Ok(false);
+            }
+            self.publish("candidate", record)?;
+            Ok(true)
+        })?;
+        if !stored {
+            self.superseded("candidate");
+            return Ok(());
+        }
         event(json!({
             "event": "read-set-measure",
             "check": self.check,
@@ -450,15 +524,24 @@ impl Slot {
     }
 
     /// A proving run passed with `candidate`: it becomes the check's measured set and the marker
-    /// is cleared. The proof event is the clearing rule.
+    /// is cleared. The proof event is the clearing rule. When the slot holds another candidate by now,
+    /// that one waits for its own proof; the verdict of this run stands on the proof it carries.
     pub(crate) fn promote(&self, candidate: &SetRecord, proof: SetProof) -> Result<()> {
         let mut proven = candidate.clone();
         proven.proof = Some(proof.clone());
-        self.locked(|| {
+        let promoted = self.locked(|| {
+            if !self.stands(candidate) {
+                return Ok(false);
+            }
             self.publish("proven", &proven)?;
             self.remove("candidate")?;
-            self.remove("stale")
+            self.remove("stale")?;
+            Ok(true)
         })?;
+        if !promoted {
+            self.superseded("proven");
+            return Ok(());
+        }
         event(json!({
             "event": "read-set-proven",
             "check": self.check,
@@ -473,12 +556,25 @@ impl Slot {
     /// The traced run measured no read-set: nothing narrows it, and nothing is left to prove. The
     /// whole tree is the measured set, which ends the staleness.
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn store_whole_tree(&self, record: &SetRecord) -> Result<()> {
-        self.locked(|| {
+    pub(crate) fn store_whole_tree(
+        &self,
+        record: &SetRecord,
+        marker: &Marker,
+        environment: &Environment,
+    ) -> Result<()> {
+        let stored = self.locked(|| {
+            if !self.holds(marker) || self.candidate(environment).is_some() {
+                return Ok(false);
+            }
             self.publish("proven", record)?;
             self.remove("candidate")?;
-            self.remove("stale")
+            self.remove("stale")?;
+            Ok(true)
         })?;
+        if !stored {
+            self.superseded("whole-tree");
+            return Ok(());
+        }
         event(json!({
             "event": "read-set-measure",
             "check": self.check,
@@ -492,8 +588,13 @@ impl Slot {
     }
 
     /// Drop a candidate that can no longer be proven (the tree's layout moved on).
-    pub(crate) fn drop_candidate(&self) -> Result<()> {
-        self.locked(|| self.remove("candidate"))
+    pub(crate) fn drop_candidate(&self, candidate: &SetRecord) -> Result<()> {
+        self.locked(|| {
+            if self.stands(candidate) {
+                self.remove("candidate")?;
+            }
+            Ok(())
+        })
     }
 
     /// A measured set for this slot, as the traced run found it.

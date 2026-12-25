@@ -3057,7 +3057,7 @@ fn a_candidate_that_does_not_narrow_this_tree_is_dropped_and_measured_again() {
             &lane(),
         )
         .unwrap();
-    slot.store_candidate(&bogus).unwrap();
+    slot.store_candidate(&bogus, &marker, &run.env).unwrap();
     run.tracer("ok", &["src/lib.rs", "Cargo.toml", "docs/guide.md"]);
     touch_source(run.root(), 1);
     proof_run(run.root(), &run.env).unwrap();
@@ -3210,13 +3210,13 @@ fn a_new_staleness_drops_the_candidate_measured_for_the_old_one() {
             &lane(),
         )
         .unwrap();
-    slot.store_candidate(&candidate).unwrap();
+    slot.store_candidate(&candidate, &marker, &run.env).unwrap();
     assert!(slot.candidate(&run.env).is_some());
 
     // Another read-set is found stale (a person measured again in between): what was measured
     // for the first staleness describes nothing the new marker is about.
     let other = "1".repeat(64);
-    slot.mark_stale(&other, &marker.base, &marker.since, &lane())
+    slot.mark_stale(&other, &marker.base, &marker.since, &lane(), &run.env)
         .unwrap();
     assert!(slot.candidate(&run.env).is_none());
     assert!(matches!(
@@ -3226,6 +3226,71 @@ fn a_new_staleness_drops_the_candidate_measured_for_the_old_one() {
             ..
         }
     ));
+}
+
+/// Two runs at once: the one that started earlier ends later. What it found is about a state the
+/// other run has left behind, so it changes nothing.
+#[cfg(unix)]
+#[test]
+fn a_run_that_ends_late_undoes_nothing_another_run_stored() {
+    let run = ProofRun::new("stale-late");
+    go_stale(&run);
+    let slot = run.slot();
+    let marker = slot.marker().expect("the marker");
+    let measured = |commit: &str| {
+        slot.record(
+            vec!["src/**".into(), "docs/**".into(), ".ci/**".into()],
+            (run.narrowed().layout(false), false),
+            &marker.base,
+            commit,
+            3,
+            &lane(),
+        )
+        .unwrap()
+    };
+    let older = measured(&"1".repeat(40));
+    let newer = measured(&"2".repeat(40));
+    let mark = |since: &str| {
+        slot.mark_stale(&marker.stale_inputs, &marker.base, since, &lane(), &run.env)
+            .unwrap();
+    };
+    slot.store_candidate(&newer, &marker, &run.env).unwrap();
+
+    // The late run failed the same proof: the marker and the measurement made for it stay.
+    mark(&"3".repeat(40));
+    assert_eq!(slot.candidate(&run.env).as_ref(), Some(&newer));
+    assert_eq!(slot.marker().unwrap().since, marker.since);
+    // It traced as well, or it tried an older measurement: the newer one stays, and is not refused.
+    slot.store_candidate(&older, &marker, &run.env).unwrap();
+    slot.store_whole_tree(&older, &marker, &run.env).unwrap();
+    slot.refuse(&marker, &older, &lane()).unwrap();
+    slot.drop_candidate(&older).unwrap();
+    let proof = |commit: &str| read_sets::SetProof {
+        method: crate::narrowing::PROOF.to_owned(),
+        files: 1,
+        of: 2,
+        commit: commit.to_owned(),
+    };
+    slot.promote(&older, proof(&"3".repeat(40))).unwrap();
+    assert_eq!(slot.candidate(&run.env).as_ref(), Some(&newer));
+    assert_eq!(slot.marker().unwrap().state, read_sets::MarkerState::Stale);
+    assert!(slot.proven(&run.env).is_none());
+
+    // The newer one is proven. A run that still judged the manifest's set does not mark it again.
+    slot.promote(&newer, proof(&"4".repeat(40))).unwrap();
+    assert!(slot.proven(&run.env).is_some() && slot.marker().is_none());
+    mark(&"5".repeat(40));
+    assert!(slot.marker().is_none(), "the replaced set is not marked");
+    // The proven set itself can go stale like any other.
+    slot.mark_stale(
+        &newer.measured.inputs,
+        &marker.base,
+        &"6".repeat(40),
+        &lane(),
+        &run.env,
+    )
+    .unwrap();
+    assert!(slot.marker().is_some());
 }
 
 #[cfg(unix)]
