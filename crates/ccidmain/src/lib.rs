@@ -37,6 +37,7 @@ pub mod job_run;
 pub mod jobs;
 mod narrowing;
 mod pack;
+mod quick;
 pub mod read_set;
 pub mod release;
 pub mod render;
@@ -81,6 +82,7 @@ mod declared_tools;
 pub use checks::cargo_commands;
 use checks::{cargo_prefix, javascript_commands, nix_check, validate_check};
 pub use dependency::resolve_cargo;
+pub use quick::run_quick_checks;
 use source::safe_relative;
 pub use source::{sha256_file, verify_source};
 

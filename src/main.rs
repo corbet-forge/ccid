@@ -163,10 +163,14 @@ enum Action {
         repo: PathBuf,
         #[arg(long, default_value = ".ci/ccid.toml")]
         manifest: PathBuf,
-        #[arg(long = "check", required = true)]
+        #[arg(long = "check", required_unless_present = "quick")]
         checks: Vec<String>,
         #[arg(long)]
         plan: bool,
+        /// Run only what needs no build (formatting, advisories, first-party, content pins, portable paths) of the
+        /// selected checks, or of all declared checks in the declared order. Never a pass of a check.
+        #[arg(long, conflicts_with = "archive")]
+        quick: bool,
         #[arg(long, hide = true, conflicts_with = "plan")]
         parent_watch: bool,
     },
@@ -651,6 +655,7 @@ fn main() -> ExitCode {
             manifest,
             checks,
             plan,
+            quick,
             parent_watch,
         } => {
             // R11: a contributed project's checks run from an overlay manifest (`ccid contributed check`): the result
@@ -698,7 +703,12 @@ fn main() -> ExitCode {
                 eprintln!("ccid: parent liveness supervision requires Unix");
                 return ExitCode::from(2);
             }
-            if let Some(archive) = archive {
+            if quick {
+                match ccid::run_quick_checks(&repo, &manifest, &checks, plan) {
+                    Ok(code) => return ExitCode::from(code),
+                    Err(error) => Err(error),
+                }
+            } else if let Some(archive) = archive {
                 ccid::run_archive_checks(
                     &archive,
                     sha256.as_deref().unwrap_or(""),

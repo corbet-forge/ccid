@@ -43,6 +43,7 @@ mod native_compile_cache;
 mod pipeline;
 mod prose_cli;
 mod quality_cli;
+mod quick;
 #[cfg(unix)]
 mod release;
 #[cfg(unix)]

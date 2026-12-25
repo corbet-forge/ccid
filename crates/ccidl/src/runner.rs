@@ -199,6 +199,21 @@ pub fn terminate(pid: u32) {
     }
 }
 
+/// A command of a check ended without success. `code` is its exit status; a command ended by a signal has none.
+#[derive(Debug)]
+pub struct CommandFailed {
+    pub code: Option<i32>,
+    message: String,
+}
+
+impl std::fmt::Display for CommandFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CommandFailed {}
+
 /// Which of `SIGINT`, `SIGTERM` and `SIGHUP` arrived, for a command that ends with `128 + signal` once it was
 /// interrupted. Registered beside the caller's handler of [`INTERRUPTED`], not instead of it.
 #[cfg(unix)]
@@ -658,13 +673,16 @@ impl Runner {
             json!({"event":"command", "executable":Path::new(&argv[0]).file_name().map(|s|s.to_string_lossy()), "seconds":started.elapsed().as_secs_f64(), "exit_code":status.code()}),
         );
         if !status.success() && prefix.is_none() {
-            return Err(failure(format!(
-                "the command {} failed: {status}",
-                Path::new(&argv[0])
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-            )));
+            return Err(Box::new(CommandFailed {
+                code: status.code(),
+                message: format!(
+                    "the command {} failed: {status}",
+                    Path::new(&argv[0])
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                ),
+            }));
         }
         if let Some(reader) = reader {
             let bytes = reader.recv_timeout(Duration::from_secs(10)).map_err(|_| {

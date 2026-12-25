@@ -45,6 +45,9 @@ starting the first check, so an invalid later check cannot waste an earlier
 build. Plans validate configuration; installed tools, Nix inventories, external
 dependencies and product behavior still require runtime checks.
 
+`ccid check --quick` runs only what needs no build (formatting, advisories, first-party, content pins, portable
+paths), before anything is compiled: see [docs/quick.md](docs/quick.md).
+
 Select only checks whose inputs changed or whose results are missing. The
 dispatcher owns reuse of prior matching results; ccid reports exact source,
 manifest, commands' durations and compiler identity without re-running a suite
