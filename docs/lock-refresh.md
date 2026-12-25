@@ -34,8 +34,9 @@ ccid lock-refresh [--repo .] [--package NAME]... [--third-party]
 Without `--third-party` no third-party version moves on its own, and no `-p` names a third-party
 package except one a release event named.
 
-Every committed lock moves: the root lock and the nested ones (the committed tree's `Cargo.lock`
-files, as the float finds them). A manifest is never edited: a release outside a dependent's
+Every committed lock moves: the root lock and the nested ones, those of fuzz targets (below a
+`fuzz/` directory) included. Locks below `target/`, `node_modules/` and `vendor/` stay. The float and
+the verdict key read no fuzz lock, so a fuzz lock moves only here. A manifest is never edited: a release outside a dependent's
 version requirement needs a manifest change, which the refresh does not make.
 
 ## How
@@ -46,7 +47,7 @@ symbolic link is refused). The command prints one JSON line:
 
 ```json
 {"mode":"first-party","requested":{"Cargo.lock":["update","-p","git+…#dep@0.1.0"]},
- "changed":["Cargo.lock"],"absent_packages":[],
+ "changed":["Cargo.lock"],"absent_packages":[],"failed":{},
  "first_party":[{"lock":"Cargo.lock","name":"dep","version":"0.1.0","source":"git+…#<new>","change":"added"}, …],
  "third_party":[]}
 ```
@@ -61,4 +62,13 @@ release event named it).
   locks its verdict is keyed on.
 - Without fleet data (`CCID_FLEET_FILE`): the report classifies every moved entry.
 - A `--package` value that is not a crate name.
-- A failed `cargo update` (exit 2, its message included); nothing is written then.
+- A failed `cargo update` (exit 2, its message included); nothing is written then, because the
+  locks a build reads move together or not at all.
+
+The exception is a fuzz lock, which no build of the repository reads. One that cannot be read or
+resolved stays as it is and does not hold the others back: they are moved and written, the line
+names it under `failed` with the reason (cargo's own text), standard error says the same, and the
+command ends with exit status 2.
+
+So exit status 2 alone does not say whether anything was written. A caller reads the JSON line, commits the locks named in `changed`,
+and only then ends with the status; without a JSON line nothing was written.

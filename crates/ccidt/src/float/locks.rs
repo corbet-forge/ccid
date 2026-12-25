@@ -37,30 +37,42 @@ pub fn is_repository(root: &Path) -> bool {
 /// installed packages). The same exclusion the land's nested-lock scan uses.
 const LOCK_SKIP: &[&str] = &["fuzz", "target", "node_modules", "vendor"];
 
+/// The same for the refresh, which also moves the locks of fuzz targets: they decide no build of the repository,
+/// but their own check builds them, and nothing else moves them.
+pub(crate) const REFRESH_SKIP: &[&str] = &["target", "node_modules", "vendor"];
+
 pub fn lock_paths(root: &Path, commit: &str) -> Result<Vec<String>> {
+    lock_paths_without(root, commit, LOCK_SKIP)
+}
+
+/// [`lock_paths`] with the caller's list of directories left out.
+pub(crate) fn lock_paths_without(root: &Path, commit: &str, skip: &[&str]) -> Result<Vec<String>> {
     let mut paths = Vec::new();
     if is_repository(root) {
         let listing = git(root, &["ls-tree", "-r", "--name-only", commit])?;
         for path in listing.lines() {
             if path.rsplit('/').next() == Some("Cargo.lock")
-                && !path
-                    .split('/')
-                    .any(|component| LOCK_SKIP.contains(&component))
+                && !path.split('/').any(|component| skip.contains(&component))
             {
                 paths.push(path.to_owned());
             }
         }
     } else {
-        paths = walked_lock_paths(root)?;
+        paths = walked_lock_paths_without(root, skip)?;
     }
     Ok(paths)
 }
 
 /// The locks of an exported tree (no repository to ask), with the same exclusions.
 pub fn walked_lock_paths(root: &Path) -> Result<Vec<String>> {
+    walked_lock_paths_without(root, LOCK_SKIP)
+}
+
+/// [`walked_lock_paths`] with the caller's list of directories left out.
+pub(crate) fn walked_lock_paths_without(root: &Path, skip: &[&str]) -> Result<Vec<String>> {
     let mut paths = Vec::new();
     {
-        fn walk(root: &Path, path: &Path, out: &mut Vec<String>) -> Result<()> {
+        fn walk(root: &Path, path: &Path, skip: &[&str], out: &mut Vec<String>) -> Result<()> {
             let mut entries: Vec<PathBuf> = fs::read_dir(path)?
                 .collect::<std::io::Result<Vec<_>>>()?
                 .into_iter()
@@ -69,11 +81,11 @@ pub fn walked_lock_paths(root: &Path) -> Result<Vec<String>> {
             entries.sort();
             for entry in entries {
                 let name = entry.file_name().and_then(OsStr::to_str).unwrap_or("");
-                if (GENERATED.contains(&name) || LOCK_SKIP.contains(&name)) && entry.is_dir() {
+                if (GENERATED.contains(&name) || skip.contains(&name)) && entry.is_dir() {
                     continue;
                 }
                 if entry.is_dir() {
-                    walk(root, &entry, out)?;
+                    walk(root, &entry, skip, out)?;
                 } else if name == "Cargo.lock" {
                     let relative = entry
                         .strip_prefix(root)?
@@ -85,7 +97,7 @@ pub fn walked_lock_paths(root: &Path) -> Result<Vec<String>> {
             }
             Ok(())
         }
-        walk(root, root, &mut paths)?;
+        walk(root, root, skip, &mut paths)?;
     }
     Ok(paths)
 }

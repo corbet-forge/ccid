@@ -92,6 +92,7 @@ impl Fixture {
             r#"#!/bin/sh
 echo "$(basename "$PWD")|$*" >> {log}
 [ "$1" = update ] || exit 9
+[ -e unresolvable ] && {{ echo "error: no such dependency" >&2; exit 101; }}
 shift
 if [ $# -eq 0 ]; then sed -i 's/^version = "1.0.0"$/version = "1.0.1"/' Cargo.lock; exit 0; fi
 while [ $# -gt 0 ]; do
@@ -267,4 +268,156 @@ fn the_plan_adds_registry_versions_to_the_first_party_selection() {
         plan(&committed, &selection, &[], true).unwrap()["Cargo.lock"],
         Update::All
     );
+}
+
+/// A fuzz target with a lock of its own, committed.
+fn add_fuzz(fixture: &Fixture, lock_text: &str) {
+    let root = fixture.root();
+    fs::create_dir_all(root.join("fuzz")).unwrap();
+    fs::write(
+        root.join("fuzz/Cargo.toml"),
+        "[package]\nname = 'targets'\nversion = '0.1.0'\nedition = '2021'\n",
+    )
+    .unwrap();
+    fs::write(root.join("fuzz/Cargo.lock"), lock_text).unwrap();
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "fuzz"]);
+}
+
+#[test]
+fn the_lock_of_a_fuzz_target_moves_with_the_others() {
+    let fixture = Fixture::new();
+    add_fuzz(&fixture, &lock());
+    assert_eq!(
+        refresh(&fixture.root(), &[], false, &fixture.environment()).unwrap(),
+        0
+    );
+    assert_eq!(
+        fixture.changed_files(),
+        ["Cargo.lock", "fuzz/Cargo.lock", "tools/x/Cargo.lock"]
+    );
+}
+
+#[test]
+fn an_exported_tree_has_the_same_locks_as_its_repository() {
+    let fixture = Fixture::new();
+    add_fuzz(&fixture, &lock());
+    let root = fixture.root();
+    fs::remove_dir_all(root.join(".git")).unwrap();
+    assert_eq!(
+        float::refreshed_lock_paths(&root).unwrap(),
+        ["Cargo.lock", "fuzz/Cargo.lock", "tools/x/Cargo.lock"]
+    );
+    assert_eq!(
+        float::locks::lock_paths(&root, "HEAD").unwrap(),
+        ["Cargo.lock", "tools/x/Cargo.lock"]
+    );
+}
+
+#[test]
+fn a_fuzz_lock_that_cannot_be_resolved_does_not_hold_the_others_back() {
+    let fixture = Fixture::new();
+    add_fuzz(&fixture, &lock());
+    // The stand-in cargo fails in a directory that holds this file.
+    fs::write(fixture.root().join("fuzz/unresolvable"), "").unwrap();
+    assert_eq!(
+        refresh(&fixture.root(), &[], false, &fixture.environment()).unwrap(),
+        2
+    );
+    assert_eq!(
+        fixture.changed_files(),
+        ["Cargo.lock", "tools/x/Cargo.lock", "fuzz/unresolvable"]
+    );
+}
+
+#[test]
+fn a_fuzz_lock_that_cannot_be_read_does_not_hold_the_others_back() {
+    // Not TOML; a link to nothing; a link, which is never resolved.
+    for (link, text) in [
+        (None, "not toml ["),
+        (Some("nowhere"), ""),
+        (Some("../Cargo.lock"), ""),
+    ] {
+        let fixture = Fixture::new();
+        add_fuzz(&fixture, text);
+        if let Some(target) = link {
+            let lock = fixture.root().join("fuzz/Cargo.lock");
+            fs::remove_file(&lock).unwrap();
+            std::os::unix::fs::symlink(target, &lock).unwrap();
+            git(&fixture.root(), &["commit", "-qam", "link"]);
+        }
+        assert_eq!(
+            refresh(
+                &fixture.root(),
+                &["cgrade".to_owned()],
+                false,
+                &fixture.environment()
+            )
+            .unwrap(),
+            2,
+            "{link:?} {text}"
+        );
+        assert_eq!(
+            fixture.changed_files(),
+            ["Cargo.lock", "tools/x/Cargo.lock"]
+        );
+    }
+}
+
+#[test]
+fn any_other_lock_that_cannot_be_resolved_still_stops_the_whole_refresh() {
+    let fixture = Fixture::new();
+    add_fuzz(&fixture, &lock());
+    fs::write(fixture.root().join("tools/x/unresolvable"), "").unwrap();
+    let error = refresh(&fixture.root(), &[], false, &fixture.environment())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no such dependency"), "{error}");
+    assert_eq!(fixture.changed_files(), ["tools/x/unresolvable"]);
+}
+
+#[test]
+fn an_unreadable_lock_or_a_cargo_that_cannot_start_ends_the_refresh() {
+    let fixture = Fixture::new();
+    ccidl::testkit::write_program(
+        &fixture.temp.path().join("bin/cargo"),
+        "#!/nonexistent/sh\n",
+    );
+    let error = refresh(&fixture.root(), &[], false, &fixture.environment())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("cannot run cargo"), "{error}");
+    fs::remove_file(fixture.root().join("tools/x/Cargo.lock")).unwrap();
+    let error = refresh(&fixture.root(), &[], false, &fixture.environment())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("tools/x/Cargo.lock is unreadable"),
+        "{error}"
+    );
+    assert_eq!(fixture.changed_files(), ["tools/x/Cargo.lock"]);
+}
+
+/// The verdict key and the float read the locks that decide a build: a fuzz lock is none of them, whatever it pins.
+#[test]
+fn the_verdict_key_and_the_float_do_not_see_a_fuzz_lock() {
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    let registry = format!("version = 4\n\n{}", package("serde", "1.0.0", CRATES));
+    for path in ["Cargo.lock", "tools/x/Cargo.lock"] {
+        fs::write(root.join(path), &registry).unwrap();
+    }
+    git(&root, &["commit", "-qam", "registry only"]);
+    add_fuzz(&fixture, &lock());
+    let expected = ["Cargo.lock", "tools/x/Cargo.lock"];
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    // The verdict key: the locks of the commit, or of an exported tree.
+    assert_eq!(float::locks::lock_paths(&root, &head).unwrap(), expected);
+    assert_eq!(float::locks::walked_lock_paths(&root).unwrap(), expected);
+    // The float: only the fuzz lock tracks a branch, so nothing floats and no scratch is made.
+    assert_eq!(float::committed_lock_paths(&root).unwrap(), expected);
+    let floated = float::resolve_in(&root, &fixture.environment(), || {
+        Err(failure("nothing may float"))
+    });
+    assert!(floated.unwrap().is_none());
 }

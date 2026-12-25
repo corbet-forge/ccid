@@ -112,6 +112,48 @@ pub(crate) fn plan(
     Ok(planned)
 }
 
+/// The lock of a fuzz target: it decides no build of the repository, so it may fail without holding the others back.
+fn is_fuzz_lock(path: &str) -> bool {
+    path.split('/').any(|component| component == "fuzz")
+}
+
+/// A committed lock as it is now.
+fn read_lock(root: &Path, path: &str) -> Result<Vec<u8>> {
+    fs::read(root.join(float::relative(path)?))
+        .map_err(|error| failure(format!("Committed lock {path} is unreadable: {error}")))
+}
+
+/// Move one lock of the staged copy.
+fn update_lock(
+    stage: &Path,
+    lock: &str,
+    update: &Update,
+    cargo: &Path,
+    environment: &Environment,
+) -> Result<()> {
+    let file = stage.join(float::relative(lock)?);
+    if !fs::symlink_metadata(&file)?.is_file() {
+        return Err(failure(format!(
+            "Lock {lock} is not a regular file; refusing to resolve it"
+        )));
+    }
+    let output = Command::new(cargo)
+        .args(update.arguments())
+        .current_dir(file.parent().unwrap_or(stage))
+        .env_clear()
+        .envs(environment.iter())
+        .output()
+        .map_err(|error| failure(format!("lock-refresh cannot run cargo: {error}")))?;
+    if !output.status.success() {
+        return Err(failure(format!(
+            "lock-refresh: cargo {} failed in {lock}: {}",
+            update.arguments().join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 /// `ccid lock-refresh --repo REPO [--package NAME]… [--third-party]`: move the committed locks
 /// in place and print one JSON line describing what moved.
 pub fn run(repo: &Path, packages: &[String], third_party: bool) -> Result<u8> {
@@ -139,15 +181,37 @@ pub(crate) fn refresh(
     }
     let root = repo.canonicalize()?;
     let mut committed = BTreeMap::new();
-    for path in float::committed_lock_paths(&root)? {
-        let bytes = fs::read(root.join(float::relative(&path)?))
-            .map_err(|error| failure(format!("Committed lock {path} is unreadable: {error}")))?;
-        committed.insert(path, bytes);
+    // The fuzz locks that stay as they are, and why.
+    let mut failed: BTreeMap<String, String> = BTreeMap::new();
+    for path in float::refreshed_lock_paths(&root)? {
+        match read_lock(&root, &path) {
+            Ok(bytes) => {
+                committed.insert(path, bytes);
+            }
+            Err(error) if is_fuzz_lock(&path) => {
+                failed.insert(path, error.to_string());
+            }
+            Err(error) => return Err(error),
+        }
     }
     // The report classifies every moved entry, so fleet data is required even when no lock
     // tracks a branch.
     let (fleet, _) = fleet::load(environment)
         .map_err(|error| failure(format!("lock-refresh needs fleet data: {error}")))?;
+    // A fuzz lock nothing can be selected from would end the selection for every lock.
+    committed.retain(|path, bytes| {
+        if !is_fuzz_lock(path) {
+            return true;
+        }
+        let alone = BTreeMap::from([(path.clone(), bytes.clone())]);
+        match float::select(&alone, environment) {
+            Ok(_) => true,
+            Err(error) => {
+                failed.insert(path.clone(), error.to_string());
+                false
+            }
+        }
+    });
     let first_party = float::select(&committed, environment)?
         .map(|(selection, _)| selection)
         .unwrap_or_default();
@@ -174,28 +238,15 @@ pub(crate) fn refresh(
         let cargo = compile_cache::executable(environment, "cargo")
             .ok_or_else(|| failure("lock-refresh cannot find cargo on PATH"))?;
         for (lock, update) in &planned {
-            let file = stage.join(float::relative(lock)?);
-            if !fs::symlink_metadata(&file)?.is_file() {
-                return Err(failure(format!(
-                    "Lock {lock} is not a regular file; refusing to resolve it"
-                )));
-            }
-            let output = Command::new(&cargo)
-                .args(update.arguments())
-                .current_dir(file.parent().unwrap_or(&stage))
-                .env_clear()
-                .envs(environment.iter())
-                .output()
-                .map_err(|error| failure(format!("lock-refresh cannot run cargo: {error}")))?;
-            if !output.status.success() {
-                return Err(failure(format!(
-                    "lock-refresh: cargo {} failed in {lock}: {}",
-                    update.arguments().join(" "),
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )));
+            match update_lock(&stage, lock, update, &cargo, environment) {
+                Ok(()) => {}
+                Err(error) if is_fuzz_lock(lock) => {
+                    failed.insert(lock.clone(), error.to_string());
+                }
+                Err(error) => return Err(error),
             }
         }
-        for lock in committed.keys() {
+        for lock in committed.keys().filter(|lock| !failed.contains_key(*lock)) {
             resolved.insert(lock.clone(), fs::read(stage.join(float::relative(lock)?))?);
         }
     }
@@ -220,11 +271,15 @@ pub(crate) fn refresh(
             "requested": requested,
             "changed": changed,
             "absent_packages": absent,
+            "failed": failed,
             "first_party": float::lock_changes(&committed, &resolved, &fleet, true)?,
             "third_party": float::lock_changes(&committed, &resolved, &fleet, false)?,
         })
     );
-    Ok(0)
+    for error in failed.values() {
+        eprintln!("ccid lock-refresh: {error}");
+    }
+    Ok(if failed.is_empty() { 0 } else { 2 })
 }
 
 #[cfg(all(test, unix))]

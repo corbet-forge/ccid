@@ -154,6 +154,14 @@ pub(crate) fn committed_lock_paths(root: &Path) -> Result<Vec<String>> {
     }
 }
 
+/// The locks `lock-refresh` moves: [`committed_lock_paths`] and those of fuzz targets.
+pub(crate) fn refreshed_lock_paths(root: &Path) -> Result<Vec<String>> {
+    match head(root) {
+        Some(commit) => locks::lock_paths_without(root, &commit, locks::REFRESH_SKIP),
+        None => locks::walked_lock_paths_without(root, locks::REFRESH_SKIP),
+    }
+}
+
 /// One branch-tracking git package of one lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Tracking {
