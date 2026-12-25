@@ -820,7 +820,7 @@ fn digest_of<'a>(root: &Path, entries: impl IntoIterator<Item = &'a TreeEntry>) 
     let mut hash = Sha256::new();
     for entry in entries {
         let payload = if let Some(object) = &entry.submodule {
-            format!("commit:{object}")
+            format!("commit:{object}{}", checked_out(root, entry, object)?)
         } else {
             let full = root.join(&entry.path);
             let meta = fs::symlink_metadata(&full).map_err(|error| {
@@ -850,7 +850,8 @@ fn digest_of<'a>(root: &Path, entries: impl IntoIterator<Item = &'a TreeEntry>) 
 /// The digest of the path and mode of every entry of a commit's tree, in the order of the paths: the list
 /// git's index holds for a clean checkout of it. A link counts with what it names: a list of inputs holds
 /// the files behind a link and not always the link itself, and one on the way to a file is in none.
-/// A submodule counts with its commit, which the index shows, and a file with whether it is empty.
+/// A submodule counts with its commit, which the index shows, and with whether it is checked out; a file with
+/// whether it is empty.
 fn names_digest(root: &Path, entries: &[TreeEntry]) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update(b"tracked-names-1\0");
@@ -861,6 +862,7 @@ fn names_digest(root: &Path, entries: &[TreeEntry]) -> Result<String> {
         hash.update([0]);
         if let Some(commit) = &entry.submodule {
             hash.update(commit.as_bytes());
+            hash.update(checked_out(root, entry, commit)?.as_bytes());
         } else if entry.mode == "120000" {
             hash.update(link_target(root, entry)?.as_bytes());
         } else if fs::symlink_metadata(root.join(&entry.path))
@@ -873,6 +875,40 @@ fn names_digest(root: &Path, entries: &[TreeEntry]) -> Result<String> {
         hash.update([0]);
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+/// What a check finds in the folder of a submodule: nothing (an empty text), or the files of its `commit`, with
+/// the same of every submodule below. Files that are neither are in no key.
+fn checked_out(root: &Path, entry: &TreeEntry, commit: &str) -> Result<String> {
+    let folder = root.join(&entry.path);
+    if !fs::read_dir(&folder).is_ok_and(|mut files| files.next().is_some()) {
+        return Ok(String::new());
+    }
+    // Without a repository of its own git would answer for the one around it. A status may be told by the
+    // configuration to leave submodules out, so nothing is left to it.
+    let status = [
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ];
+    if fs::symlink_metadata(folder.join(".git")).is_err()
+        || git(&folder, &["rev-parse", "HEAD"])? != commit
+        || !git(&folder, &status)?.is_empty()
+    {
+        return Err(failure(format!(
+            "Verdict key refuses a submodule that holds other files than its commit: {}",
+            entry.path
+        )));
+    }
+    let mut found = " checked out".to_owned();
+    for inner in tree_entries(&folder, commit)? {
+        if let Some(commit) = &inner.submodule {
+            let below = checked_out(&folder, &inner, commit)?;
+            found.push_str(&format!(" {}:{commit}{below};", inner.path));
+        }
+    }
+    Ok(found)
 }
 
 /// What a link of the tree names.

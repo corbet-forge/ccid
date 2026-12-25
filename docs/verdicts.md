@@ -14,7 +14,7 @@ components, in this order:
 | Component | Meaning |
 |---|---|
 | `schema` | Key schema (`3`). Unknown schemas are refused. A schema change misses every verdict once, so it ships with a channel bump. |
-| `tree` | SHA-256 of the tree's content: path, kind (regular/executable/symlink/submodule) and bytes of every committed file. A `git archive` export of a commit and a checkout of the same commit produce the same value; generated directories (`.git`, `.moon`, `.ccid`, `target`, `node_modules`) are not part of it. A **narrowed** key digests only the check's measured read-set (see [Narrowed keys](#narrowed-keys)). |
+| `tree` | SHA-256 of the tree's content: path, kind (regular/executable/symlink/submodule) and bytes of every committed file. A `git archive` export of a commit and a checkout of the same commit produce the same value (unless submodules are checked out there); generated directories (`.git`, `.moon`, `.ccid`, `target`, `node_modules`) are not part of it. A **narrowed** key digests only the check's measured read-set (see [Narrowed keys](#narrowed-keys)). |
 | `git_dependencies` | Every git-sourced package of every `Cargo.lock` (root and nested), keyed `<lock path>:<package>:<url>`, mapped to the commit the build resolves it to: the float's commit map when the run floated (see below), so it is the resolved commit, not the committed pin. |
 | `toolchain` | Stable role → SHA-256 of the tool's **semantic identity** (its release and target), never its installed bytes. See [Tool identity](#tool-identity). |
 | `profile` | SHA-256 of the shared build profile (`profiles/dev.toml`) compiled into the producing binary. |
@@ -83,6 +83,9 @@ rule exists; an older one is not told apart.
 A verdict is stored only for a clean checkout, so the index a check reads there holds the commit's names. The one tracked
 change that is allowed, a `Cargo.lock` with other content, moves no name; one that was added, removed or renamed
 without a commit gets no verdict. The proving copy's index holds the same names, ignored and left-out files included.
+
+A submodule that is checked out and one that is not are different in every key, the whole tree's too: the check finds
+its files or it does not. One that holds other files than those of its commit gets no verdict.
 
 #### The executor's cache
 

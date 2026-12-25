@@ -2923,6 +2923,47 @@ fn a_checked_out_submodule_is_not_proven_without_its_files() {
     assert!(prepared.proving_copy().is_ok());
 }
 
+/// A check that reads the files of a submodule finds none where it is not checked out. That is another key,
+/// and a file there that the submodule's commit does not hold is in none.
+#[cfg(unix)]
+#[test]
+fn a_submodule_counts_with_what_the_checkout_holds_of_it() {
+    let fixture = narrow_fixture("module-state");
+    let root = fixture.path();
+    let env = environment();
+    let module = root.join("docs/module");
+    fs::create_dir_all(&module).unwrap();
+    git(&module, &["init", "--quiet"]);
+    fs::write(module.join("page.md"), "page\n").unwrap();
+    git(&module, &["add", "page.md"]);
+    git(&module, &["commit", "--quiet", "-m", "page"]);
+    git(root, &["add", "docs/module"]);
+    git(root, &["commit", "--quiet", "-m", "module"]);
+    let narrowed = measured(root, &env);
+    let mut whole = narrowed.clone();
+    whole.cache_inputs = None;
+    whole.cache_inputs_measured = None;
+    let keys = || [&whole, &narrowed].map(|check| prepared_for(root, &env, check).key);
+    let held = keys();
+    let aside = tempfile::tempdir().unwrap();
+    fs::rename(&module, aside.path().join("module")).unwrap();
+    fs::create_dir(&module).unwrap();
+    let bare = keys();
+    assert_ne!(held[0], bare[0], "whole tree");
+    assert_ne!(held[1], bare[1], "read-set");
+    fs::remove_dir(&module).unwrap();
+    fs::rename(aside.path().join("module"), &module).unwrap();
+    assert_eq!(keys(), held);
+
+    let refused = || {
+        let commit = commit(root, None, &env).unwrap();
+        prepare(root, "verify", &whole, &env, &commit, &[]).is_err()
+    };
+    assert!(!refused());
+    fs::write(module.join("further.md"), "x\n").unwrap();
+    assert!(refused());
+}
+
 /// The key binds the names of the commit. A lock whose content differs leaves them alone; one that was
 /// added or removed without a commit does not, and gets no verdict.
 #[test]
