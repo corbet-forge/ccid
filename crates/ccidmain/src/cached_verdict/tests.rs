@@ -2450,6 +2450,36 @@ fn a_check_that_passes_in_the_proving_copy_proves_its_read_set_and_one_that_fail
     );
 }
 
+/// The proving copy has a commit of its own. A check that is told the commit it runs on is told that one.
+#[cfg(unix)]
+#[test]
+fn the_commit_a_proving_run_is_told_is_the_one_of_its_copy() {
+    let mut run = ProofRun::new("copy-commit");
+    let root = run.root();
+    let mut declared = run.checks["verify"].clone();
+    let measured = declared.cache_inputs_measured.clone().unwrap().commands;
+    declared.cache_env = vec!["CI_COMMIT_SHA".into()];
+    let manifest = root.join(".ci/ccid.toml");
+    let text = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("cache_tools", "cache_env = ['CI_COMMIT_SHA']\ncache_tools")
+        .replace(
+            &measured,
+            &crate::narrowing::commands_digest(&declared).unwrap(),
+        );
+    fs::write(manifest, text).unwrap();
+    fs::write(
+        root.join(".ci/check.sh"),
+        script("[ \"$CI_COMMIT_SHA\" = \"$(git rev-parse HEAD)\" ]"),
+    )
+    .unwrap();
+    commit_all(root, "the check asks for its commit");
+    let head = commit(root, None, &run.env).unwrap();
+    run.env.insert("CI_COMMIT_SHA".into(), head.into());
+    proof_run(run.root(), &run.env).unwrap();
+    assert_eq!(run.runs(), 1, "proven in the copy, no second run");
+}
+
 /// A cached run gets the declared variables only, so its pass holds wherever they are the same. The proving
 /// run and the traced run leave a verdict too: a variable that only this machine has makes neither green.
 #[cfg(unix)]
@@ -3566,6 +3596,20 @@ fn a_stored_set_applies_only_while_the_manifest_is_the_measurement_it_replaced()
     assert_eq!(manifest.scope(), "read-set");
     assert_eq!(manifest.read_set_inputs(), Some(provenance.inputs.as_str()));
     assert_ne!(manifest.read_set_inputs(), with_store.read_set_inputs());
+    // Not only because the new list has a slot of its own: a set is asked for its lineage.
+    let applies = |check: &crate::Check| {
+        read_sets::overlay(
+            Some(&run.directory()),
+            &repository_identity(run.root(), &run.env),
+            "verify",
+            check,
+            &with_store.definition,
+            &run.env,
+        )
+        .is_some()
+    };
+    assert!(applies(&run.checks["verify"]));
+    assert!(!applies(&remeasured));
 }
 
 #[cfg(unix)]

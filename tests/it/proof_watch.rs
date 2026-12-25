@@ -42,12 +42,15 @@ shift; "$@" || exit $?
 } >"$prefix.1"
 "#;
 
+/// The executor's cache, out of order: it says that it was asked, and the check runs without it.
+const MOON: &str = "#!/bin/sh\necho \"$*\" >>\"${0%/*}/asked\"\nexit 1\n";
+
 impl Measured {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().join("bin");
         fs::create_dir(&bin).unwrap();
-        for (name, text) in [("tracer", TRACER), ("moon", "#!/bin/sh\nexit 1\n")] {
+        for (name, text) in [("tracer", TRACER), ("moon", MOON)] {
             use std::os::unix::fs::PermissionsExt;
             fs::write(bin.join(name), text).unwrap();
             fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
@@ -262,6 +265,32 @@ fn a_file_outside_the_read_set_is_seen_whatever_way_it_is_opened() {
         let (_, text) = fixture.run();
         assert!(!text.contains("\"verdict\":\"hit\""), "{way}: {text}");
     }
+}
+
+/// The proving run never asks the executor's cache, because a stored answer runs nothing, and neither does a
+/// run that is told another commit than the one it finds.
+#[test]
+fn a_run_that_may_not_take_a_stored_answer_does_not_ask_for_one() {
+    let fixture = Measured::new();
+    let asked = || fixture.temp.path().join("bin/asked").exists();
+    let (passed, text) = fixture.run();
+    assert!(passed && text.contains("verdict-proof"), "{text}");
+    assert!(!asked(), "{text}");
+
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(fixture.repo())
+        .output()
+        .unwrap();
+    let head = String::from_utf8(head.stdout).unwrap();
+    fixture.edit("cat docs/guide.md >/dev/null");
+    let (passed, text) = said(fixture.cached().env("CI_COMMIT_SHA", head.trim()));
+    assert!(text.contains("no stored pass is read or written"), "{text}");
+    assert!(passed && !asked(), "{text}");
+
+    // The run on the whole tree does ask.
+    let (passed, text) = fixture.run();
+    assert!(passed && asked(), "{text}");
 }
 
 /// Looking at files is no opening: names, sizes, git's index. The run proves the read-set, and a changed
