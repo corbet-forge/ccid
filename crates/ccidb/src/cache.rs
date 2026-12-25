@@ -994,15 +994,14 @@ const LEFT_OUT: [&str; 6] = [
     "moon.yml",
 ];
 
-/// The files git tracks in the checkout at `root` (none without a repository) whose path holds a name
-/// that is otherwise left out.
-fn tracked_left_out(root: &Path) -> Result<Vec<String>> {
+/// What `git ls-files` lists in the checkout at `root` (nothing without a repository).
+fn listed(root: &Path, how: &str) -> Result<Vec<String>> {
     if !root.join(".git").exists() {
         return Ok(Vec::new());
     }
     let output = at(
         std::process::Command::new("git")
-            .args(["ls-files", "--cached", "-z"])
+            .args(["ls-files", how, "-z"])
             .current_dir(root)
             .output(),
         "list the tracked files of",
@@ -1015,15 +1014,19 @@ fn tracked_left_out(root: &Path) -> Result<Vec<String>> {
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    let names = String::from_utf8(output.stdout)?;
-    Ok(names
-        .split('\0')
-        .filter(|path| path.split('/').any(|part| LEFT_OUT.contains(&part)))
-        .map(str::to_owned)
-        .collect())
+    let entries = String::from_utf8(output.stdout)?;
+    Ok(entries.split('\0').map(str::to_owned).collect())
 }
 
-/// The digest of the tracked files a cache key would leave out by their name, `None` when there are none.
+/// The tracked files whose path holds a name that is otherwise left out.
+fn tracked_left_out(root: &Path) -> Result<Vec<String>> {
+    let mut paths = listed(root, "--cached")?;
+    paths.retain(|path| path.split('/').any(|part| LEFT_OUT.contains(&part)));
+    Ok(paths)
+}
+
+/// The digest of what a cache key would leave out although git tracks it: files, by their name, and the
+/// commits of submodules, of which it sees the files only. `None` when there is neither.
 pub fn tracked_despite_name(root: &Path) -> Result<Option<String>> {
     let mut hash = Sha256::new();
     let mut found = false;
@@ -1037,6 +1040,13 @@ pub fn tracked_despite_name(root: &Path) -> Result<Option<String>> {
         hash.update([0]);
         hash.update(scan(root, Path::new(&path), &mut BTreeMap::new())?);
         hash.update([0]);
+    }
+    for submodule in listed(root, "--stage")? {
+        if submodule.starts_with("160000 ") {
+            found = true;
+            hash.update(submodule.as_bytes());
+            hash.update([0]);
+        }
     }
     if !found {
         return Ok(None);
@@ -1961,6 +1971,15 @@ mod tests {
         assert_eq!(tracked_despite_name(&source).unwrap(), digest);
         fs::write(source.join("src/target/kept"), "changed").unwrap();
         assert_ne!(tracked_despite_name(&source).unwrap(), digest);
+
+        // The index shows the commit of a submodule, and its files need not differ.
+        let mut digests = std::collections::BTreeSet::new();
+        for commit in ["1", "2"] {
+            let entry = format!("160000,{},module", commit.repeat(40));
+            git(&["update-index", "--add", "--cacheinfo", &entry]);
+            digests.insert(tracked_despite_name(&source).unwrap());
+        }
+        assert_eq!(digests.len(), 2);
     }
 
     #[cfg(unix)]

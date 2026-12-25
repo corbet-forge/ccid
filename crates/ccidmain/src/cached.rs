@@ -619,7 +619,7 @@ fn run_selection(
     let outcome = if remaining.is_empty() {
         Ok(())
     } else {
-        // The executor's key leaves files out by name: those that git tracks are bound here.
+        // The executor's key leaves files out by name, and a submodule's commit: what git tracks is bound here.
         let mut tool_revision = executor_semantics(&environment);
         if let Some(tracked) = crate::cache::tracked_despite_name(&root)? {
             tool_revision = format!("{tool_revision} tracked {tracked}");
