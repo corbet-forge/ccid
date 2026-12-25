@@ -1085,7 +1085,7 @@ fn prove_narrowed(
     if let Err(error) = outcome {
         return unproven(
             format!(
-                "the check failed in a copy holding only its measured inputs, so the measurement may be stale: {error}"
+                "the check failed in a copy holding only its measured inputs and with only its declared variables, so the measurement may be stale or a variable missing in `cache_env`: {error}"
             ),
             Proof::Failed,
         );
@@ -1203,7 +1203,7 @@ fn measure_whole_tree(
                 }));
             }
             Measure::Failed(format!(
-                "the check failed under the read-set tracer ({status}); a run without it decides"
+                "the check failed under the read-set tracer, with only its declared variables ({status}); a run without it decides"
             ))
         }
         Ok(Traced::Unmeasured(reason)) => {

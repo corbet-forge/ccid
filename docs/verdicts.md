@@ -117,7 +117,8 @@ on that run, that the read-set suffices:
    other file holds placeholder bytes (not valid UTF-8, never empty) and its original mode, so a check that reads one fails instead of passing on
    content it did not have. The run is forced past the moon result cache: a replayed result
    executes nothing and would prove nothing on this run.
-   The run gets the variables a cached run gets and no others, as the traced run does.
+   The run gets the variables a cached run gets and no others, as the traced run does. A check that passed only because
+   of a variable it does not declare fails here, and in the cached run after it; the message names that cause too.
    The files outside the read-set are watched while it runs, see [what the run opened](#what-the-proving-run-opened).
 3. **Pass, and none of them was opened:** the read-set suffices for this tree. The declared outputs and the receipt are moved
    into the checkout, and the verdict is stored under the narrowed key with a `proof`
@@ -156,8 +157,8 @@ opening of one means the run has proven nothing.
   smaller read-set. The read-set measured next holds what it opens.
 
 Not seen: a size. A check that only stats a file outside its read-set gets the placeholder's size and is not told apart.
-Neither is git asked about the checkout by an absolute path written into the script, nor a program that is no child of
-the check (a container service) and opens a file after the run.
+Neither is git asked about the checkout by an absolute path written into the script, nor a process that already ran
+before the check, reads for it (a daemon, a container service) and opens the file only after the run or has read it before.
 
 #### Re-measuring a stale read-set
 
@@ -336,6 +337,9 @@ locale (`LANG`, `LC_ALL`, `TZ`) are plumbing too — a compiler cache, a cache w
 the same compiler, or a locale changes how a result is produced or presented, not whether the check
 passes — so a runner with `kache-corbet`/`sccache-corbet cc`/`en_US.UTF-8` and a workstation with
 `C.UTF-8` still share verdicts. A check that really depends on one declares it in `cache_env`.
+
+A `commands` check gets the caller's other ordinary variables in every run, declared or not; an undeclared one is in no
+verdict key.
 
 `fleet = true` on a check adds `CCID_FLEET_DIGEST` (the SHA-256 of the release channel's
 canonical fleet data) to its `cache_env` when the manifest is loaded, so its verdict and its moon
