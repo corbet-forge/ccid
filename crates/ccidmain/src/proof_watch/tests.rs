@@ -80,6 +80,19 @@ fn a_file_is_watched_under_every_name() {
     assert_eq!(moved.read(), opened("moved", 0, false));
 }
 
+/// A descriptor that the caller opened before the run is read without opening the file.
+#[test]
+fn a_file_that_was_open_before_is_seen_when_it_is_read() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("a");
+    fs::write(&path, "x").unwrap();
+    let mut held = fs::File::open(&path).unwrap();
+    let watches = Watches::set(std::iter::once((path, file("a", false)))).unwrap();
+    assert_eq!(watches.read(), Answer::Untouched);
+    held.read_exact(&mut [0; 1]).unwrap();
+    assert_eq!(watches.read(), opened("a", 0, false));
+}
+
 /// A watch that cannot be set ends the run before its first command.
 #[test]
 fn a_run_that_cannot_be_watched_is_not_started() {

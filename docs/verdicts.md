@@ -130,7 +130,7 @@ opening of one means the run has proven nothing.
 
 * **The file is watched, not its name.** A hard link, a link, a bind mount, `/proc/self/fd` and a folder opened before
   the watch stood all lead to the same file. A file that the check makes is not one that was left out; to make a copy of
-  one that was, it has to open it.
+  one that was, it has to open it. A read counts too, for a descriptor the caller opened before the run.
 * **Watched are** the copy, the staged copy of a floated run, git's object with the placeholder content (`git show`
   opens no file of the tree), and the same files in the checkout itself, which a script may name by an absolute path. An
   environment variable that names the checkout names the copy in this run.

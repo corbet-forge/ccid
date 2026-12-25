@@ -8,7 +8,7 @@
 //! * The watch lies on each file, not on its folder: an inode is opened by whatever name reaches it, a hard
 //!   link, a link, a bind mount, `/proc/self/fd`, a folder opened before. A file can only leave its place by
 //!   being moved or linked, and it keeps its watch then; one that is copied is opened for it. Files the run
-//!   makes itself were never left out.
+//!   makes itself were never left out. A read counts as an opening: the caller may have had the file open.
 //! * Watched are the copy, the staged copy the commands run in when there is one, git's object with the
 //!   placeholder content (`git show` opens no file of the tree), and the same files in the checkout the copy was
 //!   made from, which a script may name by an absolute path.
@@ -154,7 +154,7 @@ mod linux {
                 let watch = inotify::add_watch(
                     &queue,
                     &path,
-                    WatchFlags::OPEN | WatchFlags::DONT_FOLLOW,
+                    WatchFlags::OPEN | WatchFlags::ACCESS | WatchFlags::DONT_FOLLOW,
                 )
                 .map_err(|error| match error {
                     Errno::NOSPC => {
@@ -195,7 +195,7 @@ mod linux {
         let mut opened = BTreeSet::new();
         let mut unknown = error;
         for (watch, what) in events {
-            if what.contains(ReadFlags::OPEN) {
+            if what.intersects(ReadFlags::OPEN | ReadFlags::ACCESS) {
                 if opened.insert(*watch) {
                     let file = names.get(watch).cloned().unwrap_or_default();
                     outside &= file.checkout;
