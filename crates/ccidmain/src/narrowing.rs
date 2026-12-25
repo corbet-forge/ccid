@@ -48,8 +48,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// Directories that are tool state or build output, never a check input. The same list the
-/// whole-tree digest and the moon cache apply to an archive export.
+/// Directories that are tool state or build output: a measurement does not classify them as top-level
+/// entries. A tracked file below one is an input like any other.
 const GENERATED: &[&str] = &[".git", ".moon", ".ccid", "target", "node_modules"];
 
 #[cfg(test)]
@@ -68,14 +68,15 @@ pub(crate) const PROOF: &str = "stripped-copy-1";
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const PLACEHOLDER: &[u8] = b"\0\xffccid: outside the measured inputs\xff\0\n";
 
-/// Files git itself reads for the copy to be a repository; they are not the check's inputs and
-/// keep their real content in the proving copy.
+/// Files git itself reads for the copy to be a repository: they keep their real content in the proving
+/// copy, and every narrowed key holds them.
+const PLUMBING: [&str; 3] = [".gitignore", ".gitattributes", ".gitmodules"];
+
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn is_plumbing(path: &str) -> bool {
-    matches!(
-        path.rsplit('/').next(),
-        Some(".gitignore" | ".gitattributes" | ".gitmodules")
-    )
+    path.rsplit('/')
+        .next()
+        .is_some_and(|name| PLUMBING.contains(&name))
 }
 
 /// The measured read-set as a component of a verdict key. Present only on a narrowed key, so a
@@ -501,16 +502,6 @@ pub(crate) fn decide(check: &Check, paths: &[&str], modes: &[&str], names: &str)
             None => format!(":(glob){glob}"),
         })
         .collect();
-    for generated in [
-        ".git/**",
-        ".moon/**",
-        ".ccid/**",
-        "moon.yml",
-        "target/**",
-        "node_modules/**",
-    ] {
-        patterns.push(format!(":(glob,exclude){generated}"));
-    }
     for output in &check.cache_outputs {
         patterns.push(format!(":(glob,exclude){output}"));
         patterns.push(format!(":(glob,exclude){output}/**"));
@@ -521,6 +512,8 @@ pub(crate) fn decide(check: &Check, paths: &[&str], modes: &[&str], names: &str)
         .collect();
     // The commands' own scripts and the manifest live here; the measurement always includes it.
     always.push(":(glob).ci/**".to_owned());
+    // The proving copy keeps the content of these, so no proof can tell whether the check reads them.
+    always.extend(PLUMBING.map(|name| format!(":(glob)**/{name}")));
     let (declared, forced) = match (match_paths(paths, &patterns), match_paths(paths, &always)) {
         (Ok(declared), Ok(forced)) => (declared, forced),
         (Err(error), _) | (_, Err(error)) => return tree(error.to_string()),
@@ -529,11 +522,7 @@ pub(crate) fn decide(check: &Check, paths: &[&str], modes: &[&str], names: &str)
     let selected: Vec<usize> = paths
         .iter()
         .enumerate()
-        .filter(|(_, path)| {
-            chosen.contains(**path)
-                && !path.split('/').any(|part| GENERATED.contains(&part))
-                && **path != "moon.yml"
-        })
+        .filter(|(_, path)| chosen.contains(**path))
         .map(|(index, _)| index)
         .collect();
     if selected.is_empty() {

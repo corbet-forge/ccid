@@ -2585,6 +2585,59 @@ fn the_index_of_the_proving_copy_holds_the_names_of_the_commit() {
     assert_eq!(names(copy.path()), names(root));
 }
 
+/// What the commit tracks counts, whatever it is called: a tracked file in a folder with the name of a
+/// build directory or of tool state is an input like any other, in the key and in the proving copy, and
+/// git's own rule files, whose content the copy keeps, are in the key.
+#[cfg(unix)]
+#[test]
+fn a_tracked_file_is_never_left_out_by_its_name() {
+    let fixture = narrow_fixture("tracked-names");
+    let root = fixture.path();
+    let env = environment();
+    let inside = ["src/target/mod.rs", "src/node_modules/index.js"];
+    let outside = [
+        "docs/target/page.md",
+        "docs/.moon/page.md",
+        "node_modules/kept/index.js",
+        "moon.yml",
+    ];
+    let write = |path: &str, content: &str| {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, content).unwrap();
+        git(root, &["add", "--force", path]);
+    };
+    for path in inside.iter().chain(&outside).chain(&["docs/.gitignore"]) {
+        write(path, "fine\n");
+    }
+    git(root, &["commit", "--quiet", "-m", "tracked"]);
+    let narrowed = measured(root, &env);
+    let first = prepared_for(root, &env, &narrowed);
+    assert_eq!(first.scope(), "read-set");
+
+    let copy = first.proving_copy().unwrap();
+    for path in inside {
+        assert_eq!(fs::read(copy.path().join(path)).unwrap(), b"fine\n");
+    }
+    for path in outside {
+        assert_eq!(
+            fs::read(copy.path().join(path)).unwrap(),
+            crate::narrowing::PLACEHOLDER,
+            "{path}"
+        );
+    }
+
+    let mut keys = BTreeSet::from([first.key.clone()]);
+    for path in inside.iter().chain(&["docs/.gitignore"]) {
+        write(path, "changed\n");
+        git(root, &["commit", "--quiet", "-m", path]);
+        assert!(
+            keys.insert(prepared_for(root, &env, &narrowed).key),
+            "{path}"
+        );
+    }
+}
+
 /// A name anywhere and a mode are part of the key.
 #[test]
 fn the_names_of_all_files_are_bound() {

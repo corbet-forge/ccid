@@ -224,7 +224,14 @@ fn the_executors_cache_answers_only_for_the_whole_tree() {
         "{guessed}cache_inputs_measured = {{ tool = '{}', commands = '{digest}', inputs = '{digest}', layout = '{digest}', date = '2026-12-25' }}\n",
         "b".repeat(40)
     );
-    let files = ["README.md", ".hidden", "docs/deep/guide.md", "kept.orig"];
+    let files = [
+        "README.md",
+        ".hidden",
+        "docs/deep/guide.md",
+        "kept.orig",
+        "docs/target/kept",
+        "node_modules/kept",
+    ];
     for (name, list) in [("none", ""), ("guessed", guessed), ("measured", &measured)] {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
@@ -233,6 +240,8 @@ fn the_executors_cache_answers_only_for_the_whole_tree() {
             &repo.join(".ci"),
             &repo.join("src"),
             &repo.join("docs/deep"),
+            &repo.join("docs/target"),
+            &repo.join("node_modules"),
             &store,
         ] {
             fs::create_dir_all(directory).unwrap();

@@ -984,55 +984,113 @@ impl Drop for StableSource {
     }
 }
 
-pub fn copy_source(source: &Path, destination: &Path, cached: bool) -> Result<()> {
-    for child in at(fs::read_dir(source), "list", source)? {
-        let child = at(child, "list", source)?;
-        if cached
-            && [
-                ".git",
-                ".moon",
-                ".ccid",
-                "target",
-                "node_modules",
-                "moon.yml",
-            ]
-            .iter()
-            .any(|name| child.file_name() == *name)
-        {
+/// Build output and tool state, by name. A file that git tracks is never one of them.
+const LEFT_OUT: [&str; 6] = [
+    ".git",
+    ".moon",
+    ".ccid",
+    "target",
+    "node_modules",
+    "moon.yml",
+];
+
+/// The files git tracks in the checkout at `root` (none without a repository) whose path holds a name
+/// that is otherwise left out.
+fn tracked_left_out(root: &Path) -> Result<Vec<String>> {
+    if !root.join(".git").exists() {
+        return Ok(Vec::new());
+    }
+    let output = at(
+        std::process::Command::new("git")
+            .args(["ls-files", "--cached", "-z"])
+            .current_dir(root)
+            .output(),
+        "list the tracked files of",
+        root,
+    )?;
+    if !output.status.success() {
+        return Err(failure(format!(
+            "git cannot list the tracked files of {}: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let names = String::from_utf8(output.stdout)?;
+    Ok(names
+        .split('\0')
+        .filter(|path| path.split('/').any(|part| LEFT_OUT.contains(&part)))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The digest of the tracked files a cache key would leave out by their name, `None` when there are none.
+pub fn tracked_despite_name(root: &Path) -> Result<Option<String>> {
+    let mut hash = Sha256::new();
+    let mut found = false;
+    for path in tracked_left_out(root)? {
+        // A file that was removed without a commit is not an input.
+        if fs::symlink_metadata(root.join(&path)).is_err() {
             continue;
         }
-        let from = child.path();
-        let to = destination.join(child.file_name());
-        let kind = at(child.file_type(), "inspect", &from)?;
-        if kind.is_dir() {
-            at(fs::create_dir(&to), "create", &to)?;
-            copy_source(&from, &to, cached)?;
-        } else if kind.is_file() {
-            at2(ccidl::copy::copy_file(&from, &to), "copy", &from, &to)?;
-        } else if kind.is_symlink() {
-            #[cfg(unix)]
-            {
-                let target = at(fs::read_link(&from), "read", &from)?;
-                at(std::os::unix::fs::symlink(&target, &to), "link", &to)?;
+        found = true;
+        hash.update(path.as_bytes());
+        hash.update([0]);
+        hash.update(scan(root, Path::new(&path), &mut BTreeMap::new())?);
+        hash.update([0]);
+    }
+    if !found {
+        return Ok(None);
+    }
+    Ok(Some(format!("{:x}", hash.finalize())))
+}
+
+/// Copy a source tree. `cached` leaves out build output and tool state (see `LEFT_OUT`).
+pub fn copy_source(source: &Path, destination: &Path, cached: bool) -> Result<()> {
+    for child in at(fs::read_dir(source), "list", source)? {
+        let name = at(child, "list", source)?.file_name();
+        if cached && LEFT_OUT.iter().any(|left| name == *left) {
+            continue;
+        }
+        copy_entry(&source.join(&name), &destination.join(&name), cached)?;
+    }
+    if cached {
+        for path in tracked_left_out(source)? {
+            let (from, to) = (source.join(&path), destination.join(&path));
+            // Removed without a commit, or copied already.
+            if fs::symlink_metadata(&from).is_err() || fs::symlink_metadata(&to).is_ok() {
+                continue;
             }
-            #[cfg(windows)]
-            {
-                let target = at(fs::read_link(&from), "read", &from)?;
-                if from.is_dir() {
-                    at(std::os::windows::fs::symlink_dir(&target, &to), "link", &to)?;
-                } else {
-                    at(
-                        std::os::windows::fs::symlink_file(&target, &to),
-                        "link",
-                        &to,
-                    )?;
-                }
+            if let Some(parent) = to.parent() {
+                at(fs::create_dir_all(parent), "create", parent)?;
             }
-        } else {
-            return Err(failure("Unexpected special file in verified source"));
+            copy_entry(&from, &to, cached)?;
         }
     }
     Ok(())
+}
+
+fn copy_entry(from: &Path, to: &Path, cached: bool) -> Result<()> {
+    let kind = at(fs::symlink_metadata(from), "inspect", from)?.file_type();
+    if kind.is_dir() {
+        at(fs::create_dir(to), "create", to)?;
+        copy_source(from, to, cached)
+    } else if kind.is_file() {
+        at2(ccidl::copy::copy_file(from, to), "copy", from, to)?;
+        Ok(())
+    } else if kind.is_symlink() {
+        let target = at(fs::read_link(from), "read", from)?;
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, to);
+        #[cfg(windows)]
+        let linked = if from.is_dir() {
+            std::os::windows::fs::symlink_dir(&target, to)
+        } else {
+            std::os::windows::fs::symlink_file(&target, to)
+        };
+        at(linked, "link", to)
+    } else {
+        Err(failure("Unexpected special file in verified source"))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -1855,6 +1913,54 @@ mod tests {
         assert!(!choice.hygienic);
         assert_eq!(scratch.path().parent(), Some(nested.as_path()));
         fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A staged copy leaves out build output and tool state by name, but never a file git tracks.
+    #[test]
+    fn a_staged_copy_holds_every_tracked_file() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        let git = |arguments: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(&source)
+                .status()
+                .unwrap()
+                .success());
+        };
+        let tracked = [
+            "src/a",
+            "src/target/kept",
+            "node_modules/m/kept",
+            "moon.yml",
+        ];
+        let left = ["src/target/built", "target/debug/built", ".ccid/state"];
+        for path in tracked.iter().chain(&left) {
+            let file = source.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, path).unwrap();
+        }
+        git(&["init", "--quiet"]);
+        assert_eq!(tracked_despite_name(&source).unwrap(), None);
+        git(&[&["add", "--force", "--"][..], &tracked].concat());
+        let copy = temp.path().join("copy");
+        fs::create_dir(&copy).unwrap();
+        copy_source(&source, &copy, true).unwrap();
+        for path in tracked {
+            assert_eq!(fs::read_to_string(copy.join(path)).unwrap(), path);
+        }
+        for path in left.iter().chain(&[".git/HEAD"]) {
+            assert!(!copy.join(path).exists(), "{path}");
+        }
+
+        // The digest that stands for those files where a key leaves them out by name.
+        let digest = tracked_despite_name(&source).unwrap();
+        assert!(digest.is_some());
+        fs::write(source.join("src/a"), "changed").unwrap();
+        fs::write(source.join("src/target/built"), "changed").unwrap();
+        assert_eq!(tracked_despite_name(&source).unwrap(), digest);
+        fs::write(source.join("src/target/kept"), "changed").unwrap();
+        assert_ne!(tracked_despite_name(&source).unwrap(), digest);
     }
 
     #[cfg(unix)]

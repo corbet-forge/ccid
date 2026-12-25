@@ -53,9 +53,10 @@ magic, the matcher `measure-inputs` verifies with, **plus**
 files no narrow declaration may leave out: everything under `.ci/` (the commands' own scripts and
 the manifest) and the locks and ecosystem manifests of the check's kind, anywhere in the tree
 (`Cargo.toml`, `Cargo.lock`, `.cargo/**`, `rust-toolchain*`; for `commands` checks also the Go,
-JavaScript, Python, Nix, CMake, Docker, proto and Terraform lock and manifest files). A negative
-glob (`!pattern`) narrows further but never removes one of those; declared `cache_outputs` and
-tool state are never inputs. The key still names the check's commands (`check_identity`), the
+JavaScript, Python, Nix, CMake, Docker, proto and Terraform lock and manifest files), and every
+`.gitignore`, `.gitattributes` and `.gitmodules`. A negative glob (`!pattern`) narrows further but never
+removes one of those; declared `cache_outputs` are never inputs. A tracked file is never left out by its
+name, also below a folder called `target` or `node_modules`. The key still names the check's commands (`check_identity`), the
 toolchain, the profile and the dependencies exactly as before, and `read_set` records the digests
 of the inputs, layout and commands it was narrowed from (equal to the provenance, or the key would be whole-tree)
 and the `proof` that backs the key (`stripped-copy-1`).

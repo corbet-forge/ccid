@@ -619,6 +619,11 @@ fn run_selection(
     let outcome = if remaining.is_empty() {
         Ok(())
     } else {
+        // The executor's key leaves files out by name: those that git tracks are bound here.
+        let mut tool_revision = executor_semantics(&environment);
+        if let Some(tracked) = crate::cache::tracked_despite_name(&root)? {
+            tool_revision = format!("{tool_revision} tracked {tracked}");
+        }
         let request = cmnp::executor::Request {
             repo: root.clone(),
             project,
@@ -628,7 +633,7 @@ fn run_selection(
             plan: false,
             force,
             tool: "ccid".into(),
-            tool_revision: executor_semantics(&environment),
+            tool_revision,
             environment: environment
                 .clone()
                 .into_iter()

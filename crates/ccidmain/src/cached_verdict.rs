@@ -500,12 +500,6 @@ impl Prepared {
         // Entries the copy leaves out or cannot hold as a file, still named by its index.
         let mut absent: Vec<&TreeEntry> = Vec::new();
         for (index, entry) in self.tree_entries.iter().enumerate() {
-            let generated = entry.path.split('/').any(|part| GENERATED.contains(&part))
-                || entry.path == "moon.yml";
-            if generated {
-                absent.push(entry);
-                continue;
-            }
             let source = self.root.join(&entry.path);
             let destination = directory.path().join(&entry.path);
             if let Some(parent) = destination.parent() {
