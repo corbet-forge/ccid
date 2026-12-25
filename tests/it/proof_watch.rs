@@ -70,7 +70,7 @@ impl Measured {
         let fixture = Self { temp, path };
         let repo = fixture.repo();
         for (file, content) in [
-            (".gitignore", ".ccid/\n.moon/\n"),
+            (".gitignore", ".ccid/\n.moon/\n/moon.yml\n"),
             (".ci/check.sh", "cat src/a.txt >/dev/null\n"),
             ("src/a.txt", "a\n"),
             ("docs/guide.md", "guide\n"),
@@ -159,9 +159,13 @@ impl Measured {
     }
 
     fn cached(&self) -> Command {
+        self.cached_check("probe")
+    }
+
+    fn cached_check(&self, check: &str) -> Command {
         let store = self.temp.path().join("store");
         fs::create_dir_all(&store).unwrap();
-        let mut command = self.ccid(&["cached", "--check", "probe"]);
+        let mut command = self.ccid(&["cached", "--check", check]);
         command.env("CCID_RESULT_CACHE", store);
         command
     }
@@ -291,6 +295,53 @@ fn a_run_that_may_not_take_a_stored_answer_does_not_ask_for_one() {
     // The run on the whole tree does ask.
     let (passed, text) = fixture.run();
     assert!(passed && asked(), "{text}");
+}
+
+/// A change outside the read-set: the check with a list stays skipped, the one without runs. The digest of the
+/// whole tree in the executor's keys takes nothing from the first.
+fn only_the_check_without_a_list_runs_again(fixture: &Measured) {
+    let repo = fixture.repo();
+    let script = |name: &str| format!("cat src/a.txt >/dev/null\necho {name} >>../runs\n");
+    fs::write(repo.join(".ci/check.sh"), script("listed")).unwrap();
+    fs::write(repo.join(".ci/whole.sh"), script("whole")).unwrap();
+    let manifest = repo.join(".ci/ccid.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        manifest,
+        format!(
+            "{text}[checks.whole]\nkind = 'commands'\ncommands = [['sh', '.ci/whole.sh']]\n\
+             cache_tools = [['git', '--version']]\n"
+        ),
+    )
+    .unwrap();
+    fixture.commit("a check without a list");
+    let runs = || {
+        for check in ["probe", "whole"] {
+            let (passed, text) = said(&mut fixture.cached_check(check));
+            assert!(passed, "{check}: {text}");
+        }
+        fs::read_to_string(fixture.temp.path().join("runs")).unwrap()
+    };
+    assert_eq!(runs(), "listed\nwhole\n");
+    assert_eq!(runs(), "listed\nwhole\n", "nothing changed");
+    fs::write(repo.join("docs/guide.md"), "another\n").unwrap();
+    fixture.commit("a change outside the list");
+    assert_eq!(runs(), "listed\nwhole\nwhole\n");
+}
+
+#[test]
+fn a_change_outside_the_list_runs_only_the_check_without_one() {
+    only_the_check_without_a_list_runs_again(&Measured::new());
+}
+
+#[test]
+#[ignore = "needs moon: CCID_TEST_MOON"]
+fn a_change_outside_the_list_runs_only_the_check_without_one_with_the_executors_cache() {
+    let fixture = Measured::new();
+    let moon = fixture.temp.path().join("bin/moon");
+    fs::remove_file(&moon).unwrap();
+    std::os::unix::fs::symlink(std::env::var_os("CCID_TEST_MOON").unwrap(), moon).unwrap();
+    only_the_check_without_a_list_runs_again(&fixture);
 }
 
 /// Looking at files is no opening: names, sizes, git's index. The run proves the read-set, and a changed

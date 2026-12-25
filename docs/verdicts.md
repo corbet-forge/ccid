@@ -151,6 +151,10 @@ opening of one means the run has proven nothing.
   watch can be set (no inotify: macOS, Windows; or the limit `fs.inotify.max_user_watches` is reached half way) no
   command is started in the copy and the check runs on the whole tree; that says nothing about the read-set, so it is
   not marked stale.
+* **The cost**, measured on a busy machine: 50,000 watches take 0.2 to 0.3 seconds to set and about one second to remove. A
+  run sets two for each file outside the read-set, in the copy and in the checkout. They belong to the process that set
+  them, so the system removes them when it is killed; the folders `ccid-proof-*` and `ccid-watch-*` then stay in the
+  temporary directory.
 * **A file opened only in the checkout** may have been opened by an editor or a search that works there. The run proves
   nothing and the read-set is measured again, but one that was just measured is not refused for it.
 * **A program that opens every file** (`grep -r`, a formatter, `tar`, a container build context) is never proven with a
@@ -338,8 +342,9 @@ the same compiler, or a locale changes how a result is produced or presented, no
 passes — so a runner with `kache-corbet`/`sccache-corbet cc`/`en_US.UTF-8` and a workstation with
 `C.UTF-8` still share verdicts. A check that really depends on one declares it in `cache_env`.
 
-A `commands` check gets the caller's other ordinary variables in every run, declared or not; an undeclared one is in no
-verdict key.
+A `commands` check gets the caller's other ordinary variables in every run, declared or not, and an undeclared one is in no
+verdict key. A script that skips its slow half when `QUICK=1` is set passes on a machine that sets it, and that pass answers
+where it is not set. Declare such a variable: `cache_env = ["QUICK"]`.
 
 `fleet = true` on a check adds `CCID_FLEET_DIGEST` (the SHA-256 of the release channel's
 canonical fleet data) to its `cache_env` when the manifest is loaded, so its verdict and its moon
