@@ -236,8 +236,8 @@ explicit `history = "full"`) on it, or `history = "push"` when it needs only the
 also declare `cache_commit = true` or `cache = false` (a range is not a property of the tree; the manifest is refused
 otherwise). `ccid job-run` then fetches the full history of the commit instead of the depth-1 checkout, and exports
 `CCID_PUSH_BEFORE` (the previous tip of the push, from the event payload `GITHUB_EVENT_PATH`; absent for a new branch,
-a manual run or `--local`, except that a manifest with the `diff` coverage gate gets all zeros for a new branch). The
-variable is never part of a key. For a job whose check runs the diff gate, `job-run` also fetches the default branch as
+a manual run or `--local`, except that a job whose check runs the `diff` coverage gate gets all zeros for a new
+branch). The variable is never part of a key. For a job whose check runs the diff gate, `job-run` also fetches the default branch as
 `origin/HEAD` where the event names no previous tip, and asks the forge for the previous tip where it is no ancestor (a
 forced push). A manifest without `history` renders and keys exactly as before.
 
