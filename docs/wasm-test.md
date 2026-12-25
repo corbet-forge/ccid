@@ -47,5 +47,6 @@ caller's own runner and also when only ignored tests matched: the standard outpu
 
 `cargo` and everything it starts run in a process group of their own. On `SIGINT`, `SIGTERM` or
 `SIGHUP` the whole group is ended (`SIGTERM`, ten seconds, `SIGKILL`) and the status is `128 + signal`.
+It runs supervised, as checks do: also a killed `ccid` still ends that group.
 Temporary files are made under `RUNNER_TEMP`, else `TMPDIR`.
 

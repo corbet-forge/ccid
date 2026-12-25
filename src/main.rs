@@ -351,6 +351,33 @@ enum Action {
     },
 }
 
+/// Run a command of ccid under the supervisor, so that a killed ccid still ends what the command
+/// started. `None` in the supervised process, which does the work itself; else the exit of the
+/// supervisor. The caller's handler of [`ccid::INTERRUPTED`] is installed before.
+#[cfg(unix)]
+fn supervised(parent_watch: bool, what: &str) -> Option<ExitCode> {
+    if parent_watch {
+        return supervision::watch_parent().err().map(|error| {
+            eprintln!("ccid: cannot watch enclosing process: {error}");
+            ExitCode::from(2)
+        });
+    }
+    // The signals reach this process, not the supervised one: the status is told here.
+    let outcome =
+        ccid::Received::register().and_then(|received| Ok((supervision::execute()?, received)));
+    Some(match outcome {
+        Ok((status, received)) => ExitCode::from(
+            received
+                .exit_code()
+                .unwrap_or_else(|| status.code().unwrap_or(2) as u8),
+        ),
+        Err(error) => {
+            eprintln!("ccid: cannot supervise {what}: {error}");
+            ExitCode::from(2)
+        }
+    })
+}
+
 fn main() -> ExitCode {
     if let Some(result) = ccid::typescript_cache::dispatch() {
         return result.unwrap_or_else(|error| {
@@ -569,26 +596,8 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
             // Supervised, as checks are: a killed ccid still stops the command and the fixtures.
-            if parent_watch {
-                if let Err(error) = supervision::watch_parent() {
-                    eprintln!("ccid: cannot watch enclosing process: {error}");
-                    return ExitCode::from(2);
-                }
-            } else {
-                // The signals reach this process, not the supervised one: the status is told here.
-                let supervised = ccid::Received::register()
-                    .and_then(|received| Ok((supervision::execute()?, received)));
-                return match supervised {
-                    Ok((status, received)) => ExitCode::from(
-                        received
-                            .exit_code()
-                            .unwrap_or_else(|| status.code().unwrap_or(2) as u8),
-                    ),
-                    Err(error) => {
-                        eprintln!("ccid: cannot supervise fixture-run: {error}");
-                        ExitCode::from(2)
-                    }
-                };
+            if let Some(code) = supervised(parent_watch, "fixture-run") {
+                return code;
             }
             match ccid::fixture_run::run(&repo, &manifest, &names, &command) {
                 Ok(code) => return code,
@@ -909,12 +918,15 @@ fn main() -> ExitCode {
         #[cfg(unix)]
         Action::Toolchain { action } => {
             // The tests run in a process group of their own, which ccid ends on a signal.
-            if matches!(action, ccid::toolchain::Action::WasmTest { .. }) {
+            if let ccid::toolchain::Action::WasmTest { parent_watch, .. } = &action {
                 if let Err(error) =
                     ctrlc::set_handler(|| ccid::INTERRUPTED.store(true, Ordering::SeqCst))
                 {
                     eprintln!("ccid: cannot install cancellation handler: {error}");
                     return ExitCode::from(2);
+                }
+                if let Some(code) = supervised(*parent_watch, "wasm-test") {
+                    return code;
                 }
             }
             return match ccid::toolchain::run(action) {

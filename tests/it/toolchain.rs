@@ -1055,4 +1055,56 @@ echo "path=$PATH"
             "the grandchild still runs"
         );
     }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_killed_ccid_still_ends_cargo_with_everything_it_started() {
+        if !x86_64() {
+            return;
+        }
+        // The tools of the test's own PATH: a runner has no `touch` and no `sleep` in /usr/bin.
+        let project = Project::new(&format!(
+            "PATH='{}'\nsleep 50 & echo $! > grandchild\ntouch ready; wait",
+            std::env::var("PATH").unwrap()
+        ));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+        command
+            .env_clear()
+            .env("PATH", project.root().join("bin"))
+            .env("TMPDIR", project.root().join("tmp"))
+            .current_dir(project.root())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .args(["toolchain", "wasm-test"]);
+        // As a runner kills a step: the whole process group of ccid.
+        std::os::unix::process::CommandExt::process_group(&mut *command, 0);
+        let mut child = command.spawn().unwrap();
+        let ready = project.root().join("ready");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ready.exists() {
+            assert!(child.try_wait().unwrap().is_none(), "ccid ended early");
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(std::process::Command::new("sh")
+            .args(["-c", "kill -KILL -\"$1\"", "sh"])
+            .arg(child.id().to_string())
+            .status()
+            .unwrap()
+            .success());
+        child.wait().unwrap();
+        let grandchild = fs::read_to_string(project.root().join("grandchild")).unwrap();
+        let status = PathBuf::from(format!("/proc/{}/status", grandchild.trim()));
+        let capabilities = PathBuf::from(&project.seen("capabilities_file")[0]);
+        let gone = || {
+            fs::read_to_string(&status).map_or(true, |state| state.contains("State:\tZ"))
+                && !capabilities.exists()
+        };
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while !gone() {
+            assert!(Instant::now() < deadline, "cargo's group outlived ccid");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
 }

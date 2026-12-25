@@ -865,6 +865,9 @@ pub enum Action {
         /// Arguments of `cargo test`, after `--`.
         #[arg(last = true)]
         arguments: Vec<OsString>,
+        /// Supervision hook, set only by the supervisor's re-execution.
+        #[arg(long, hide = true)]
+        parent_watch: bool,
     },
 }
 
@@ -955,6 +958,7 @@ pub fn run(action: Action) -> Result<u8> {
             place,
             timeout,
             arguments,
+            ..
         } => Ok(
             match wasm_test(Path::new("."), place, timeout, &arguments, &environment) {
                 Ok(code) => code,

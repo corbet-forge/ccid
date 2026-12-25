@@ -191,9 +191,17 @@ pub fn wasm_test(
         Place::Browser => &[(true, "in the browser")],
         Place::Both => &[(false, "in Node.js"), (true, "in the browser")],
     };
+    // The supervised process hears of a signal to its supervisor through the flag alone.
+    let interrupted = || {
+        received.exit_code().or_else(|| {
+            crate::INTERRUPTED
+                .load(Ordering::SeqCst)
+                .then_some(128 + 15)
+        })
+    };
     for (browser, name) in places {
         // Interrupted while the runner was fetched, or in the run before this one.
-        if let Some(code) = received.exit_code() {
+        if let Some(code) = interrupted() {
             return Ok(code);
         }
         if *browser {
@@ -202,8 +210,8 @@ pub fn wasm_test(
             environment.remove(OsStr::new(BROWSER));
         }
         let (code, passed) = cargo_test(&cargo, repo, arguments, &environment)?;
-        if let Some(interrupted) = received.exit_code() {
-            return Ok(interrupted);
+        if let Some(code) = interrupted() {
+            return Ok(code);
         }
         if code != 0 {
             return Ok(code);
