@@ -65,8 +65,10 @@ and the `proof` that backs the key (`stripped-copy-1`).
 `git ls-files` shows the name of every tracked file and touches none of them: it reads git's index. A check over file
 names therefore has a read-set that says nothing about a new file, and it passes in the proving copy, which holds every
 name. So a narrowed key also binds, in `read_set.names`, the digest of the **path and mode of every file of the commit**
-(from the commit's tree, sorted by path; never from the working folder's index). A file that is added, removed, renamed
-or gets another mode makes the check run once; a changed content outside the read-set does not.
+(from the commit's tree, sorted by path; never from the working folder's index), and **what every link names**: a
+read-set holds the files behind a link and not always the link itself, and a link on the way to a file is in none. A file
+that is added, removed, renamed or gets another mode, and a link that points elsewhere, make the check run once; a changed
+content outside the read-set does not.
 
 A list of names does not cover a check that opens git's objects or packs, which hold every file's content: such a check is
 [measured as the whole tree](measure-inputs.md#what-no-list-of-paths-covers). That holds for measurements made since the

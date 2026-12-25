@@ -17,7 +17,7 @@
 //! * the tree's top-level entries are exactly those the measurement classified: an entry the
 //!   measurement never saw is an input outside the measured set, seen when the check runs.
 //!
-//! The names of all files are bound as well (path and mode, from the commit): `git ls-files` shows
+//! The names of all files are bound as well (path, mode, and what a link names): `git ls-files` shows
 //! every tracked name and touches none of the files, so no read-set can hold them. A new name then
 //! misses, a changed content outside the read-set does not.
 //!
@@ -97,7 +97,7 @@ pub struct ReadSetKey {
     /// root listings narrowed is byte for byte what it was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub root_listed: bool,
-    /// The digest of the path and mode of every file of the commit ([`names_digest`]): what a check
+    /// The digest of the path and mode of every file of the commit, and of what each link names: what a check
     /// that reads git's index sees of the files outside its read-set.
     pub names: String,
 }
@@ -197,21 +197,6 @@ pub(crate) fn listing_digest<'a>(entries: impl IntoIterator<Item = (&'a str, &'a
         hash.update(name.as_bytes());
         hash.update([0]);
         hash.update(kind.as_bytes());
-        hash.update([0]);
-    }
-    format!("{:x}", hash.finalize())
-}
-
-/// The digest of the path and mode of every entry of a commit's tree, sorted by path: the list git's
-/// index holds for a clean checkout of it. `modes` runs parallel to `paths`.
-pub(crate) fn names_digest(paths: &[&str], modes: &[&str]) -> String {
-    let entries: BTreeMap<&str, &str> = paths.iter().copied().zip(modes.iter().copied()).collect();
-    let mut hash = Sha256::new();
-    hash.update(b"tracked-names-1\0");
-    for (path, mode) in entries {
-        hash.update(path.as_bytes());
-        hash.update([0]);
-        hash.update(mode.as_bytes());
         hash.update([0]);
     }
     format!("{:x}", hash.finalize())
@@ -464,9 +449,10 @@ fn tree(reason: impl Into<String>) -> Scope {
 }
 
 /// Decide how `check`'s verdict covers a tree whose entries are `paths` (sorted, as the whole-tree
-/// digest orders them) with their git `modes` (parallel to `paths`). Fails closed: anything that
-/// is not exactly the measured situation is the whole tree.
-pub(crate) fn decide(check: &Check, paths: &[&str], modes: &[&str]) -> Scope {
+/// digest orders them) with their git `modes` (parallel to `paths`); `names` is the digest of what the
+/// index shows of them all. Fails closed: anything that is not exactly the measured situation is the
+/// whole tree.
+pub(crate) fn decide(check: &Check, paths: &[&str], modes: &[&str], names: &str) -> Scope {
     let Some(globs) = check
         .cache_inputs
         .as_ref()
@@ -560,7 +546,7 @@ pub(crate) fn decide(check: &Check, paths: &[&str], modes: &[&str]) -> Scope {
             commands,
             proof: PROOF.to_owned(),
             root_listed: measured.root_listed,
-            names: names_digest(paths, modes),
+            names: names.to_owned(),
         },
         selected,
     }

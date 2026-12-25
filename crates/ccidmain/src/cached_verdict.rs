@@ -384,7 +384,9 @@ impl Prepared {
             .map(|entry| entry.path.as_str())
             .collect();
         let modes: Vec<&str> = self.tree_entries.iter().map(|entry| entry.mode).collect();
-        match crate::narrowing::decide(check, &paths, &modes) {
+        let names =
+            names_digest(&self.root, &self.tree_entries).map_err(|error| error.to_string())?;
+        match crate::narrowing::decide(check, &paths, &modes, &names) {
             crate::narrowing::Scope::ReadSet { key, selected } => {
                 let mut next = self.clone();
                 next.components.tree = digest_of(
@@ -802,13 +804,7 @@ fn digest_of<'a>(root: &Path, entries: impl IntoIterator<Item = &'a TreeEntry>) 
                 failure(format!("Verdict key cannot read {}: {error}", entry.path))
             })?;
             if entry.mode == "120000" {
-                let target = fs::read_link(&full)?;
-                format!(
-                    "link:{}",
-                    target
-                        .to_str()
-                        .ok_or_else(|| failure("Verdict key symlink target requires UTF-8"))?
-                )
+                format!("link:{}", link_target(root, entry)?)
             } else if meta.is_file() {
                 format!("sha256:{}", file_sha256(&full)?)
             } else {
@@ -826,6 +822,33 @@ fn digest_of<'a>(root: &Path, entries: impl IntoIterator<Item = &'a TreeEntry>) 
         hash.update(b"\n");
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+/// The digest of the path and mode of every entry of a commit's tree, in the order of the paths: the list
+/// git's index holds for a clean checkout of it. A link counts with what it names: a list of inputs holds
+/// the files behind a link and not always the link itself, and one on the way to a file is in none.
+fn names_digest(root: &Path, entries: &[TreeEntry]) -> Result<String> {
+    let mut hash = Sha256::new();
+    hash.update(b"tracked-names-1\0");
+    for entry in entries {
+        hash.update(entry.path.as_bytes());
+        hash.update([0]);
+        hash.update(entry.mode.as_bytes());
+        hash.update([0]);
+        if entry.mode == "120000" {
+            hash.update(link_target(root, entry)?.as_bytes());
+        }
+        hash.update([0]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+/// What a link of the tree names.
+fn link_target(root: &Path, entry: &TreeEntry) -> Result<String> {
+    fs::read_link(root.join(&entry.path))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| failure("Verdict key symlink target requires UTF-8"))
 }
 
 #[cfg(test)]
@@ -1766,7 +1789,8 @@ pub(crate) fn prepare_resolved(
     } else {
         "manifest"
     };
-    let scope = crate::narrowing::decide(deciding, &paths, &modes);
+    let names = names_digest(root, &entries)?;
+    let scope = crate::narrowing::decide(deciding, &paths, &modes, &names);
     let (tree, read_set, narrowed, lineage) = match scope {
         crate::narrowing::Scope::ReadSet { key, selected } => {
             event(json!({

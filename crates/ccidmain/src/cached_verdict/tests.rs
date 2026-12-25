@@ -2585,6 +2585,65 @@ fn the_index_of_the_proving_copy_holds_the_names_of_the_commit() {
     assert_eq!(names(copy.path()), names(root));
 }
 
+/// A name anywhere and a mode are part of the key.
+#[test]
+fn the_names_of_all_files_are_bound() {
+    let entry = |path: &str, mode: &'static str| TreeEntry {
+        path: path.to_owned(),
+        mode,
+        submodule: None,
+    };
+    let names = |entries: &[TreeEntry]| names_digest(Path::new("/nonexistent"), entries).unwrap();
+    let bound = names(&[entry("a", "100644"), entry("b/c", "100644")]);
+    for other in [
+        &[entry("a", "100644")][..],
+        &[entry("a", "100755"), entry("b/c", "100644")],
+        &[entry("a", "100644"), entry("b/d", "100644")],
+        &[
+            entry("a", "100644"),
+            entry("b/c", "100644"),
+            entry("b/c.orig", "100644"),
+        ],
+    ] {
+        assert_ne!(names(other), bound);
+    }
+}
+
+/// A link is an input by where it points: a read-set names the files behind it and not always the link
+/// itself (`link/**` does not select `link`), and a link on the way to a file is in none.
+#[cfg(unix)]
+#[test]
+fn a_link_that_points_elsewhere_is_another_key() {
+    use std::os::unix::fs::symlink;
+    let fixture = narrow_fixture("links");
+    let root = fixture.path();
+    let env = environment();
+    symlink("docs", root.join("link")).unwrap();
+    symlink("docs", root.join("common")).unwrap();
+    symlink("../common/guide.md", root.join("src/chain")).unwrap();
+    commit_all(root, "links");
+    let mut declared = check();
+    let globs: Vec<String> = ["src/**", "link/**", "docs/**", "Cargo.toml", ".ci/**"]
+        .map(str::to_owned)
+        .to_vec();
+    let mut provenance = measured_provenance(root, &declared, &globs, false).unwrap();
+    provenance.tool = "a".repeat(40);
+    declared.cache_inputs = Some(globs);
+    declared.cache_inputs_measured = Some(provenance);
+    let first = prepared_for(root, &env, &declared);
+    assert_eq!(first.scope(), "read-set");
+    for link in ["link", "common"] {
+        fs::remove_file(root.join(link)).unwrap();
+        symlink("src", root.join(link)).unwrap();
+        commit_all(root, link);
+        let moved = prepared_for(root, &env, &declared);
+        assert_eq!(moved.scope(), "read-set");
+        assert_ne!(moved.key, first.key, "{link}");
+        git(root, &["revert", "--no-edit", "HEAD"]);
+        assert_eq!(prepared_for(root, &env, &declared).key, first.key);
+    }
+}
+
 /// The key binds the names of the commit. A lock whose content differs leaves them alone; one that was
 /// added or removed without a commit does not, and gets no verdict.
 #[test]
