@@ -59,6 +59,24 @@ enum Action {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Run one command with fixtures declared under `[fixtures.<name>]` started around it, without a check: they start in the given order, stop in reverse (also on failure and on an interrupt), and the exit status is the command's. Nothing is cached.
+    #[cfg(unix)]
+    FixtureRun {
+        /// The repository whose manifest declares the fixtures.
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        #[arg(long, default_value = ".ci/ccid.toml")]
+        manifest: PathBuf,
+        /// The fixtures, in the order to start them.
+        #[arg(required = true, value_name = "NAME")]
+        names: Vec<String>,
+        /// The command, after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+        /// Supervision hook, set only by the supervisor's re-execution.
+        #[arg(long, hide = true)]
+        parent_watch: bool,
+    },
     /// Provision the repository's `[runtime]` into a directory for a later `runtime-run` on a host without the nix daemon (`CCID_RUNTIME_PROVISIONED=<dir>`): the tools with garbage-collector roots, their store paths, the fleet data, and a declared `[toolchain]` in this environment's Rust homes.
     #[cfg(unix)]
     RuntimeProvision {
@@ -536,6 +554,47 @@ fn main() -> ExitCode {
             Ok(code) => return code,
             Err(error) => Err(error),
         },
+        #[cfg(unix)]
+        Action::FixtureRun {
+            repo,
+            manifest,
+            names,
+            command,
+            parent_watch,
+        } => {
+            if let Err(error) =
+                ctrlc::set_handler(|| ccid::INTERRUPTED.store(true, Ordering::SeqCst))
+            {
+                eprintln!("ccid: cannot install cancellation handler: {error}");
+                return ExitCode::from(2);
+            }
+            // Supervised, as checks are: a killed ccid still stops the command and the fixtures.
+            if parent_watch {
+                if let Err(error) = supervision::watch_parent() {
+                    eprintln!("ccid: cannot watch enclosing process: {error}");
+                    return ExitCode::from(2);
+                }
+            } else {
+                // The signals reach this process, not the supervised one: the status is told here.
+                let supervised = ccid::Received::register()
+                    .and_then(|received| Ok((supervision::execute()?, received)));
+                return match supervised {
+                    Ok((status, received)) => ExitCode::from(
+                        received
+                            .exit_code()
+                            .unwrap_or_else(|| status.code().unwrap_or(2) as u8),
+                    ),
+                    Err(error) => {
+                        eprintln!("ccid: cannot supervise fixture-run: {error}");
+                        ExitCode::from(2)
+                    }
+                };
+            }
+            match ccid::fixture_run::run(&repo, &manifest, &names, &command) {
+                Ok(code) => return code,
+                Err(error) => Err(error),
+            }
+        }
         #[cfg(unix)]
         Action::RuntimeProvision {
             repo,

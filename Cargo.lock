@@ -137,6 +137,7 @@ dependencies = [
  "ctrlc",
  "serde_json",
  "sha2 0.10.9",
+ "signal-hook",
  "tempfile",
  "toml 0.8.23",
 ]
@@ -210,9 +211,11 @@ dependencies = [
  "clap",
  "cmnp",
  "process-wrap",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "signal-hook",
  "tempfile",
  "tokio",
  "toml 0.8.23",
@@ -1344,6 +1347,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.2",
  "digest 0.11.3",
+]
+
+[[package]]
+name = "signal-hook"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
 ]
 
 [[package]]

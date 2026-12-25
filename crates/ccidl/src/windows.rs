@@ -1,7 +1,7 @@
 //! Native Windows backend. Release enablement requires native cancellation proof.
 #![forbid(unsafe_code)]
 
-use super::{failure, Result, Runner, INTERRUPTED};
+use super::{failure, Result, Runner};
 use process_wrap::tokio::{ChildWrapper, CommandWrap, JobObject, KillOnDrop};
 use serde_json::json;
 use std::{
@@ -42,7 +42,7 @@ pub(super) fn run(runner: &Runner, argv: &[String], capture: bool) -> Result<Str
             }))
         } else { None };
         let status = loop {
-            if INTERRUPTED.load(Ordering::SeqCst) || Instant::now() >= runner.deadline {
+            if runner.interrupted() || Instant::now() >= runner.deadline {
                 child.0.start_kill()?;
                 // try_wait only proves the parent exited. The owned Job Object,
                 // explicit termination and kill-on-close cover its descendants;

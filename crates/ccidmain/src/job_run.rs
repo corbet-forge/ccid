@@ -1823,7 +1823,7 @@ fn folded_exit(
 
 /// The exit status a code becomes: 0 stays 0, 1 to 255 stay as they are, and every other code (a negative NTSTATUS of
 /// a crash on Windows, a signal number past 127) is a failure, 1, never 0.
-fn exit_byte(code: i32) -> u8 {
+pub(crate) fn exit_byte(code: i32) -> u8 {
     u8::try_from(code).unwrap_or(1)
 }
 

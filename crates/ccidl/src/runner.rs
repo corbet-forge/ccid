@@ -96,6 +96,166 @@ pub struct Runner {
     /// When set, what the commands print is forwarded through this process and the lines that say a test was skipped
     /// are collected here.
     pub notices: Option<crate::notices::Notices>,
+    /// Set for a cleanup command (a fixture's teardown): the time it has at least. An interrupt does not keep it from
+    /// starting; see [`CleanupClock`] for what ends it.
+    pub cleanup: Option<Duration>,
+    /// What the commands write to standard output goes to standard error.
+    stdout_to_stderr: bool,
+}
+
+/// Signals this soon after the first one belong to the same stop: a runner that kills a process group reaches a
+/// command and its supervisor alike, and the supervisor then signals the command once more.
+pub const ONE_STOP: Duration = Duration::from_secs(1);
+
+/// When a cleanup command has to end. In an undisturbed run it has until the run's limit, and at least `grace`. After an
+/// interrupt or a passed limit it has exactly `grace` from then, and a signal of a second stop ends it at once.
+#[cfg(any(unix, test))]
+pub(crate) struct CleanupClock {
+    deadline: Instant,
+    grace: Duration,
+    /// When the stop began: its first signal, or the start of a command that began interrupted.
+    stopped: Option<Instant>,
+}
+
+#[cfg(any(unix, test))]
+impl CleanupClock {
+    fn new(interrupted: bool, limit: Instant, now: Instant, grace: Duration) -> Self {
+        Self {
+            // A passed limit is earlier than `now + grace`, so it gives exactly the grace too.
+            deadline: if interrupted {
+                now + grace
+            } else {
+                limit.max(now + grace)
+            },
+            grace,
+            stopped: interrupted.then_some(now),
+        }
+    }
+
+    /// Take note of a signal; `true` when the command has to end at once.
+    fn signal(&mut self, now: Instant) -> bool {
+        if let Some(stopped) = self.stopped {
+            return now.saturating_duration_since(stopped) > ONE_STOP;
+        }
+        self.stopped = Some(now);
+        self.deadline = now + self.grace;
+        false
+    }
+}
+
+/// The clock of one running cleanup command. It consumes the interrupt flag to see the next signal, and sets it again
+/// when the command is over, so that the run stays interrupted.
+#[cfg(unix)]
+struct Cleanup(CleanupClock);
+
+#[cfg(unix)]
+impl Cleanup {
+    fn start(limit: Instant, grace: Duration) -> Self {
+        let interrupted = INTERRUPTED.swap(false, Ordering::SeqCst);
+        Self(CleanupClock::new(interrupted, limit, Instant::now(), grace))
+    }
+
+    fn another_signal_ends_it(&mut self) -> bool {
+        INTERRUPTED.swap(false, Ordering::SeqCst) && self.0.signal(Instant::now())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if self.0.stopped.is_some() {
+            INTERRUPTED.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// `SIGTERM` to the whole group, ten seconds for its leader, then `SIGKILL` to what is left. `hurry` asks whether to
+/// skip the wait.
+#[cfg(unix)]
+fn end_group(child: &mut OwnedChild, at_once: bool, mut hurry: impl FnMut() -> bool) -> Result<()> {
+    if !at_once {
+        let _ = child.0.signal(15);
+        let grace = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < grace && !hurry() {
+            if child.0.try_wait()?.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _ = child.0.start_kill();
+    let _ = child.0.wait();
+    Ok(())
+}
+
+/// `SIGTERM` to one process.
+#[cfg(unix)]
+pub fn terminate(pid: u32) {
+    if let Some(pid) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    }
+}
+
+/// Which of `SIGINT`, `SIGTERM` and `SIGHUP` arrived, for a command that ends with `128 + signal` once it was
+/// interrupted. Registered beside the caller's handler of [`INTERRUPTED`], not instead of it.
+#[cfg(unix)]
+pub struct Received(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(unix)]
+impl Received {
+    pub fn register() -> std::io::Result<Self> {
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+        let received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for signal in [SIGHUP, SIGINT, SIGTERM] {
+            let number = usize::try_from(signal).map_err(std::io::Error::other)?;
+            signal_hook::flag::register_usize(signal, received.clone(), number)?;
+        }
+        Ok(Self(received))
+    }
+
+    /// `128 + signal` of the latest signal; `None` when none arrived.
+    pub fn exit_code(&self) -> Option<u8> {
+        match self.0.load(Ordering::SeqCst) {
+            0 => None,
+            signal => Some(u8::try_from(128 + signal).unwrap_or(1)),
+        }
+    }
+}
+
+/// Run a caller's prepared command in a process group of its own, as the commands of a check run, and wait for it. An
+/// interrupt ends the whole group, and what the command leaves running ends with it: when this returns, the group is
+/// gone.
+#[cfg(unix)]
+pub fn status_in_group(command: Command) -> std::io::Result<std::process::ExitStatus> {
+    let mut command = CommandWrap::from(command);
+    command.wrap(process_wrap::std::ProcessGroup::leader());
+    let mut child = OwnedChild(command.spawn()?);
+    let group = i32::try_from(child.0.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw);
+    let status = loop {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            end_group(&mut child, false, || false)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            break child.0.wait()?;
+        }
+        if let Some(status) = child.0.try_wait()? {
+            break status;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let _ = child.0.start_kill();
+    // A killed process takes a moment to leave the group; one that another program has to reap is waited for briefly.
+    let gone = Instant::now() + Duration::from_secs(5);
+    while group.is_some_and(|group| rustix::process::test_kill_process_group(group).is_ok())
+        && Instant::now() < gone
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(status)
 }
 /// One forwarding thread of a watched command.
 #[cfg(unix)]
@@ -165,13 +325,18 @@ fn watch(
     child: &mut OwnedChild,
     found: Option<&crate::notices::Notices>,
     last: &std::sync::Arc<std::sync::Mutex<LastLine>>,
+    stdout_to_stderr: bool,
 ) -> Result<Vec<Watcher>> {
     use crate::notices::Watched;
     let (Some(stdout), Some(stderr)) = (child.0.stdout().take(), child.0.stderr().take()) else {
         return Err(failure("Missing piped output"));
     };
     let out = Heard {
-        out: std::io::stdout(),
+        out: if stdout_to_stderr {
+            Box::new(std::io::stderr()) as Box<dyn std::io::Write + Send>
+        } else {
+            Box::new(std::io::stdout())
+        },
         last: last.clone(),
     };
     let err = Heard {
@@ -226,6 +391,8 @@ impl Runner {
             suppress_stderr: false,
             suppress_stdout: false,
             notices: None,
+            cleanup: None,
+            stdout_to_stderr: false,
         })
     }
     /// Keep machine-readable stdout separate from process timing diagnostics.
@@ -240,8 +407,16 @@ impl Runner {
             suppress_stderr: self.suppress_stderr,
             suppress_stdout: self.suppress_stdout,
             notices: self.notices.clone(),
+            cleanup: self.cleanup,
+            stdout_to_stderr: self.stdout_to_stderr,
         }
     }
+    /// Keep standard output to the caller: what the commands print there goes to standard error, as the events do.
+    pub fn with_stdout_to_stderr(mut self) -> Self {
+        self.stdout_to_stderr = true;
+        self.with_stderr_events()
+    }
+
     pub fn with_stderr_events(mut self) -> Self {
         self.events_to_stderr = true;
         self
@@ -271,10 +446,14 @@ impl Runner {
     }
     pub fn run(&self, argv: &[String], capture: bool) -> Result<String> {
         validate_command(argv)?;
-        if INTERRUPTED.load(Ordering::SeqCst) || Instant::now() >= self.deadline {
+        if self.cleanup.is_none() && (self.interrupted() || Instant::now() >= self.deadline) {
             return Err(failure("Check interrupted or total deadline exceeded"));
         }
         self.run_command(argv, capture)
+    }
+
+    pub(crate) fn interrupted(&self) -> bool {
+        self.cleanup.is_none() && INTERRUPTED.load(Ordering::SeqCst)
     }
 
     fn run_command(&self, argv: &[String], capture: bool) -> Result<String> {
@@ -358,6 +537,9 @@ impl Runner {
             Stdio::piped()
         } else if self.suppress_stdout {
             Stdio::null()
+        } else if self.stdout_to_stderr {
+            use std::os::fd::AsFd;
+            Stdio::from(std::io::stderr().as_fd().try_clone_to_owned()?)
         } else {
             Stdio::inherit()
         });
@@ -382,7 +564,7 @@ impl Runner {
         );
         let last = std::sync::Arc::default();
         let watchers = if listen {
-            watch(&mut child, watched, &last)?
+            watch(&mut child, watched, &last, self.stdout_to_stderr)?
         } else {
             Vec::new()
         };
@@ -405,23 +587,29 @@ impl Runner {
         } else {
             None
         };
+        let mut cleanup = self
+            .cleanup
+            .map(|grace| Cleanup::start(self.deadline, grace));
         let status = loop {
-            if INTERRUPTED.load(Ordering::SeqCst) || Instant::now() >= self.deadline {
-                #[cfg(unix)]
-                {
-                    let _ = child.0.signal(15);
-                    let grace = Instant::now() + Duration::from_secs(10);
-                    while Instant::now() < grace {
-                        if child.0.try_wait()?.is_some() {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(20));
-                    }
+            let (over, at_once) = match &mut cleanup {
+                Some(cleanup) => {
+                    let at_once = cleanup.another_signal_ends_it();
+                    (at_once || Instant::now() >= cleanup.0.deadline, at_once)
                 }
-                let _ = child.0.start_kill();
-                let _ = child.0.wait();
+                None => (self.interrupted() || Instant::now() >= self.deadline, false),
+            };
+            if over {
+                end_group(&mut child, at_once, || {
+                    cleanup
+                        .as_mut()
+                        .is_some_and(Cleanup::another_signal_ends_it)
+                })?;
                 drain(&watchers);
-                let mut why = if INTERRUPTED.load(Ordering::SeqCst) {
+                let mut why = if self.interrupted()
+                    || cleanup
+                        .as_ref()
+                        .is_some_and(|cleanup| cleanup.0.stopped.is_some())
+                {
                     "interrupted"
                 } else {
                     "time limit: it did not end within CI_TIMEOUT, which is no failed assertion"
@@ -499,6 +687,43 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cleanup_has_its_grace_from_the_interrupt_or_the_passed_limit() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let grace = Duration::from_secs(60);
+        // Undisturbed: the larger of the rest of the limit and the grace.
+        assert_eq!(
+            CleanupClock::new(false, at(3000), at(0), grace).deadline,
+            at(3000)
+        );
+        assert_eq!(
+            CleanupClock::new(false, at(10), at(0), grace).deadline,
+            at(60)
+        );
+        // After an interrupt the limit no longer counts; a passed limit gives the grace from now.
+        assert_eq!(
+            CleanupClock::new(true, at(3000), at(5), grace).deadline,
+            at(65)
+        );
+        assert_eq!(
+            CleanupClock::new(false, at(10), at(100), grace).deadline,
+            at(160)
+        );
+        // A first signal starts the grace; what follows within one second is the same stop.
+        let after = |millis| start + Duration::from_millis(millis);
+        let mut clock = CleanupClock::new(false, at(3000), at(0), grace);
+        assert!(!clock.signal(after(7000)));
+        assert_eq!(clock.deadline, at(67));
+        assert!(!clock.signal(after(7200)));
+        assert_eq!(clock.deadline, at(67));
+        assert!(clock.signal(after(8500)));
+        // A command that begins interrupted counts from its start.
+        let mut clock = CleanupClock::new(true, at(3000), at(0), grace);
+        assert!(!clock.signal(after(200)));
+        assert!(clock.signal(after(1500)));
+    }
 
     #[test]
     #[cfg(unix)]

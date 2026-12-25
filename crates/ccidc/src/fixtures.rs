@@ -19,6 +19,10 @@ use crate::{failure, runner::Runner, Environment, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// The time a teardown has at least; after an interrupt or a passed limit, the time it has.
+const TEARDOWN_GRACE: Duration = Duration::from_secs(60);
 
 pub(crate) const DIR_ENV: &str = "CCID_FIXTURE_DIR";
 pub(crate) const FILE_ENV: &str = "CCID_FIXTURE_ENV";
@@ -101,31 +105,34 @@ pub fn validate(
             }
         }
     }
-    let mut owner: BTreeMap<&str, &str> = BTreeMap::new();
     for (check_name, check) in checks {
-        for (index, used) in check.fixtures.iter().enumerate() {
-            let Some(fixture) = fixtures.get(used) else {
+        validate_use(fixtures, &format!("Check {check_name}"), &check.fixtures)?;
+    }
+    Ok(())
+}
+
+/// The fixtures one run starts: each declared, listed once, and no two exporting the same name.
+/// `user` names the run in the errors.
+pub fn validate_use(
+    fixtures: &BTreeMap<String, Fixture>,
+    user: &str,
+    used: &[String],
+) -> Result<()> {
+    let mut owner: BTreeMap<&str, &str> = BTreeMap::new();
+    for (index, name) in used.iter().enumerate() {
+        let Some(fixture) = fixtures.get(name) else {
+            return Err(failure(format!("{user} uses undeclared fixture {name}")));
+        };
+        if used[..index].contains(name) {
+            return Err(failure(format!("{user} lists fixture {name} twice")));
+        }
+        for variable in &fixture.env {
+            if let Some(other) = owner.insert(variable, name) {
                 return Err(failure(format!(
-                    "Check {check_name} uses undeclared fixture {used}"
+                    "{user}: fixtures {other} and {name} both export {variable}"
                 )));
-            };
-            if check.fixtures[..index].contains(used) {
-                return Err(failure(format!(
-                    "Check {check_name} lists fixture {used} twice"
-                )));
-            }
-            // Two fixtures of one check may not export the same name.
-            for variable in &fixture.env {
-                if let Some(other) = owner.insert(variable, used) {
-                    if other != used.as_str() && check.fixtures.iter().any(|f| f == other) {
-                        return Err(failure(format!(
-                            "Check {check_name}: fixtures {other} and {used} both export {variable}"
-                        )));
-                    }
-                }
             }
         }
-        owner.clear();
     }
     Ok(())
 }
@@ -186,8 +193,8 @@ fn with_fixture_environment(runner: &Runner, started: &Started) -> Runner {
     copy
 }
 
-/// Start the named fixtures with `runner`'s environment. On a failed `setup` the fixtures
-/// already started are stopped before the error returns.
+/// Start the named fixtures with `runner`'s environment; each `setup` also sees what the earlier
+/// ones exported. On a failed `setup` the fixtures already started are stopped before the error returns.
 pub fn start(
     runner: &Runner,
     fixtures: &BTreeMap<String, Fixture>,
@@ -208,9 +215,13 @@ pub fn start(
         .map_err(|error| failure(format!("Fixture {name}: no private directory: {error}")))?;
         let file = dir.path().join("env");
         let mut setup = runner.clone_for_fixture();
+        active.apply(&mut setup.environment);
         crate::set(&mut setup.environment, DIR_ENV, dir.path().as_os_str());
         crate::set(&mut setup.environment, FILE_ENV, file.as_os_str());
-        let outcome = setup.run(&fixture.setup, false).and_then(|_| {
+        let ran = setup
+            .run(&fixture.setup, false)
+            .map_err(|error| failure(format!("Fixture {name} setup failed: {error}")));
+        let outcome = ran.and_then(|_| {
             let text = std::fs::read_to_string(&file)
                 .map_err(|error| failure(format!("Fixture {name} wrote no {FILE_ENV}: {error}")))?;
             parse(name, &fixture.env, &text)
@@ -253,12 +264,18 @@ impl Active {
     }
 
     /// Run every teardown in reverse order and remove the private directories. Every
-    /// teardown runs even when an earlier one fails; the first failure is returned.
+    /// teardown runs even when an earlier one fails; the first failure is returned. A
+    /// teardown also runs after an interrupt and after the run's deadline; a further signal ends
+    /// the one that is running.
     pub fn stop(&mut self, runner: &Runner) -> Result<()> {
         let mut first = None;
         while let Some((started, teardown)) = self.started.pop() {
             if let Some(command) = teardown {
-                let copy = with_fixture_environment(runner, &started);
+                let mut copy = with_fixture_environment(runner, &started);
+                self.apply(&mut copy.environment);
+                copy.cleanup = Some(TEARDOWN_GRACE);
+                // For the platforms whose runner knows no cleanup clock.
+                copy.deadline = copy.deadline.max(Instant::now() + TEARDOWN_GRACE);
                 if let Err(error) = copy.run(&command, false) {
                     first.get_or_insert_with(|| {
                         failure(format!("Fixture {} teardown failed: {error}", started.name))
