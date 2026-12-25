@@ -66,7 +66,7 @@ its own.
 
 ## What no list of paths covers
 
-Two kinds of check are measured as the whole tree, and nothing narrows:
+One kind of check is measured as the whole tree, and nothing narrows:
 
 - **A check that opens an object or a pack of git's, or a file of git's own that this rule does not know.** `git show`,
   `git describe` and `cargo package` do. Such a check may have read any tracked file. What opening a repository reads
@@ -75,7 +75,10 @@ Two kinds of check are measured as the whole tree, and nothing narrows:
   commit id a reference holds is in no key at all. A pack that was only stat'ed was not read; cargo looks at the packs
   that way when it takes the index. The directories asked about are the checkout's, a worktree's own and common one, the
   staged copy's, and those of the repositories whose objects this one borrows (`clone --shared`).
-- **A check that sets up an `io_uring`.** The files it opens there make no system call, so the trace does not show them.
+
+What a program opens through an `io_uring` makes no system call, so the trace does not show it and the list lacks it.
+The [proving run](verdicts.md#what-the-proving-run-opened) does see it, and such a list is never proven. Setting up a
+ring says nothing: Node does at every start and opens its files by system calls.
 
 ## Limits
 

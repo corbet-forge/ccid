@@ -286,8 +286,6 @@ fn returned_path(rest: &str) -> Option<Vec<u8>> {
 pub(crate) enum Event {
     /// A child process was created.
     Clone(u32),
-    /// An `io_uring` was set up: what the process opens through it makes no system call.
-    Ring,
     /// A successful `execve`; `Some(stage)` when its environment carries the check marker.
     Exec(Option<PathBuf>),
     /// The current directory changed (relative: to the previous one).
@@ -312,10 +310,6 @@ pub(crate) fn events(text: &str) -> Vec<Event> {
         let Some((arguments, rest)) = arguments(line) else {
             continue;
         };
-        if name == "io_uring_setup" {
-            out.push(Event::Ring);
-            continue;
-        }
         let Some(succeeded) = outcome(rest) else {
             continue;
         };
@@ -451,8 +445,6 @@ pub(crate) struct Observed {
     pub paths: Vec<(PathBuf, Seen)>,
     /// Where the check ran, when that is a staged copy.
     pub stages: BTreeSet<PathBuf>,
-    /// One of them set up an `io_uring`: the trace may miss files it opened.
-    pub ring: bool,
 }
 
 /// The observations of the check's own processes, from per-process traces keyed by pid. The
@@ -485,7 +477,6 @@ pub(crate) fn check_observations(traces: &BTreeMap<u32, Vec<Event>>, start_cwd: 
         for event in events {
             match event {
                 Event::Clone(child) => pending.push((*child, cwd.clone(), inside)),
-                Event::Ring => observed.ring |= inside,
                 Event::Exec(stage) => {
                     if let Some(stage) = stage {
                         inside = true;
@@ -783,7 +774,7 @@ mod run {
         }
         command.arg("-o").arg(prefix).args([
             "-e",
-            "trace=%file,getdents,getdents64,fchdir,clone,clone3,fork,vfork,io_uring_setup",
+            "trace=%file,getdents,getdents64,fchdir,clone,clone3,fork,vfork",
             "--",
         ]);
         command
@@ -874,13 +865,8 @@ mod run {
                 "git does not name the repository's directories".into(),
             ));
         };
-        let whole_tree = if reads_content(&observed.paths, &directories) {
-            Some("the check opens files of git's own that may hold any tracked content")
-        } else if observed.ring {
-            Some("the check sets up an io_uring, and what it opens there is in no trace")
-        } else {
-            None
-        };
+        let whole_tree = reads_content(&observed.paths, &directories)
+            .then_some("the check opens files of git's own that may hold any tracked content");
         let mut roots = vec![request.root.to_path_buf()];
         roots.extend(observed.stages.iter().cloned());
         let inputs = generalise(&observed.paths, &roots, request.depth)?;

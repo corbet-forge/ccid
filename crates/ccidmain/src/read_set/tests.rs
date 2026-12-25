@@ -333,19 +333,6 @@ fn truncated_failed_and_unfinished_lines_are_handled() {
 }
 
 #[test]
-fn a_process_of_the_check_that_sets_up_an_io_uring_is_noted() {
-    let ring = "io_uring_setup(64, {flags=0}) = 5<anon_inode:[io_uring]>\n";
-    assert_eq!(events(ring), [Event::Ring]);
-    let observed = |pid: u32| {
-        let mut traces = traces();
-        traces.get_mut(&pid).unwrap().push(Event::Ring);
-        check_observations(&traces, Path::new("/")).ring
-    };
-    assert!(observed(12), "a process of the check");
-    assert!(!observed(10), "ccid itself, outside the check");
-}
-
-#[test]
 fn a_file_of_gits_own_that_may_hold_tracked_content_is_told_from_the_others() {
     let common = PathBuf::from("/work/repo/.git");
     let worktree = common.join("worktrees/lane");

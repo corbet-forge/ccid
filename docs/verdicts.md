@@ -131,7 +131,7 @@ A check that refuses a content (`! grep -q refused docs/guide.md`) or ignores a 
 placeholder. So the run does not only have to pass: every file outside the read-set is watched with inotify, and an
 opening of one means the run has proven nothing.
 
-* **The file is watched, not its name.** A hard link, a link, a bind mount, `/proc/self/fd` and a folder opened before
+* **The file is watched, not its name.** An `io_uring`, a hard link, a link, a bind mount, `/proc/self/fd` and a folder opened before
   the watch stood all lead to the same file. A file that the check makes is not one that was left out; to make a copy of
   one that was, it has to open it. A read counts too, for a descriptor the caller opened before the run.
 * **Watched are** the copy, the staged copy of a floated run, git's object with the placeholder content (`git show`

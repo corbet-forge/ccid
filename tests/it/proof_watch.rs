@@ -325,6 +325,43 @@ fn a_file_is_seen_when_another_namespace_opens_it() {
     }
 }
 
+/// Opens and reads the file it is given through an `io_uring`: no system call names the file.
+const RING: &str = r#"import ctypes, mmap, os, struct, sys
+call = ctypes.CDLL(None, use_errno=True).syscall
+parameters = ctypes.create_string_buffer(120)
+ring = call(425, 4, parameters)
+assert ring >= 0, os.strerror(ctypes.get_errno())
+sq = struct.unpack_from("10I", parameters, 40)
+cq = struct.unpack_from("10I", parameters, 80)
+entries = struct.unpack_from("I", parameters, 0)[0]
+rings = mmap.mmap(ring, max(sq[6] + 4 * entries, cq[5] + 16 * 2 * entries), offset=0)
+work = mmap.mmap(ring, 64 * entries, offset=0x10000000)
+path = ctypes.create_string_buffer(sys.argv[1].encode())
+struct.pack_into("BBHiQQII", work, 0, 18, 0, 0, -100, 0, ctypes.addressof(path), 0, 0)
+struct.pack_into("I", rings, sq[6], 0)
+struct.pack_into("I", rings, sq[1], 1)
+assert call(426, ring, 1, 1, 1, None, 0) == 1
+file = struct.unpack_from("i", rings, cq[5] + 8)[0]
+assert file >= 0, os.strerror(-file)
+print(os.read(file, 99))
+"#;
+
+/// The tracer cannot see such an opening, the watch does.
+#[test]
+#[ignore = "needs python3 and io_uring"]
+fn a_file_is_seen_when_an_io_uring_opens_it() {
+    let fixture = Measured::new();
+    let ring = fixture.temp.path().join("ring.py");
+    fs::write(&ring, RING).unwrap();
+    fixture.edit(&format!(
+        "python3 -I {} docs/guide.md >/dev/null",
+        ring.display()
+    ));
+    let (passed, text) = fixture.run();
+    assert!(passed, "{text}");
+    assert!(text.contains("the check opened docs/guide.md"), "{text}");
+}
+
 /// The system's limit of watches is reached half way: no proof is tried, and the read-set is not to blame.
 #[test]
 #[ignore = "needs strace"]

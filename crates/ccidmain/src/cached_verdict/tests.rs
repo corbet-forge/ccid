@@ -2178,7 +2178,7 @@ fn stub_ccid(directory: &Path) {
 
 /// A `strace` on PATH for the traced run. It is no tracer: it runs the check's script itself and
 /// writes the trace of what the test says the check read (`strace-reads`, one path per line;
-/// `LISTROOT` lists the repository root, `RING` sets up an `io_uring`). `strace-mode` is `ok`, `broken` (the tracer cannot run
+/// `LISTROOT` lists the repository root). `strace-mode` is `ok`, `broken` (the tracer cannot run
 /// here), or `red` (whatever runs under it fails). Every traced check run leaves a line in
 /// `strace-traced`, every call its arguments in
 /// `strace-log`. The probe (`... -- true`) succeeds in the `ok` mode and leaves no trace line.
@@ -2220,8 +2220,6 @@ stage=$(cat "$here/strace-stage" 2>/dev/null || echo /nonexistent/stage)
   while read -r name; do
     if [ "$name" = LISTROOT ]; then
       printf 'getdents64(3<%s>, 0x7f0000 /* 3 entries */, 32768) = 80\n' "$root"
-    elif [ "$name" = RING ]; then
-      printf 'io_uring_setup(64, {flags=0}) = 5<anon_inode:[io_uring]>\n'
     elif [ -n "$name" ]; then
       case "$name" in /*) file=$name ;; *) file=$root/$name ;; esac
       printf 'openat(AT_FDCWD<%s>, "%s", O_RDONLY) = 3<%s>\n' "$root" "$name" "$file"
@@ -2588,7 +2586,7 @@ fn a_check_that_reads_objects_is_keyed_on_the_whole_tree() {
     assert_eq!(run.traced(), 1);
 }
 
-/// What git's objects hold and what an `io_uring` reads is on no list, wherever the objects lie: in the
+/// What git's objects hold is on no list, wherever the objects lie: in the
 /// common directory of a worktree, behind a link, in a staged copy, or in a repository they are borrowed from.
 #[cfg(unix)]
 #[test]
@@ -2629,10 +2627,6 @@ fn a_trace_that_no_list_covers_is_the_whole_tree() {
     };
     assert!(narrows(&root, ".git/index"));
     assert!(!narrows(&root, &pack(&root.join(".git"))));
-    assert!(!narrows(&root, "RING"));
-    for call in run.tracer_calls() {
-        assert!(call.contains("io_uring_setup"), "{call}");
-    }
     // The stage the tracer's stand-in names.
     assert!(!narrows(
         &root,
