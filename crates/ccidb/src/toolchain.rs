@@ -345,11 +345,12 @@ fn acquire(file: &File, mode: Mode, timeout: Duration, what: &str) -> Result<()>
 }
 
 fn open_lock(path: &Path) -> Result<File> {
-    Ok(OpenOptions::new()
+    OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path)?)
+        .open(path)
+        .map_err(|error| failure(format!("cannot open the lock {}: {error}", path.display())))
 }
 
 /// The main toolchain lock, held shared. Dropping it releases the lock.

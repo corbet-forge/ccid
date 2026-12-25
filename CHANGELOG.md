@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- When the preparation of `[runtime]` is refused by the file system, the message names the file: the lock of the job state, the lock of the toolchains, or the folder it could not create.
 - `float` no longer re-chooses the edges of foreign packages whose version does not change: it replaces only the commit behind `#` of a moved source in the copied lock and lets Cargo judge that lock (`cargo update --workspace --locked`); accepted, that is the result. Any refusal falls back to the former `cargo update -p` on the committed lock restored byte for byte, its result standing as Cargo wrote it; in that fallback Cargo may still re-choose edges of foreign packages, as before.
 
 ## 0.1.3 — 2026-12-25

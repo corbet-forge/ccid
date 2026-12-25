@@ -494,7 +494,13 @@ mod setup {
             .create(true)
             .truncate(false)
             .write(true)
-            .open(&path)?;
+            .open(&path)
+            .map_err(|error| {
+                failure(format!(
+                    "[runtime] cannot open the state lock {}: {error}",
+                    path.display()
+                ))
+            })?;
         let deadline = Instant::now() + timeout;
         let mut told = false;
         loop {
@@ -1133,8 +1139,14 @@ mod setup {
         fleet_pairs: &[(String, String)],
     ) -> Result<Setup> {
         let (state, toolchains) = layout(environment, repository_url)?;
-        fs::create_dir_all(&state)?;
-        fs::create_dir_all(&toolchains)?;
+        for dir in [&state, &toolchains] {
+            fs::create_dir_all(dir).map_err(|error| {
+                failure(format!(
+                    "[runtime] cannot create {}: {error}",
+                    dir.display()
+                ))
+            })?;
+        }
         let timeout = timeout(environment)?;
         let Some(state_lock) = lock_state(&state, timeout)? else {
             return Ok(Setup::Refused(format!(

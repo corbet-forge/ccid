@@ -212,6 +212,18 @@ mod unix {
     }
 
     #[test]
+    fn a_state_the_file_system_refuses_is_named() {
+        let state = tempfile::tempdir().unwrap();
+        let lock = state.path().join("lock");
+        std::fs::create_dir(&lock).unwrap();
+        let error = lock_state(state.path(), Duration::ZERO)
+            .unwrap_err()
+            .to_string();
+        let expected = format!("[runtime] cannot open the state lock {}: ", lock.display());
+        assert!(error.starts_with(&expected), "{error}");
+    }
+
+    #[test]
     fn the_state_lock_is_shared_by_jobs_and_waits_only_for_a_script() {
         use std::fs::{OpenOptions, TryLockError};
         let state = tempfile::tempdir().unwrap();

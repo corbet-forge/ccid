@@ -46,6 +46,18 @@ fn target_pairs_split_at_the_first_colon() {
 }
 
 #[test]
+fn a_lock_that_cannot_be_opened_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("install.lock.gate");
+    fs::create_dir(&path).unwrap();
+    let error = open_lock(&path).unwrap_err().to_string();
+    assert!(
+        error.starts_with(&format!("cannot open the lock {}: ", path.display())),
+        "{error}"
+    );
+}
+
+#[test]
 fn lock_wait_times_out_and_is_released_by_drop() {
     let dir = std::env::temp_dir().join(format!("ccid-tc-unit-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
