@@ -2626,6 +2626,13 @@ fn a_trace_that_no_list_covers_is_the_whole_tree() {
         pack.to_str().unwrap().to_owned()
     };
     assert!(narrows(&root, ".git/index"));
+    // What a ring does is in no trace: every traced run is refused one.
+    for call in run.tracer_calls() {
+        assert!(
+            call.contains("-e inject=io_uring_setup:error=ENOSYS"),
+            "{call}"
+        );
+    }
     assert!(!narrows(&root, &pack(&root.join(".git"))));
     // The stage the tracer's stand-in names.
     assert!(!narrows(

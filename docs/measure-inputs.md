@@ -76,9 +76,10 @@ One kind of check is measured as the whole tree, and nothing narrows:
   that way when it takes the index. The directories asked about are the checkout's, a worktree's own and common one, the
   staged copy's, and those of the repositories whose objects this one borrows (`clone --shared`).
 
-What a program opens through an `io_uring` makes no system call, so the trace does not show it and the list lacks it.
-The [proving run](verdicts.md#what-the-proving-run-opened) does see it, and such a list is never proven. Setting up a
-ring says nothing: Node does at every start and opens its files by system calls.
+What a program does through an `io_uring` makes no system call, so no trace shows it. The tracer therefore refuses a ring
+(`ENOSYS`, as a system without one does), and a program that can do without, as Node can, makes system calls instead. A
+check with a program that cannot fails here, and the message names the ring: it has no measured read-set and keys the whole
+tree. When the verdict store measures by itself, such a failure decides nothing, the check runs once more without the tracer.
 
 ## Limits
 

@@ -187,3 +187,66 @@ fn measure_inputs_narrows_nothing_for_a_check_that_reads_objects() {
     assert_eq!(line["narrowed"], false, "{text}");
     assert_eq!(line["cache_inputs"], serde_json::Value::Null, "{text}");
 }
+
+/// Asks an `io_uring` for the size of the file it is given, or the system when it gets no ring and may
+/// do without.
+const RING: &str = r#"import ctypes, errno, mmap, os, struct, sys
+call = ctypes.CDLL(None, use_errno=True).syscall
+parameters = ctypes.create_string_buffer(120)
+ring = call(425, 4, parameters)
+if ring < 0:
+    assert ctypes.get_errno() == errno.ENOSYS and sys.argv[2] == "optional"
+    print(os.stat(sys.argv[1]).st_size)
+    sys.exit()
+sq = struct.unpack_from("10I", parameters, 40)
+cq = struct.unpack_from("10I", parameters, 80)
+entries = struct.unpack_from("I", parameters, 0)[0]
+rings = mmap.mmap(ring, max(sq[6] + 4 * entries, cq[5] + 16 * 2 * entries), offset=0)
+work = mmap.mmap(ring, 64 * entries, offset=0x10000000)
+path = ctypes.create_string_buffer(sys.argv[1].encode())
+answer = ctypes.create_string_buffer(256)
+struct.pack_into("BBHiQQIIQ", work, 0, 21, 0, 0, -100, ctypes.addressof(answer), ctypes.addressof(path), 0x200, 0, 0)
+struct.pack_into("I", rings, sq[6], 0)
+struct.pack_into("I", rings, sq[1], 1)
+assert call(426, ring, 1, 1, 1, None, 0) == 1
+result = struct.unpack_from("i", rings, cq[5] + 8)[0]
+assert result == 0, os.strerror(-result)
+print(struct.unpack_from("Q", answer, 40)[0])
+"#;
+
+/// A size asked for through a ring makes no system call. Without a ring the program asks the system, and a
+/// program that cannot do without fails for a reason the message names.
+#[test]
+#[ignore]
+fn measure_inputs_refuses_an_io_uring() {
+    let script = tempfile::NamedTempFile::new().unwrap();
+    fs::write(script.path(), RING).unwrap();
+    let check = |need: &str| {
+        format!(
+            "cat src/a.txt >/dev/null && test $(python3 -I {} docs/guide.md {need}) = 6",
+            script.path().display()
+        )
+    };
+    // The program itself works, and does use its ring outside.
+    let temp = fixture("true");
+    let size = Command::new("python3")
+        .arg("-I")
+        .arg(script.path())
+        .args(["docs/guide.md", "needed"])
+        .current_dir(temp.path().join("repo"))
+        .output()
+        .unwrap();
+    assert_eq!(size.stdout, b"6\n", "{size:?}");
+
+    let (code, line, text) = measure(&fixture(&check("optional")));
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        line["cache_inputs"],
+        serde_json::json!([".ci/**", "docs/**", "src/**"]),
+        "{text}"
+    );
+    let (code, line, text) = measure(&fixture(&check("needed")));
+    assert_eq!(code, Some(1), "{text}");
+    assert_eq!(line["measured"], false, "{text}");
+    assert!(text.contains("it asked for an io_uring"), "{text}");
+}

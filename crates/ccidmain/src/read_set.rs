@@ -751,7 +751,7 @@ mod run {
     /// What a traced run yields.
     pub(crate) enum Traced {
         /// The check failed under the tracer; its reads say nothing about a passing run.
-        Failed(ExitStatus),
+        Failed(String),
         /// The check passed but none of its processes could be traced.
         Unmeasured(String),
         /// The check passed: what it touched, as `cache_inputs` globs, and whether it listed the
@@ -774,7 +774,10 @@ mod run {
         }
         command.arg("-o").arg(prefix).args([
             "-e",
-            "trace=%file,getdents,getdents64,fchdir,clone,clone3,fork,vfork",
+            "trace=%file,getdents,getdents64,fchdir,clone,clone3,fork,vfork,io_uring_setup",
+            // What a program does through a ring is in no trace. Refused one, it makes system calls.
+            "-e",
+            "inject=io_uring_setup:error=ENOSYS",
             "--",
         ]);
         command
@@ -829,13 +832,31 @@ mod run {
                 ))
             })?;
         if !status.success() {
-            return Ok(Traced::Failed(status));
+            return Ok(Traced::Failed(failed(status, &traces)));
         }
         // The check has passed; whatever goes wrong from here says nothing about the check.
         Ok(match generalise_trace(request, &traces) {
             Ok(traced) => traced,
             Err(error) => Traced::Unmeasured(error.to_string()),
         })
+    }
+
+    /// How the traced check ended, and what the tracer may have to do with it.
+    fn failed(status: ExitStatus, traces: &Path) -> String {
+        let refused = fs::read_dir(traces).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                fs::read(entry.path()).is_ok_and(|text| {
+                    String::from_utf8_lossy(&text)
+                        .lines()
+                        .any(|line| line.starts_with("io_uring_setup("))
+                })
+            })
+        });
+        if refused {
+            format!("{status}; it asked for an io_uring, which the tracer refuses")
+        } else {
+            status.to_string()
+        }
     }
 
     /// The observations in the per-process traces of a passing check, as `cache_inputs` globs.
