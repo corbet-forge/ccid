@@ -626,6 +626,10 @@ fn git_raw(root: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// The commit whose tree is judged. Explicit `--commit` wins, then `CI_COMMIT_SHA`, then HEAD.
+///
+/// It must have the tree that is checked out: a key names the commit's files, the check sees those that
+/// are there. The trees are compared and not the ids, so a snapshot or a restacked commit is as good.
+/// Uncommitted changes to tracked files are refused where the key is made (`applicable`).
 pub fn commit(root: &Path, explicit: Option<&str>, environment: &Environment) -> Result<String> {
     let commit = match explicit {
         Some(commit) => commit.to_owned(),
@@ -642,7 +646,14 @@ pub fn commit(root: &Path, explicit: Option<&str>, environment: &Environment) ->
         git(
             root,
             &["rev-parse", "--verify", &format!("{commit}^{{commit}}")],
-        )?;
+        )
+        .map_err(|_| failure(format!("Commit {commit} is not in this checkout")))?;
+        let tree = |of: &str| git(root, &["rev-parse", "--verify", &format!("{of}^{{tree}}")]);
+        if tree(&commit)? != tree("HEAD")? {
+            return Err(failure(format!(
+                "Commit {commit} has another tree than the one checked out"
+            )));
+        }
     }
     Ok(commit)
 }

@@ -76,6 +76,9 @@ fn plan(
     // The key names the resolved dependency commits, so the caller floated exactly like a run
     // (Cargo only, in a copy, no check) before a plan can answer hit or miss.
     let prepared = cached_verdict::commit(root, None, environment)
+        .inspect_err(|error| {
+            event(json!({"event": "verdict-disabled", "reason": error.to_string()}));
+        })
         .map(|commit| {
             cached_verdict::prepare_selection(
                 root,
@@ -305,7 +308,7 @@ fn run_selection(
     manifest: &Path,
     selectors: &[String],
     plan_only: bool,
-    force: bool,
+    mut force: bool,
     require_hit: bool,
     mut environment: Environment,
 ) -> Result<()> {
@@ -475,10 +478,21 @@ fn run_selection(
                     }
                 }
             }
-            Err(error) => event(json!({
-                "event": "verdict-disabled",
-                "reason": error.to_string(),
-            })),
+            Err(error) => {
+                // The commit named is not the tree that is here: no store of passes is asked or told
+                // anything, the executor's result cache included. Without a commit named (a folder
+                // that is no repository) that cache still keys the files themselves.
+                let named = value(&environment, "CI_COMMIT_SHA").is_some();
+                force |= named;
+                event(json!({
+                    "event": "verdict-disabled",
+                    "reason": if named {
+                        format!("{error}: the checks run, and no stored pass is read or written")
+                    } else {
+                        error.to_string()
+                    },
+                }));
+            }
         }
     }
     let misses: Vec<String> = selected

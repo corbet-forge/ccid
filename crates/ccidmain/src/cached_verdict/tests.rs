@@ -3808,3 +3808,60 @@ fn a_profile_setting_of_the_environment_is_in_the_key() {
     assert_ne!(asked.key, made.key);
     assert_eq!(lookup(&asked, &plain).status, Status::Miss);
 }
+
+/// A run may be told another commit than the one that is checked out (`CI_COMMIT_SHA`). Its key names
+/// that commit's files while the check sees all that are there, so a stored pass may neither answer
+/// such a run nor come out of it. What counts is the tree: a commit with the same one is the same.
+#[cfg(unix)]
+#[test]
+fn a_commit_with_another_tree_than_the_checkout_reads_and_stores_no_pass() {
+    let run = ProofRun::new("other-tree");
+    let root = run.root();
+    let store = || {
+        fs::read_dir(run.directory()).map_or(0, |entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "json"))
+                .count()
+        })
+    };
+    let told = |commit: &str| {
+        let mut env = run.env.clone();
+        env.insert("CI_COMMIT_SHA".into(), commit.into());
+        proof_run(root, &env)
+    };
+    fs::write(root.join(".ci/check.sh"), script("test ! -e src/refused")).unwrap();
+    commit_all(root, "refuses a file");
+    proof_run(root, &run.env).unwrap();
+    assert_eq!((run.runs(), store()), (1, 1));
+    let good = commit(root, None, &run.env).unwrap();
+
+    // The same tree under another commit id: a hit.
+    git(
+        root,
+        &["commit", "--quiet", "--allow-empty", "-m", "restacked"],
+    );
+    let same = commit(root, None, &run.env).unwrap();
+    git(root, &["checkout", "--quiet", "--detach", &good]);
+    assert_ne!(same, good);
+    told(&same).unwrap();
+    assert_eq!((run.runs(), store()), (1, 1));
+
+    // The checkout holds a file the commit named does not: that commit's pass does not answer for it.
+    fs::write(root.join("src/refused"), "").unwrap();
+    commit_all(root, "broken");
+    let broken = commit(root, None, &run.env).unwrap();
+    assert!(
+        told(&good).is_err(),
+        "the stored pass answered for another tree"
+    );
+    assert_eq!((run.runs(), store()), (2, 1));
+
+    // The other way round: the good files pass, and nothing is stored for the broken commit.
+    git(root, &["checkout", "--quiet", "--detach", &good]);
+    told(&broken).unwrap();
+    assert_eq!((run.runs(), store()), (3, 1));
+    // A commit this checkout does not have.
+    told(&"1".repeat(40)).unwrap();
+    assert_eq!((run.runs(), store()), (4, 1));
+}

@@ -207,6 +207,11 @@ What stays whole-tree even for a narrowed key:
 
 * **The preconditions.** A working tree that differs from the commit, or holds an untracked
   file, outside the read-set is still refused: the check could read it and the key cannot name it.
+* **The commit is the one checked out.** The key takes the names of the files from the commit it is
+  told (`CI_COMMIT_SHA`, else `HEAD`), and the check sees the files that are there. If the two trees
+  differ, or the checkout does not have the commit, the checks run and no stored pass is read or
+  written, the executor's included (`verdict-disabled` says so). Trees are compared, not commit ids:
+  a snapshot or a restacked commit with the same tree is a hit.
 * **The post-run guard.** A verdict is recorded only if, after the run, the whole tree digest is
   unchanged as well as the narrowed one: a check that wrote anywhere in the tree leaves no pass.
 * **The lock scan.** Git dependencies are read from every `Cargo.lock` as before.
