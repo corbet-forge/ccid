@@ -2214,8 +2214,9 @@ sh .ci/check.sh
 code=$?
 [ $code -ne 0 ] || RECEIPT_LINE
 root=$(pwd)
+stage=$(cat "$here/strace-stage" 2>/dev/null || echo /nonexistent/stage)
 {
-  printf 'execve("/bin/sh", ["sh", ".ci/check.sh"], ["PATH=/usr/bin", "CCID_TARGET_LOCK_HELD=/nonexistent/stage"]) = 0\n'
+  printf 'execve("/bin/sh", ["sh", ".ci/check.sh"], ["PATH=/usr/bin", "CCID_TARGET_LOCK_HELD=%s"]) = 0\n' "$stage"
   while read -r name; do
     if [ "$name" = LISTROOT ]; then
       printf 'getdents64(3<%s>, 0x7f0000 /* 3 entries */, 32768) = 80\n' "$root"
@@ -2681,6 +2682,13 @@ fn a_trace_that_no_list_covers_is_the_whole_tree() {
     fs::rename(place("shared/.git"), place("store")).unwrap();
     std::os::unix::fs::symlink(place("store"), place("shared/.git")).unwrap();
     assert!(!narrows(&place("shared"), &pack(&place("store"))));
+
+    // A staged copy below a link: the trace names the real place.
+    let stage = place("stage/.ccid/source-v1/.git");
+    fs::create_dir_all(&stage).unwrap();
+    std::os::unix::fs::symlink(place("stage"), place("via")).unwrap();
+    fs::write(bin.join("strace-stage"), text(&place("via"))).unwrap();
+    assert!(!narrows(&root, &pack(&stage)));
 
     // Git does not say where its files are: nothing is known of the reads.
     fs::remove_file(place("shared/.git")).unwrap();

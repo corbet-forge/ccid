@@ -150,7 +150,8 @@ opening of one means the run has proven nothing.
   smaller read-set. The read-set measured next holds what it opens.
 
 Not seen: a size. A check that only stats a file outside its read-set gets the placeholder's size and is not told apart.
-Neither is git asked about the checkout by an absolute path written into the script.
+Neither is git asked about the checkout by an absolute path written into the script, nor a program that is no child of
+the check (a container service) and opens a file after the run.
 
 #### Re-measuring a stale read-set
 
