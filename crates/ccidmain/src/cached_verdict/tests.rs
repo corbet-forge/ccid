@@ -2045,7 +2045,7 @@ fn the_proving_copy_keeps_the_read_set_and_fills_every_other_file_with_placehold
     assert!(!dir.join("docs/optional.md").exists());
     assert!(!dir.join("target").exists());
     // The copy is a repository of its own, committed and clean.
-    assert_eq!(git_text(dir, &["rev-parse", "HEAD"]), copy.commit);
+    assert!(is_hex(&git_text(dir, &["rev-parse", "HEAD"]), 40));
     assert!(git_text(dir, &["status", "--porcelain"]).is_empty());
     let (files, of) = entry.read_set_size().unwrap();
     assert_eq!(
@@ -2450,34 +2450,24 @@ fn a_check_that_passes_in_the_proving_copy_proves_its_read_set_and_one_that_fail
     );
 }
 
-/// The proving copy has a commit of its own. A check that is told the commit it runs on is told that one.
+/// The proving copy has a commit of its own, so its run is never told the one judged. A check that asks for a
+/// commit id gets no verdict at all.
 #[cfg(unix)]
 #[test]
-fn the_commit_a_proving_run_is_told_is_the_one_of_its_copy() {
+fn a_proving_run_is_not_told_the_commit_judged() {
     let mut run = ProofRun::new("copy-commit");
-    let root = run.root();
-    let mut declared = run.checks["verify"].clone();
-    let measured = declared.cache_inputs_measured.clone().unwrap().commands;
-    declared.cache_env = vec!["CI_COMMIT_SHA".into()];
-    let manifest = root.join(".ci/ccid.toml");
-    let text = fs::read_to_string(&manifest)
-        .unwrap()
-        .replace("cache_tools", "cache_env = ['CI_COMMIT_SHA']\ncache_tools")
-        .replace(
-            &measured,
-            &crate::narrowing::commands_digest(&declared).unwrap(),
-        );
-    fs::write(manifest, text).unwrap();
     fs::write(
-        root.join(".ci/check.sh"),
-        script("[ \"$CI_COMMIT_SHA\" = \"$(git rev-parse HEAD)\" ]"),
+        run.root().join(".ci/check.sh"),
+        script("! env | grep -q \"^CI_.*$(printf SHA)=\""),
     )
     .unwrap();
-    commit_all(root, "the check asks for its commit");
-    let head = commit(root, None, &run.env).unwrap();
+    commit_all(run.root(), "the check looks at its environment");
+    let head = commit(run.root(), None, &run.env).unwrap();
     run.env.insert("CI_COMMIT_SHA".into(), head.into());
     proof_run(run.root(), &run.env).unwrap();
     assert_eq!(run.runs(), 1, "proven in the copy, no second run");
+    let record = read_record(&run.directory(), &run.narrowed().key).unwrap();
+    assert!(record.is_some_and(|record| record.proof.is_some()));
 }
 
 /// A cached run gets the declared variables only, so its pass holds wherever they are the same. The proving

@@ -468,9 +468,6 @@ impl Prepared {
 /// runs to prove, on that run, that the read-set suffices (see `narrowing`).
 pub(crate) struct ProvingCopy {
     directory: tempfile::TempDir,
-    /// The copy's own HEAD: the copy is a repository of its own, whose commit differs from the
-    /// one being judged.
-    pub commit: String,
     /// Files with their real content.
     pub files: u64,
     /// Files outside the read-set, present with placeholder content.
@@ -596,7 +593,6 @@ impl Prepared {
             ])?;
         }
         repository(&["commit", "--quiet", "--allow-empty", "-m", "proving copy"])?;
-        let commit = repository(&["rev-parse", "HEAD"])?;
         let kept: BTreeSet<&str> = left_out.iter().map(String::as_str).collect();
         let objects: BTreeSet<PathBuf> = repository(&["ls-files", "--stage", "-z"])?
             .split('\0')
@@ -607,7 +603,6 @@ impl Prepared {
             .collect();
         Ok(ProvingCopy {
             directory,
-            commit,
             files,
             left_out,
             objects: objects.into_iter().collect(),

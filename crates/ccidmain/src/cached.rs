@@ -1013,10 +1013,6 @@ fn prove_narrowed(
     // What a cached run gets: no variable makes this pass that the key does not name.
     let declared = cmnp::inputs::execution_environment(&executor_checks[&entry.check], environment);
     let mut proving = crate::proof_watch::relocated(&declared, root, copy.path());
-    // The copy is a repository of its own: a verified commit names its HEAD, not the commit judged.
-    if proving.contains_key(std::ffi::OsStr::new("CI_COMMIT_SHA")) {
-        proving.insert("CI_COMMIT_SHA".into(), copy.commit.clone().into());
-    }
     let watched = crate::proof_watch::Watched {
         files: &copy.left_out,
         copy: copy.path(),
