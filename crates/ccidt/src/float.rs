@@ -330,14 +330,16 @@ pub(crate) fn resolve_in(
     Ok(Some((resolution, report, scratch)))
 }
 
-/// Resolve the moved packages in a copy of the checkout; every committed lock as it is there
-/// afterwards. For each lock directory, first only the commit behind `#` of every moved source
-/// is replaced and Cargo judges the result (`cargo update --workspace --locked`: it refuses a
-/// lock that would need any change — a changed version field or dependency list included — and
-/// downloads no crate files, only index entries; `cargo metadata --locked` additionally
-/// downloads every crate). Only that refusal falls back to `cargo update -p <spec>…`, after
-/// which the committed edges of unchanged registry packages are put back and Cargo judges
-/// again; any other error stays an error.
+/// Resolve the moved packages in a copy of the checkout. Per lock directory, first only the
+/// commit behind `#` of every moved source is replaced — only when every moved package of
+/// that lock was answered, never partially — and Cargo judges the result
+/// (`cargo update --workspace --locked` refuses any change and downloads only index entries;
+/// `cargo metadata --locked` downloads every crate too). Any failure of that judge falls
+/// back to `cargo update -p <spec>…`, which reports a real network or access error itself:
+/// no wording of the refusal is matched. After the fallback, committed edges of unchanged
+/// registry packages are put back and Cargo judges again offline (all it needs is there
+/// from the call just before); any failure there is an error, a refusal not being safely
+/// tellable from any other offline failure.
 fn update(
     root: &Path,
     scratch: &Path,
@@ -352,7 +354,7 @@ fn update(
     cache::copy_source(root, &stage, true)?;
     let cargo = compile_cache::executable(environment, "cargo")
         .ok_or_else(|| failure("Dependency float cannot find cargo on PATH"))?;
-    let run = |directory: &Path, arguments: &[String]| -> Result<std::process::Output> {
+    let run = |directory: &Path, arguments: &[&str]| -> Result<std::process::Output> {
         Command::new(&cargo)
             .args(arguments)
             .current_dir(directory)
@@ -361,7 +363,17 @@ fn update(
             .output()
             .map_err(|error| failure(format!("Dependency float cannot run cargo: {error}")))
     };
-    let judge = ["update".to_owned(), "--workspace".into(), "--locked".into()];
+    // Judges wear `--color never`. The first is online (a moved git source cargo has not
+    // fetched yet must be reachable to it) and any failure falls back; the second offline.
+    let cannot = |lock: &str, specs: &BTreeSet<String>, stderr: &[u8]| {
+        failure(format!(
+            "Dependency float cannot resolve {} in {lock}: {}",
+            specs.iter().cloned().collect::<Vec<_>>().join(" "),
+            String::from_utf8_lossy(stderr).trim()
+        ))
+    };
+    let judge: [&str; 5] = ["update", "--workspace", "--locked", "--color", "never"];
+    let offline_judge: Vec<&str> = [&judge[..3], &["--offline"], &judge[3..]].concat();
     for (lock, specs) in moved {
         let file = stage.join(relative(lock)?);
         let meta = fs::symlink_metadata(&file)?;
@@ -378,44 +390,36 @@ fn update(
         {
             if let Some(text) = swap_commits(text, lock, answered) {
                 fs::write(&file, &text)?;
-                match run(directory, &judge)? {
-                    accepted if accepted.status.success() => swapped = Some(text),
-                    refused if needs_change(&refused.stderr) => {
-                        fs::write(&file, committed[lock].clone())?;
-                    }
-                    other => {
-                        return Err(failure(format!(
-                            "Dependency float cannot resolve {} in {lock}: {}",
-                            specs.iter().cloned().collect::<Vec<_>>().join(" "),
-                            String::from_utf8_lossy(&other.stderr).trim()
-                        )));
-                    }
+                // Any failure of the judge falls back: `update -p` reports a real network
+                // or access error itself, so no wording of the refusal is matched.
+                if run(directory, &judge)?.status.success() {
+                    swapped = Some(text);
+                } else {
+                    fs::write(&file, committed[lock].clone())?;
                 }
             }
         }
         if swapped.is_some() {
             continue;
         }
-        let mut arguments = vec!["update".to_owned()];
-        for spec in specs {
-            arguments.push("-p".into());
-            arguments.push(spec.clone());
-        }
+        let arguments: Vec<&str> = std::iter::once("update")
+            .chain(specs.iter().flat_map(|spec| ["-p", spec.as_str()]))
+            .collect();
         let output = run(directory, &arguments)?;
         if !output.status.success() {
-            return Err(failure(format!(
-                "Dependency float cannot resolve {} in {lock}: {}",
-                specs.iter().cloned().collect::<Vec<_>>().join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
+            return Err(cannot(lock, specs, &output.stderr));
         }
         if let Some(before) = committed.get(lock) {
             let cargo_lock = fs::read(&file)?;
             if let Some(restored) = restore_edges(before, &cargo_lock) {
                 if restored != cargo_lock {
                     fs::write(&file, &restored)?;
-                    if !run(directory, &judge)?.status.success() {
-                        fs::write(&file, &cargo_lock)?;
+                    // Offline: all it needs is there from the call just before. Any failure
+                    // is an error — a refusal cannot be told apart safely from any other
+                    // offline failure without matching cargo's wording.
+                    let judged = run(directory, &offline_judge)?;
+                    if !judged.status.success() {
+                        return Err(cannot(lock, specs, &judged.stderr));
                     }
                 }
             }
@@ -427,15 +431,6 @@ fn update(
     }
     fs::remove_dir_all(&stage)?;
     Ok(locks)
-}
-
-/// Whether Cargo refused a lock because it would need a change (or a locked version no longer
-/// matches the moved source), as opposed to a network or access failure, which is an error.
-fn needs_change(stderr: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(stderr);
-    text.contains("because --locked was passed")
-        || text.contains("failed to select a version for the requirement")
-            && text.contains("(locked to")
 }
 
 /// The committed lock text with only the commit behind `#` of every answered moved source of
@@ -455,18 +450,23 @@ fn swap_commits(
         let mut rest = out.as_str();
         while let Some(at) = rest.find(&pattern) {
             let commit_start = at + pattern.len();
-            let commit_end = rest[commit_start..]
-                .find(|c: char| !(c.is_ascii_hexdigit()))
-                .map(|n| commit_start + n)
-                .unwrap_or(rest.len());
-            let commit = &rest[commit_start..commit_end];
-            rebuilt.push_str(&rest[..commit_start]);
-            if commit.len() == 40 && ccidl::is_hex(commit, 40) {
-                rebuilt.push_str(head);
-                any = true;
-            } else {
-                rebuilt.push_str(commit);
+            // The commit is exactly 40 hex digits followed by the source's closing quote or
+            // bracket: a longer hex run, or a different terminator, is not this source.
+            let commit_end = commit_start + 40;
+            if commit_end > rest.len()
+                || !ccidl::is_hex(&rest[commit_start..commit_end], 40)
+                || !matches!(
+                    rest[commit_end..].chars().next(),
+                    Some('"' | ']' | ')' | ',')
+                )
+            {
+                rebuilt.push_str(&rest[..commit_start]);
+                rest = &rest[commit_start..];
+                continue;
             }
+            rebuilt.push_str(&rest[..commit_start]);
+            rebuilt.push_str(head);
+            any = true;
             rest = &rest[commit_end..];
         }
         rebuilt.push_str(rest);
@@ -549,10 +549,8 @@ fn restore_edges(before: &[u8], after: &[u8]) -> Option<Vec<u8>> {
     while let Some(at) = rest.find("[[package]]") {
         let (head, tail) = rest.split_at(at);
         out.push_str(head);
-        let end = tail[1..]
-            .find("\n[[package]]")
-            .map(|n| n + 1)
-            .unwrap_or(tail.len());
+        // Cut at the next top-level table (`[[patch.unused]]`, `[metadata]`), not only the next package.
+        let end = tail[1..].find("\n[").map(|n| n + 1).unwrap_or(tail.len());
         let (chunk, next) = tail.split_at(end);
         let restored = block(chunk).and_then(|key| {
             let list = committed_lists.get(&key)?;
@@ -607,12 +605,12 @@ fn replace_dependencies(block: &str, rendered: &str) -> String {
     } else if rendered.is_empty() {
         block.to_owned()
     } else {
-        let mut out = block.to_owned();
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(rendered);
-        out
+        // One newline after the last field, as cargo writes it: no blank line before the next table.
+        format!(
+            "{}\n{}\n",
+            block.trim_end_matches('\n'),
+            rendered.trim_end_matches('\n')
+        )
     }
 }
 

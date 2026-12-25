@@ -19,7 +19,8 @@ const BINARY: &str = env!("CARGO_BIN_EXE_ccid");
 const DEP: &str = "https://forge.example/org/dep";
 const FOREIGN: &str = "https://forge.example/other/x";
 const DEP_SPEC: &str = "update -p git+https://forge.example/org/dep?branch=main#dep@0.1.0";
-const JUDGE: &str = "update --workspace --locked";
+const JUDGE: &str = "update --workspace --locked --color never";
+const OFFLINE_JUDGE: &str = "update --workspace --locked --offline --color never";
 
 fn git(directory: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -947,8 +948,10 @@ fn registry_crate(
 }
 
 /// A consumer of first-party `dep` (git) and the registry packages below, whose
-/// committed lock holds two versions of `shared` and connects `foreign` to
-/// `shared 0.2.0` although `foreign`'s range requirement allows both.
+/// committed lock is rewritten by hand to connect `foreign` to `shared 0.1.0` —
+/// not the edge cargo chooses on its own (`shared 0.2.0`, which both `foreign`'s
+/// range requirement and the consumer's own `shared = "0.2"` allow) — so a plain
+/// `cargo update -p` visibly moves it.
 struct EdgeWorld {
     temp: TempDir,
     channel: PathBuf,
@@ -1073,6 +1076,16 @@ impl EdgeWorld {
             .output()
             .unwrap();
         assert!(generate.status.success(), "{}", text(&generate));
+        // Hand-write the lock so `foreign` points at `shared 0.1.0`: cargo prefers
+        // 0.2.0, so this edge is one a plain update would move. The lock still
+        // resolves (both versions satisfy every requirement in the tree).
+        let generated = fs::read_to_string(world.consumer.join("Cargo.lock")).unwrap();
+        let hand_written = generated.replace("\"shared 0.2.0\",", "\"shared 0.1.0\",");
+        assert_ne!(
+            hand_written, generated,
+            "the fixture rewrites the foreign edge"
+        );
+        fs::write(world.consumer.join("Cargo.lock"), hand_written).unwrap();
         git(&world.consumer, &["init", "-q"]);
         commit_all(&world.consumer, "consumer");
         world
@@ -1213,19 +1226,55 @@ fn dependencies_of(lock: &[u8], name: &str, version: &str) -> Vec<String> {
 }
 
 /// (a) The edge case: `foreign`'s range requirement allows both `shared`
-/// versions in the lock and the committed edge is `shared 0.2.0`; a float of
-/// `dep` must keep that edge. RED on the base commit (today's `cargo update
-/// -p` re-chooses it to `shared 0.1.0`).
+/// versions in the lock and the committed hand-written edge is `shared 0.1.0`,
+/// not the one cargo would choose; a float of `dep` must keep that edge. The
+/// premise shows a plain `cargo update -p` moves it; the hand-written lock
+/// itself is refused by the judge, so the edge is kept by the fallback's
+/// put-back. RED on 924553d7 (no judge, no put-back: `shared 0.2.0`).
 #[test]
 fn float_keeps_a_foreign_edge_its_range_requirement_does_not_force() {
     let world = EdgeWorld::new();
     let committed = world.lock();
     assert_eq!(
         dependencies_of(&committed, "foreign", "0.1.0"),
-        ["shared 0.2.0"],
-        "the fixture connects foreign to the newer shared"
+        ["shared 0.1.0"],
+        "the fixture connects foreign to the older shared, by hand"
     );
     let newest = world.move_dep("0.1.0", "foreign = \"=0.1.0\"\n");
+    // The premise, shown before ccid runs: a plain `cargo update -p` in a copy
+    // of the consumer moves the hand-written edge to cargo's choice.
+    let copy_root = world.temp.path().join("plain-copy");
+    fs::create_dir(&copy_root).unwrap();
+    for entry in ["Cargo.toml", "Cargo.lock", "src", ".cargo"] {
+        let from = world.consumer.join(entry);
+        let to = copy_root.join(entry);
+        if from.is_dir() {
+            fs::create_dir_all(&to).unwrap();
+            for file in fs::read_dir(&from).unwrap() {
+                let file = file.unwrap();
+                fs::copy(file.path(), to.join(file.file_name())).unwrap();
+            }
+        } else {
+            fs::copy(&from, &to).unwrap();
+        }
+    }
+    let plain = Command::new(real_cargo())
+        .args([
+            "update",
+            "-p",
+            "git+https://forge.example/org/dep?branch=main#dep@0.1.0",
+        ])
+        .current_dir(&copy_root)
+        .envs(world.environment())
+        .output()
+        .unwrap();
+    assert!(plain.status.success(), "{}", text(&plain));
+    let plain_lock = fs::read(copy_root.join("Cargo.lock")).unwrap();
+    assert_eq!(
+        dependencies_of(&plain_lock, "foreign", "0.1.0"),
+        ["shared 0.2.0"],
+        "a plain cargo update -p moves the hand-written edge"
+    );
     let (line, resolved) = world.float();
     assert_eq!(line["packages"], 1, "{line}");
     assert_eq!(
@@ -1235,23 +1284,28 @@ fn float_keeps_a_foreign_edge_its_range_requirement_does_not_force() {
     );
     assert_eq!(
         dependencies_of(&resolved, "foreign", "0.1.0"),
-        dependencies_of(&committed, "foreign", "0.1.0"),
-        "the committed edge stays although the requirement allows both"
+        ["shared 0.1.0"],
+        "the hand-written edge stays although the requirement allows both"
     );
     assert_eq!(line["third_party"], serde_json::json!([]), "{line}");
-    let calls = world.cargo_calls();
-    assert!(
-        !calls.iter().any(|call| call.starts_with("update -p")),
-        "the hash swap was judged, no re-resolution ran: {calls:?}"
+    assert_eq!(
+        world.cargo_calls(),
+        [JUDGE, DEP_SPEC, OFFLINE_JUDGE],
+        "the swap was judged, the fallback re-resolved the edge, and the restored edge was judged offline"
     );
 }
 
 /// (b) `dep` moves and adds a new foreign dependency: the swapped lock is
-/// refused, the fallback runs, and a foreign edge Cargo re-chose is put back.
+/// refused, the fallback runs, and the foreign edge cargo re-chose is put back.
 #[test]
 fn float_puts_back_a_rechosen_edge_after_the_fallback() {
     let world = EdgeWorld::new();
     let committed = world.lock();
+    assert_eq!(
+        dependencies_of(&committed, "foreign", "0.1.0"),
+        ["shared 0.1.0"],
+        "the fixture connects foreign to the older shared, by hand"
+    );
     world.move_dep("0.1.0", "foreign = \"=0.1.0\"\nextra = \"0.1\"\n");
     let (line, resolved) = world.float();
     assert_eq!(
@@ -1261,8 +1315,8 @@ fn float_puts_back_a_rechosen_edge_after_the_fallback() {
     );
     assert_eq!(
         dependencies_of(&resolved, "foreign", "0.1.0"),
-        dependencies_of(&committed, "foreign", "0.1.0"),
-        "the edge Cargo re-chose for the unchanged foreign package is put back"
+        ["shared 0.1.0"],
+        "the edge cargo re-chose for the unchanged foreign package is put back"
     );
     assert_eq!(
         line["third_party"],
@@ -1275,10 +1329,10 @@ fn float_puts_back_a_rechosen_edge_after_the_fallback() {
         }]),
         "{line}"
     );
-    let calls = world.cargo_calls();
-    assert!(
-        calls.iter().any(|call| call == DEP_SPEC),
-        "the fallback ran today's update: {calls:?}"
+    assert_eq!(
+        world.cargo_calls(),
+        [JUDGE, DEP_SPEC, OFFLINE_JUDGE],
+        "judge, update -p, judge again offline"
     );
 }
 
@@ -1287,7 +1341,6 @@ fn float_puts_back_a_rechosen_edge_after_the_fallback() {
 #[test]
 fn float_follows_a_version_that_moved_with_the_head() {
     let world = EdgeWorld::new();
-    let committed = world.lock();
     let newest = world.move_dep("0.2.0", "foreign = \"=0.1.0\"\n");
     let (line, resolved) = world.float();
     assert_eq!(
@@ -1302,26 +1355,83 @@ fn float_follows_a_version_that_moved_with_the_head() {
     );
     assert_eq!(
         dependencies_of(&resolved, "foreign", "0.1.0"),
-        dependencies_of(&committed, "foreign", "0.1.0"),
+        ["shared 0.1.0"],
         "{line}"
     );
     assert_eq!(line["third_party"], serde_json::json!([]), "{line}");
 }
 
-/// (d) An unreachable git source is an error, never a silent fallback.
+/// (d) The fallback's resolution succeeds but the restored lock cannot be
+/// judged: an error, reaching the second judge, never Cargo's result kept
+/// silently. `dep` gains `extra` (so the swap is refused and the fallback
+/// runs), and the committed lock's registry edge cannot stand with cargo's
+/// freshly written result — judged through a shim that refuses every
+/// `--offline` judge.
 #[test]
-fn a_float_of_an_unreachable_git_source_is_an_error() {
+fn a_float_whose_restored_lock_cannot_be_judged_is_an_error() {
     let world = EdgeWorld::new();
-    world.move_dep("0.1.0", "foreign = \"=0.1.0\"\n");
-    fs::remove_dir_all(world.temp.path().join("git/dep.git")).unwrap();
-    let output = world.float_into(&world.temp.path().join("resolved-gone"));
+    world.move_dep("0.1.0", "foreign = \"=0.1.0\"\nextra = \"0.1\"\n");
+    // A shim that passes the fallback through and refuses any offline judge.
+    let shim = world.temp.path().join("shim-offline");
+    fs::create_dir(&shim).unwrap();
+    crate::write_program(
+        &shim.join("cargo"),
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FLOAT_TEST_CARGO_LOG\"\ncase \" $* \" in *\" --offline \"*) echo \"offline judge refused\" >&2; exit 101;; esac\nexec \"$FLOAT_TEST_REAL_CARGO\" \"$@\"\n",
+    );
+    let mut command = Command::new(BINARY);
+    command
+        .args([
+            "float",
+            "--repo",
+            ".",
+            "--into",
+            world.temp.path().join("resolved-offline").to_str().unwrap(),
+        ])
+        .current_dir(&world.consumer);
+    for name in [
+        "CCID_GIT_RESOLUTION",
+        "CCID_RESOLVED_LOCKS",
+        "CCID_RESULT_CACHE",
+        "CCID_CACHE_CHILD",
+        "CI_COMMIT_SHA",
+        "CI_REPOSITORY_URL",
+    ] {
+        command.env_remove(name);
+    }
+    let mut env = world.environment();
+    let path = std::env::join_paths(
+        std::iter::once(shim).chain(std::env::split_paths(
+            &env.iter()
+                .find(|(k, _)| k == "PATH")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default(),
+        )),
+    )
+    .unwrap();
+    env.retain(|(name, _)| name != "PATH");
+    env.push(("PATH".into(), path));
+    command.envs(env);
+    let output = command.output().unwrap();
     assert_eq!(output.status.code(), Some(2), "{}", text(&output));
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("Dependency float cannot resolve"),
         "{}",
         text(&output)
     );
-    assert!(!world.temp.path().join("resolved-gone/Cargo.lock").exists());
+    assert!(
+        !world
+            .temp
+            .path()
+            .join("resolved-offline/Cargo.lock")
+            .exists(),
+        "no lock was written"
+    );
+    let calls = world.cargo_calls();
+    assert!(
+        calls.iter().any(|call| call == DEP_SPEC)
+            && calls.last().is_some_and(|call| call == OFFLINE_JUDGE),
+        "the fallback ran and the second judge refused: {calls:?}"
+    );
 }
 
 /// (e) Two runs give the same bytes.

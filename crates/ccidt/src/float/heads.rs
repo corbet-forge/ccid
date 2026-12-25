@@ -30,7 +30,9 @@ pub(super) struct Moved {
     /// The selected packages whose lock does not pin their branch's head, per lock path.
     pub(super) packages: Selection,
     /// The answered head of every moved source, per lock path and source URL (without `git+`
-    /// and without `#<commit>`): the commit a hash swap writes behind `#`.
+    /// and without `#<commit>`): the commit a hash swap writes behind `#`. A lock with any
+    /// moved package that did not answer contributes nothing: its moved packages all reach
+    /// Cargo, never a partial swap.
     pub(super) heads: BTreeMap<(String, String), String>,
     /// Distinct `(address, branch)` pairs asked.
     pub(super) asked: usize,
@@ -67,17 +69,36 @@ pub(super) fn moved(
     let mut result = Selection::new();
     let mut answered = BTreeMap::new();
     let mut moved = BTreeSet::new();
+    // Only a lock whose every moved-or-asked package was answered is complete enough for a
+    // hash swap: a missing answer for one source must never let the others swap alone, or
+    // Cargo accepts the partial lock from its cache and the missing move is silently lost.
+    let mut complete: BTreeSet<String> = packages
+        .iter()
+        .map(|package| package.lock.clone())
+        .collect();
+    for package in &packages {
+        let head = package
+            .question
+            .as_ref()
+            .and_then(|question| heads.get(question));
+        if head.is_none() {
+            complete.remove(&package.lock);
+        }
+    }
     for package in packages {
         let head = package
             .question
             .as_ref()
             .and_then(|question| heads.get(question));
         if head != Some(&package.commit) {
-            moved.insert(package.question);
-            if let Some(head) = head {
+            moved.insert(package.question.clone());
+            if let (Some(head), true) = (head, complete.contains(&package.lock)) {
                 answered.insert((package.lock.clone(), package.url.clone()), head.clone());
             }
-            result.entry(package.lock).or_default().insert(package.spec);
+            result
+                .entry(package.lock.clone())
+                .or_default()
+                .insert(package.spec.clone());
         }
     }
     Ok(Moved {

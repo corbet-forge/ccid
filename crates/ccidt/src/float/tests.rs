@@ -681,7 +681,10 @@ mod heads {
         let (resolution, report, _scratch) = forge.float(repo.path());
         // Only the moved package's commit was replaced and Cargo judged it: the stand-in
         // records the judge call, never a re-resolution of the kept package.
-        assert_eq!(forge.asked(), "resolution update --workspace --locked\n");
+        assert_eq!(
+            forge.asked(),
+            "resolution update --workspace --locked --color never\n"
+        );
         assert_eq!(
             resolution.locks["Cargo.lock"],
             lock(&[pin("kept", "main", &kept), pin("moved", "main", &moved)])
@@ -693,26 +696,173 @@ mod heads {
     }
 
     #[test]
-    fn a_question_without_an_answer_is_left_to_cargo() {
+    fn a_question_without_an_answer_sends_the_whole_lock_to_cargo() {
         let forge = recording();
         let kept = forge.publish("kept", "main");
+        let moved = forge.publish("moved", "main");
         // No repository, and a repository without the branch (only a longer name ending alike).
         forge.publish("elsewhere", "nested/refs/heads/main");
         let repo = repository(&lock(&[
             pin("kept", "main", &kept),
-            pin("absent", "main", &commit('1')),
-            pin("elsewhere", "main", &commit('2')),
+            pin("moved", "main", &commit('1')),
+            pin("absent", "main", &commit('2')),
+            pin("elsewhere", "main", &commit('3')),
         ]));
         let (_, report, _scratch) = forge.float(repo.path());
         let asked = forge.asked();
-        // Unanswered questions reach Cargo with their specs; answered ones are swapped.
+        // Some answered, some not: no source of this lock is swapped alone. Every moved
+        // package reaches Cargo with its spec; the kept one never does.
         assert!(
-            asked.contains("#absent@") && asked.contains("#elsewhere@"),
+            asked.contains("#moved@")
+                && asked.contains("#absent@")
+                && asked.contains("#elsewhere@"),
             "{asked}"
         );
-        assert!(!asked.contains(&format!("#{}", commit('1'))), "{asked}");
         assert!(!asked.contains("#kept@"), "{asked}");
-        assert_eq!((report.heads_asked, report.heads_moved), (3, 2));
+        assert!(
+            !asked.contains(&moved) && !asked.contains(&format!("#{}", commit('1'))),
+            "no partial swap was judged: {asked}"
+        );
+        assert_eq!(report.heads_asked, 4);
+        assert_eq!(report.heads_moved, 3);
+        assert_eq!(report.packages, 4);
+    }
+
+    #[test]
+    fn swap_commits_replaces_only_the_exact_source() {
+        let other_branch = format!(
+            "git+https://forge.example/org/repo?other=main#{}",
+            commit('3')
+        );
+        let text = format!(
+            concat!(
+                "[[package]]\n",
+                "name = \"a\"\n",
+                "source = \"git+https://forge.example/org/repo?branch=main#{c1}\"\n",
+                "dependencies = [\n",
+                " \"{other_branch}extra\",\n",
+                " \"git+https://forge.example/org/repo?branch=main#{c1}\",\n",
+                " \"git+https://forge.example/org/repo.git?other=main#{c2}\",\n",
+                "]\n",
+                "\n",
+                "[[package]]\n",
+                "name = \"b\"\n",
+                "source = \"git+https://forge.example/org/repo.git?other=main#{c2}\"\n",
+                "\n",
+                "[[package]]\n",
+                "name = \"c\"\n",
+                "source = \"git+https://forge.example/org/encoded?branch=release%2F1.x#{c4}\"\n",
+            ),
+            c1 = commit('1'),
+            c2 = commit('2'),
+            c4 = commit('4'),
+            other_branch = other_branch
+        );
+        let answered = [
+            (
+                (
+                    "Cargo.lock".into(),
+                    "https://forge.example/org/repo?other".into(),
+                ),
+                commit('9'),
+            ),
+            (
+                (
+                    "Cargo.lock".into(),
+                    "https://forge.example/org/repo?branch=main".into(),
+                ),
+                commit('9'),
+            ),
+            (
+                (
+                    "Cargo.lock".into(),
+                    "https://forge.example/org/repo.git?other=main".into(),
+                ),
+                commit('8'),
+            ),
+            (
+                (
+                    "Cargo.lock".into(),
+                    "https://forge.example/org/encoded?branch=release%2F1.x".into(),
+                ),
+                commit('7'),
+            ),
+        ]
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+        let swapped = swap_commits(&text, "Cargo.lock", &answered).unwrap();
+        assert!(swapped.contains(&format!(
+            "source = \"git+https://forge.example/org/repo?branch=main#{}\"",
+            commit('9')
+        )));
+        assert!(swapped.contains(&format!(
+            "\"git+https://forge.example/org/repo?branch=main#{}\",",
+            commit('9')
+        )));
+        // The other branch and the other spelling keep their own commits.
+        assert!(swapped.contains(&format!("\"{other_branch}extra\"")));
+        assert!(swapped.contains(&format!(
+            "source = \"git+https://forge.example/org/repo.git?other=main#{}\"",
+            commit('8')
+        )));
+        assert!(swapped.contains(&format!(
+            "source = \"git+https://forge.example/org/encoded?branch=release%2F1.x#{}\"",
+            commit('7')
+        )));
+        // A longer hex run after a matching URL is not that source.
+        let longer = format!(
+            "source = \"git+https://forge.example/org/repo?branch=main#{}a\"\n",
+            commit('1')
+        );
+        assert_eq!(swap_commits(&longer, "Cargo.lock", &answered), None);
+    }
+
+    #[test]
+    fn restore_edges_cuts_the_last_package_at_the_next_table() {
+        let committed = format!(
+            concat!(
+                "[[package]]\n",
+                "name = \"keeper\"\n",
+                "version = \"0.1.0\"\n",
+                "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+                "checksum = \"{checksum}\"\n",
+                "dependencies = [\n",
+                " \"shared 0.1.0\",\n",
+                "]\n",
+                "\n",
+                "[[patch.unused]]\n",
+                "name = \"unused\"\n",
+            ),
+            checksum = commit('a')
+        );
+        let after = format!(
+            concat!(
+                "[[package]]\n",
+                "name = \"keeper\"\n",
+                "version = \"0.1.0\"\n",
+                "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+                "checksum = \"{checksum}\"\n",
+                "dependencies = [\n",
+                " \"shared 0.2.0\",\n",
+                "]\n",
+                "\n",
+                "[metadata]\n",
+                "\"checksum shared 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)\" = \"{checksum}\"\n",
+            ),
+            checksum = commit('a')
+        );
+        let restored =
+            String::from_utf8(restore_edges(committed.as_bytes(), after.as_bytes()).unwrap())
+                .unwrap();
+        assert!(
+            restored.contains(" \"shared 0.1.0\","),
+            "committed edge put back: {restored}"
+        );
+        assert!(restored.contains("[metadata]"), "{restored}");
+        assert!(
+            !restored.contains("\"shared 0.2.0\",\n]\n\n[metadata]"),
+            "no stray blank line appears before the next table: {restored}"
+        );
     }
 
     #[test]
@@ -730,7 +880,10 @@ mod heads {
         git(repo.path(), &["add", "-A"]);
         git(repo.path(), &["commit", "-q", "-m", "tools"]);
         let (resolution, report, _scratch) = forge.float(repo.path());
-        assert_eq!(forge.asked(), "tools update --workspace --locked\n");
+        assert_eq!(
+            forge.asked(),
+            "tools update --workspace --locked --color never\n"
+        );
         assert_eq!(resolution.locks.len(), 2);
         assert_eq!(
             (report.packages, report.heads_asked, report.heads_moved),
