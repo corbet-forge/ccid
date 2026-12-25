@@ -582,8 +582,9 @@ pub(crate) struct Inputs {
 #[cfg(unix)]
 fn glob_literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for character in text.chars() {
-        if matches!(character, '*' | '?' | '[' | ']' | '\\') {
+    for (index, character) in text.char_indices() {
+        // A leading `!` would make the list's entry an exclusion.
+        if matches!(character, '*' | '?' | '[' | ']' | '\\') || (index == 0 && character == '!') {
             out.push('\\');
         }
         out.push(character);

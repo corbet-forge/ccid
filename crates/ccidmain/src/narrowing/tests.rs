@@ -452,3 +452,44 @@ fn the_executor_gets_no_list_of_inputs() {
     declared.cache_inputs_measured = Some(measured_for(&declared, PATHS));
     assert_eq!(crate::cached::executor_check(&declared).cache_inputs, None);
 }
+
+/// A measured name stands for itself, whatever its signs mean in a pattern.
+#[cfg(unix)]
+#[test]
+fn a_measured_name_with_a_sign_of_the_pattern_language_selects_itself() {
+    use crate::read_set::{generalise, Seen};
+    let root = std::path::Path::new("/work/repo");
+    for (name, others) in [
+        ("!x", ["x", "y"]),
+        ("a*b", ["ab", "acb"]),
+        ("a?b", ["acb", "ab"]),
+        ("a[c]b", ["acb", "ab"]),
+        ("a{c,d}b", ["acb", "adb"]),
+        ("a\\*b", ["a*b", "ab"]),
+        (":x", ["x", "y"]),
+        (":(top)x", ["x", "y"]),
+        ("#x", ["x", "y"]),
+        (" x ", ["x", " x"]),
+    ] {
+        for (read, seen) in [("f", Seen::Opened), ("", Seen::Listed)] {
+            let path = root.join(name).join(read);
+            let globs = generalise(&[(path, seen)], &[root.to_path_buf()], 1)
+                .unwrap()
+                .globs;
+            let mut check = check();
+            check.kind = "commands".into();
+            check.cache_inputs = Some(globs.into_iter().collect());
+            let files: Vec<String> = [name]
+                .iter()
+                .chain(&others)
+                .map(|folder| format!("{folder}/f"))
+                .collect();
+            let paths: Vec<&str> = files.iter().map(String::as_str).collect();
+            check.cache_inputs_measured = Some(measured_for(&check, &paths));
+            match decide(&check, &paths) {
+                Scope::ReadSet { selected, .. } => assert_eq!(selected, [0], "{name}"),
+                Scope::Tree { reason } => panic!("{name}: {reason:?}"),
+            }
+        }
+    }
+}
