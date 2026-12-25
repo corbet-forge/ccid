@@ -647,4 +647,25 @@ mod fixture_run {
         assert!(!events.contains("check-success"), "{events}");
         assert!(events.contains("check other interrupted"), "{events}");
     }
+
+    #[test]
+    fn a_teardown_sees_its_own_variables_and_the_earlier_ones_only() {
+        // What a teardown finds: the variables, its private directory and the file of its setup.
+        let seen = |name: &str| {
+            let upper = name.to_uppercase();
+            format!(
+                "[fixtures.{name}]\nsetup=['sh','-c','echo FIX_{upper}={name} > \"$CCID_FIXTURE_ENV\"']\nteardown=['sh','-c','read line < \"$CCID_FIXTURE_DIR/env\" && echo \"{name}: $line one=${{FIX_ONE:-}} two=${{FIX_TWO:-}}\" >> log']\nenv=['FIX_{upper}']\n"
+            )
+        };
+        let temp = repository(&(seen("one") + &seen("two")));
+        let output = run(temp.path(), &["one", "two", "--", "true"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(
+            log(temp.path()),
+            [
+                "two: FIX_TWO=two one=one two=two",
+                "one: FIX_ONE=one one=one two="
+            ]
+        );
+    }
 }
