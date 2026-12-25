@@ -673,15 +673,18 @@ mod heads {
     fn only_the_packages_of_moved_heads_reach_cargo() {
         let forge = recording();
         let kept = forge.publish("kept", "main");
-        forge.publish("moved", "main");
+        let moved = forge.publish("moved", "main");
         let repo = repository(&lock(&[
             pin("kept", "main", &kept),
             pin("moved", "main", &commit('1')),
         ]));
-        let (_, report, _scratch) = forge.float(repo.path());
+        let (resolution, report, _scratch) = forge.float(repo.path());
+        // Only the moved package's commit was replaced and Cargo judged it: the stand-in
+        // records the judge call, never a re-resolution of the kept package.
+        assert_eq!(forge.asked(), "resolution update --workspace --locked\n");
         assert_eq!(
-            forge.asked(),
-            "resolution update -p git+https://forge.example/org/moved?branch=main#moved@0.1.0\n"
+            resolution.locks["Cargo.lock"],
+            lock(&[pin("kept", "main", &kept), pin("moved", "main", &moved)])
         );
         assert_eq!(
             (report.packages, report.heads_asked, report.heads_moved),
@@ -702,10 +705,12 @@ mod heads {
         ]));
         let (_, report, _scratch) = forge.float(repo.path());
         let asked = forge.asked();
+        // Unanswered questions reach Cargo with their specs; answered ones are swapped.
         assert!(
             asked.contains("#absent@") && asked.contains("#elsewhere@"),
             "{asked}"
         );
+        assert!(!asked.contains(&format!("#{}", commit('1'))), "{asked}");
         assert!(!asked.contains("#kept@"), "{asked}");
         assert_eq!((report.heads_asked, report.heads_moved), (3, 2));
     }
@@ -725,10 +730,7 @@ mod heads {
         git(repo.path(), &["add", "-A"]);
         git(repo.path(), &["commit", "-q", "-m", "tools"]);
         let (resolution, report, _scratch) = forge.float(repo.path());
-        assert_eq!(
-            forge.asked(),
-            "tools update -p git+https://forge.example/org/moved?branch=main#moved@0.1.0\n"
-        );
+        assert_eq!(forge.asked(), "tools update --workspace --locked\n");
         assert_eq!(resolution.locks.len(), 2);
         assert_eq!(
             (report.packages, report.heads_asked, report.heads_moved),

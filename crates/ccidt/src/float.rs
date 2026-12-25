@@ -310,7 +310,15 @@ pub(crate) fn resolve_in(
     let locks = if heads.packages.is_empty() {
         committed.clone()
     } else {
-        update(root, scratch.path(), &paths, &heads.packages, environment)?
+        update(
+            root,
+            scratch.path(),
+            &paths,
+            &committed,
+            &heads.packages,
+            &heads.heads,
+            environment,
+        )?
     };
     let resolution = Resolution::from_locks(locks)?;
     let report = Report {
@@ -322,13 +330,21 @@ pub(crate) fn resolve_in(
     Ok(Some((resolution, report, scratch)))
 }
 
-/// `cargo update -p` of the moved packages in a copy of the checkout; every committed lock as it
-/// is there afterwards.
+/// Resolve the moved packages in a copy of the checkout; every committed lock as it is there
+/// afterwards. For each lock directory, first only the commit behind `#` of every moved source
+/// is replaced and Cargo judges the result (`cargo update --workspace --locked`: it refuses a
+/// lock that would need any change — a changed version field or dependency list included — and
+/// downloads no crate files, only index entries; `cargo metadata --locked` additionally
+/// downloads every crate). Only that refusal falls back to `cargo update -p <spec>…`, after
+/// which the committed edges of unchanged registry packages are put back and Cargo judges
+/// again; any other error stays an error.
 fn update(
     root: &Path,
     scratch: &Path,
     paths: &[String],
+    committed: &BTreeMap<String, Vec<u8>>,
     moved: &Selection,
+    answered: &BTreeMap<(String, String), String>,
     environment: &Environment,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let stage = scratch.join("resolution");
@@ -336,6 +352,16 @@ fn update(
     cache::copy_source(root, &stage, true)?;
     let cargo = compile_cache::executable(environment, "cargo")
         .ok_or_else(|| failure("Dependency float cannot find cargo on PATH"))?;
+    let run = |directory: &Path, arguments: &[String]| -> Result<std::process::Output> {
+        Command::new(&cargo)
+            .args(arguments)
+            .current_dir(directory)
+            .env_clear()
+            .envs(environment.iter())
+            .output()
+            .map_err(|error| failure(format!("Dependency float cannot run cargo: {error}")))
+    };
+    let judge = ["update".to_owned(), "--workspace".into(), "--locked".into()];
     for (lock, specs) in moved {
         let file = stage.join(relative(lock)?);
         let meta = fs::symlink_metadata(&file)?;
@@ -345,24 +371,54 @@ fn update(
             )));
         }
         let directory = file.parent().unwrap_or(&stage);
+        let mut swapped = None;
+        if let Some(text) = committed
+            .get(lock)
+            .and_then(|b| std::str::from_utf8(b).ok())
+        {
+            if let Some(text) = swap_commits(text, lock, answered) {
+                fs::write(&file, &text)?;
+                match run(directory, &judge)? {
+                    accepted if accepted.status.success() => swapped = Some(text),
+                    refused if needs_change(&refused.stderr) => {
+                        fs::write(&file, committed[lock].clone())?;
+                    }
+                    other => {
+                        return Err(failure(format!(
+                            "Dependency float cannot resolve {} in {lock}: {}",
+                            specs.iter().cloned().collect::<Vec<_>>().join(" "),
+                            String::from_utf8_lossy(&other.stderr).trim()
+                        )));
+                    }
+                }
+            }
+        }
+        if swapped.is_some() {
+            continue;
+        }
         let mut arguments = vec!["update".to_owned()];
         for spec in specs {
             arguments.push("-p".into());
             arguments.push(spec.clone());
         }
-        let output = Command::new(&cargo)
-            .args(&arguments)
-            .current_dir(directory)
-            .env_clear()
-            .envs(environment.iter())
-            .output()
-            .map_err(|error| failure(format!("Dependency float cannot run cargo: {error}")))?;
+        let output = run(directory, &arguments)?;
         if !output.status.success() {
             return Err(failure(format!(
                 "Dependency float cannot resolve {} in {lock}: {}",
                 specs.iter().cloned().collect::<Vec<_>>().join(" "),
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
+        }
+        if let Some(before) = committed.get(lock) {
+            let cargo_lock = fs::read(&file)?;
+            if let Some(restored) = restore_edges(before, &cargo_lock) {
+                if restored != cargo_lock {
+                    fs::write(&file, &restored)?;
+                    if !run(directory, &judge)?.status.success() {
+                        fs::write(&file, &cargo_lock)?;
+                    }
+                }
+            }
         }
     }
     let mut locks = BTreeMap::new();
@@ -371,6 +427,193 @@ fn update(
     }
     fs::remove_dir_all(&stage)?;
     Ok(locks)
+}
+
+/// Whether Cargo refused a lock because it would need a change (or a locked version no longer
+/// matches the moved source), as opposed to a network or access failure, which is an error.
+fn needs_change(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    text.contains("because --locked was passed")
+        || text.contains("failed to select a version for the requirement")
+            && text.contains("(locked to")
+}
+
+/// The committed lock text with only the commit behind `#` of every answered moved source of
+/// `lock` replaced by its head: in `source` lines and inside dependency lists alike. `None`
+/// when no moved source was answered.
+fn swap_commits(
+    text: &str,
+    lock: &str,
+    answered: &BTreeMap<(String, String), String>,
+) -> Option<String> {
+    let mut out = text.to_owned();
+    let mut any = false;
+    for ((candidate, url), head) in answered.iter().filter(|((l, _), _)| l == lock) {
+        let _ = candidate;
+        let pattern = format!("git+{url}#");
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(at) = rest.find(&pattern) {
+            let commit_start = at + pattern.len();
+            let commit_end = rest[commit_start..]
+                .find(|c: char| !(c.is_ascii_hexdigit()))
+                .map(|n| commit_start + n)
+                .unwrap_or(rest.len());
+            let commit = &rest[commit_start..commit_end];
+            rebuilt.push_str(&rest[..commit_start]);
+            if commit.len() == 40 && ccidl::is_hex(commit, 40) {
+                rebuilt.push_str(head);
+                any = true;
+            } else {
+                rebuilt.push_str(commit);
+            }
+            rest = &rest[commit_end..];
+        }
+        rebuilt.push_str(rest);
+        out = rebuilt;
+    }
+    any.then_some(out)
+}
+
+/// `after` with the committed dependency list of every registry package put back whose name,
+/// version, source and checksum are the same in both locks. `None` when a lock does not parse.
+fn restore_edges(before: &[u8], after: &[u8]) -> Option<Vec<u8>> {
+    let before = std::str::from_utf8(before).ok()?;
+    let after = std::str::from_utf8(after).ok()?;
+    let parse = |text: &str| -> Option<toml::Value> { toml::from_str(text).ok() };
+    let (old, _new) = (parse(before)?, parse(after)?);
+    let mut committed_lists: BTreeMap<(String, String, String, Option<String>), Vec<String>> =
+        BTreeMap::new();
+    let old_packages: Vec<toml::Value> = old
+        .get("package")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for package in old_packages.iter() {
+        let source = match package.get("source").and_then(|s| s.as_str()) {
+            Some(source) if source.starts_with("registry+") => source.to_owned(),
+            _ => continue,
+        };
+        let (Some(name), Some(version)) = (
+            package.get("name").and_then(|v| v.as_str()),
+            package.get("version").and_then(|v| v.as_str()),
+        ) else {
+            continue;
+        };
+        let list = package
+            .get("dependencies")
+            .and_then(|d| d.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        committed_lists.insert(
+            (
+                name.to_owned(),
+                version.to_owned(),
+                source,
+                package
+                    .get("checksum")
+                    .and_then(|c| c.as_str())
+                    .map(str::to_owned),
+            ),
+            list,
+        );
+    }
+    let block = |block: &str| -> Option<(String, String, String, Option<String>)> {
+        let value: toml::Value = toml::from_str(block).ok()?;
+        let package = value.get("package")?.as_array()?.first()?;
+        Some((
+            package.get("name")?.as_str()?.to_owned(),
+            package.get("version")?.as_str()?.to_owned(),
+            package.get("source")?.as_str()?.to_owned(),
+            package
+                .get("checksum")
+                .and_then(|c| c.as_str())
+                .map(str::to_owned),
+        ))
+    };
+    let render = |list: &[String]| -> String {
+        if list.is_empty() {
+            String::new()
+        } else {
+            let items: Vec<String> = list.iter().map(|d| format!(" \"{d}\",\n")).collect();
+            format!("dependencies = [\n{}]\n", items.concat())
+        }
+    };
+    let mut out = String::with_capacity(after.len());
+    let mut rest = after;
+    while let Some(at) = rest.find("[[package]]") {
+        let (head, tail) = rest.split_at(at);
+        out.push_str(head);
+        let end = tail[1..]
+            .find("\n[[package]]")
+            .map(|n| n + 1)
+            .unwrap_or(tail.len());
+        let (chunk, next) = tail.split_at(end);
+        let restored = block(chunk).and_then(|key| {
+            let list = committed_lists.get(&key)?;
+            let value: toml::Value = toml::from_str(chunk).ok()?;
+            let package = value.get("package")?.as_array()?.first()?;
+            let current: Vec<String> = package
+                .get("dependencies")
+                .and_then(|d| d.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if current == *list {
+                return None;
+            }
+            Some(replace_dependencies(chunk, &render(list)))
+        });
+        out.push_str(&restored.unwrap_or_else(|| chunk.to_owned()));
+        rest = next;
+    }
+    out.push_str(rest);
+    Some(out.into_bytes())
+}
+
+/// One package block with its `dependencies = [ … ]` list (or its absence) replaced by
+/// `rendered` (empty when the committed package had none), just before the block's end.
+fn replace_dependencies(block: &str, rendered: &str) -> String {
+    if let Some(start) = block.find("dependencies = [") {
+        let mut depth = 0usize;
+        let mut end = block.len();
+        for (index, ch) in block[start..].char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = start + index + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = String::with_capacity(block.len());
+        out.push_str(&block[..start]);
+        out.push_str(rendered.trim_end_matches('\n'));
+        out.push_str(&block[end..]);
+        out
+    } else if rendered.is_empty() {
+        block.to_owned()
+    } else {
+        let mut out = block.to_owned();
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(rendered);
+        out
+    }
 }
 
 /// Third-party entries (a source the fleet does not classify as first-party) of every lock that

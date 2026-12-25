@@ -29,6 +29,9 @@ type Question = (String, String);
 pub(super) struct Moved {
     /// The selected packages whose lock does not pin their branch's head, per lock path.
     pub(super) packages: Selection,
+    /// The answered head of every moved source, per lock path and source URL (without `git+`
+    /// and without `#<commit>`): the commit a hash swap writes behind `#`.
+    pub(super) heads: BTreeMap<(String, String), String>,
     /// Distinct `(address, branch)` pairs asked.
     pub(super) asked: usize,
     /// How many of them have a head that some lock does not pin, or did not answer.
@@ -62,6 +65,7 @@ pub(super) fn moved(
         .collect();
     let heads = ask(&questions, environment);
     let mut result = Selection::new();
+    let mut answered = BTreeMap::new();
     let mut moved = BTreeSet::new();
     for package in packages {
         let head = package
@@ -70,11 +74,15 @@ pub(super) fn moved(
             .and_then(|question| heads.get(question));
         if head != Some(&package.commit) {
             moved.insert(package.question);
+            if let Some(head) = head {
+                answered.insert((package.lock.clone(), package.url.clone()), head.clone());
+            }
             result.entry(package.lock).or_default().insert(package.spec);
         }
     }
     Ok(Moved {
         packages: result,
+        heads: answered,
         asked: questions.len(),
         moved: moved.len(),
     })
