@@ -59,7 +59,7 @@ removes one of those; declared `cache_outputs` are never inputs. A tracked file 
 name, also below a folder called `target` or `node_modules`. The key still names the check's commands (`check_identity`), the
 toolchain, the profile and the dependencies exactly as before, and `read_set` records the digests
 of the inputs, layout and commands it was narrowed from (equal to the provenance, or the key would be whole-tree)
-and the `proof` that backs the key (`stripped-copy-1`).
+and the `proof` that backs the key (`watched-copy-1`).
 
 #### The names of all files
 
@@ -103,16 +103,45 @@ on that run, that the read-set suffices:
    never empty) and its original mode, so a check that reads one fails instead of passing on
    content it did not have. The run is forced past the moon result cache: a replayed result
    executes nothing and would prove nothing on this run.
-3. **Pass:** the read-set suffices for this tree. The declared outputs and the receipt are moved
+   The files outside the read-set are watched while it runs, see [what the run opened](#what-the-proving-run-opened).
+3. **Pass, and none of them was opened:** the read-set suffices for this tree. The declared outputs and the receipt are moved
    into the checkout, and the verdict is stored under the narrowed key with a `proof`
    (`{method, files, of}`) that the record must carry; a narrowed record without it, or a
    whole-tree record with one, is refused as a record and never answers a lookup.
-4. **Fail:** the measurement is stale (or the check is red, which only the next step can tell).
-   `verdict-narrowing` is emitted with `scope = tree`, `remeasure = true` and the failure. The
+4. **Fail, or one was opened:** the measurement is stale (or the check is red, which only the next step can tell).
+   `verdict-narrowing` is emitted with `scope = tree`, `remeasure = true` and the failure, or the
+   first file that was opened and how many others were. The
    check then runs on the whole tree as it always did; its pass is stored under the **whole-tree**
    key, and a red check stays red. A pass there shows that the read-set was stale and not the
    check red, and the store then [measures the read-set again](#re-measuring-a-stale-read-set),
    once; a person can also run `ccid measure-inputs` and put the new lines on the check.
+
+#### What the proving run opened
+
+A check that refuses a content (`! grep -q refused docs/guide.md`) or ignores a file it cannot parse passes on a
+placeholder. So the run does not only have to pass: every file outside the read-set is watched with inotify, and an
+opening of one means the run has proven nothing.
+
+* **The file is watched, not its name.** A hard link, a link, a bind mount, `/proc/self/fd` and a folder opened before
+  the watch stood all lead to the same file. A file that the check makes is not one that was left out; to make a copy of
+  one that was, it has to open it.
+* **Watched are** the copy, the staged copy of a floated run, git's object with the placeholder content (`git show`
+  opens no file of the tree), and the same files in the checkout itself, which a script may name by an absolute path. An
+  environment variable that names the checkout names the copy in this run.
+* **ccid's own copying does not count.** It is over before the watches are set: the run announces itself right before
+  its first command and waits until all of them stand. They are read when every process of the run has ended.
+* **What is not known is no proof:** an event the system lost, a process that outlives the check, a run that did not
+  say how it ended. The check runs on the whole tree and the read-set counts as stale, as after an opening. Where no
+  watch can be set (no inotify: macOS, Windows; or the limit `fs.inotify.max_user_watches` is reached half way) no
+  command is started in the copy and the check runs on the whole tree; that says nothing about the read-set, so it is
+  not marked stale.
+* **A file opened only in the checkout** may have been opened by an editor or a search that works there. The run proves
+  nothing and the read-set is measured again, but one that was just measured is not refused for it.
+* **A program that opens every file** (`grep -r`, a formatter, `tar`, a container build context) is never proven with a
+  smaller read-set. The read-set measured next holds what it opens.
+
+Not seen: a size. A check that only stats a file outside its read-set gets the placeholder's size and is not told apart.
+Neither is git asked about the checkout by an absolute path written into the script.
 
 #### Re-measuring a stale read-set
 
@@ -221,14 +250,9 @@ What stays whole-tree even for a narrowed key:
 
 `ccid cached --plan` and `verdict-record` report the key's `scope` (`read-set` or `tree`).
 
-Residual limit: the proof shows that the check passes when the files outside its read-set cannot
-be read as content. A check that reads such a file and tolerates garbage (an optional
-configuration it ignores when it cannot parse it) passes in the copy although it read the file;
-a later commit that changes only that file reuses the verdict. The proof closes the
-required-input and the optional-input-that-is-checked cases, and `ccid measure-inputs` (which
-traces every read) remains the tool that finds the rest: measure again after a change that gives
-the check a new dependency. On a host without `unix` the copy cannot be built and the whole tree
-is keyed.
+Residual limit: what the proof does not see is named in [what the run opened](#what-the-proving-run-opened). It also
+knows only the run it watched: a check that opens a file on some runs only (by the time, at random) can be proven on
+one that did not.
 
 #### The standing fixture for narrowing
 

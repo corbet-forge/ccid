@@ -38,6 +38,7 @@ pub mod job_run;
 pub mod jobs;
 mod narrowing;
 mod pack;
+mod proof_watch;
 mod quick;
 pub mod read_set;
 pub mod release;
@@ -365,6 +366,9 @@ fn select_checks(manifest: &Manifest, selectors: &[String]) -> Result<Vec<String
 }
 
 pub fn run_checks(repo: &Path, manifest: &Path, selectors: &[String], plan: bool) -> Result<()> {
+    if let Some(outcome) = proof_watch::supervise() {
+        return outcome;
+    }
     run_checks_inner(repo, manifest, selectors, plan, CheckContext::default())
 }
 
@@ -551,6 +555,8 @@ fn run_checks_inner(
     ] {
         environment.remove(std::ffi::OsStr::new(key));
     }
+    // Never for the commands: what they start would announce itself in this run's place.
+    let proving = proof_watch::take(&mut environment);
     provide_release_fleet(&mut environment);
     // Before any key is computed or any check runs: a `fleet = true` check fails closed without
     // fleet data, and every key of this selection sees the digest of the data it will read.
@@ -840,6 +846,9 @@ fn run_checks_inner(
         }
         let started = Instant::now();
         event(json!({"event":"check-start","check":name}));
+        if let Some(folder) = &proving {
+            proof_watch::announce(folder, &runner.root, deadline)?;
+        }
         // Declared fixtures live exactly as long as this check (docs/fixtures.md).
         let mut active = fixtures::start(&runner, &manifest.fixtures, &check.fixtures, None)?;
         active.apply(&mut runner.environment);

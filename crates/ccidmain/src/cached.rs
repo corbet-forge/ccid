@@ -725,7 +725,10 @@ enum Proof {
     /// The check failed there: the read-set is stale, or the check is red (the whole-tree run
     /// tells which).
     Failed,
-    /// No proof could be made (no copy, outputs that could not be moved): says nothing about the
+    /// It passed, and a file outside the read-set was opened in the checkout only: by the check, or by another
+    /// program that works there. The read-set is measured again; one that was just measured is kept.
+    Outside,
+    /// No proof could be made (no copy, no watch, outputs that could not be moved): says nothing about the
     /// read-set.
     Unavailable,
 }
@@ -792,7 +795,7 @@ pub(crate) fn prove_runnable(
                     proofs.executed.insert(name.clone(), true);
                     proofs.metrics.push(computed(&entry));
                 }
-                Proof::Failed => {
+                Proof::Failed | Proof::Outside => {
                     proofs.remaining.push(name.clone());
                     if let (Some(slot), Some(inputs), Some(base)) =
                         (entry.slot(), entry.read_set_inputs(), entry.lineage())
@@ -885,7 +888,7 @@ pub(crate) fn prove_runnable(
                                 candidate: Some(candidate),
                             });
                         }
-                        Proof::Unavailable => proofs.remaining.push(name.clone()),
+                        Proof::Outside | Proof::Unavailable => proofs.remaining.push(name.clone()),
                     },
                 }
             }
@@ -983,11 +986,17 @@ fn prove_narrowed(
             "event": "verdict-narrowing",
             "check": entry.check,
             "scope": "tree",
-            "remeasure": matches!(outcome, Proof::Failed),
+            "remeasure": matches!(outcome, Proof::Failed | Proof::Outside),
             "reason": reason,
         }));
         outcome
     };
+    if !cfg!(target_os = "linux") {
+        return unproven(
+            "no proof was tried: this system has no inotify".to_owned(),
+            Proof::Unavailable,
+        );
+    }
     let copy = match entry.proving_copy() {
         Ok(copy) => copy,
         Err(error) => {
@@ -999,25 +1008,78 @@ fn prove_narrowed(
         "check": entry.check,
         "method": crate::narrowing::PROOF,
         "files": copy.files,
-        "placeholders": copy.placeholders,
+        "placeholders": copy.left_out.len(),
     }));
-    let mut proving = environment.clone();
+    let mut proving = crate::proof_watch::relocated(environment, root, copy.path());
     // The copy is a repository of its own: a verified commit names its HEAD, not the commit judged.
     if proving.contains_key(std::ffi::OsStr::new("CI_COMMIT_SHA")) {
         proving.insert("CI_COMMIT_SHA".into(), copy.commit.clone().into());
     }
-    let outcome = cmnp::executor::execute(&cmnp::executor::Request {
-        repo: copy.path().to_path_buf(),
-        project: project.to_owned(),
-        manifest_arg: manifest_arg.to_owned(),
-        checks: executor_checks.clone(),
-        selected: vec![entry.check.clone()],
-        plan: false,
-        force: true,
-        tool: "ccid".into(),
-        tool_revision: executor_semantics(&proving),
-        environment: proving.into_iter().collect::<cmnp::Environment>(),
+    let watched = crate::proof_watch::Watched {
+        files: &copy.left_out,
+        copy: copy.path(),
+        checkout: root,
+        objects: &copy.objects,
+    };
+    let (outcome, answer) = crate::proof_watch::watch(&watched, |folder| {
+        proving.insert(
+            crate::proof_watch::VARIABLE.into(),
+            folder.as_os_str().to_owned(),
+        );
+        cmnp::executor::execute(&cmnp::executor::Request {
+            repo: copy.path().to_path_buf(),
+            project: project.to_owned(),
+            manifest_arg: manifest_arg.to_owned(),
+            checks: executor_checks.clone(),
+            selected: vec![entry.check.clone()],
+            plan: false,
+            force: true,
+            tool: "ccid".into(),
+            tool_revision: executor_semantics(&proving),
+            environment: proving.into_iter().collect::<cmnp::Environment>(),
+        })
     });
+    let answer = match (&outcome, answer) {
+        (_, crate::proof_watch::Answer::Refused(reason)) => {
+            return unproven(
+                format!("no proof was tried, because the check cannot be watched: {reason}"),
+                Proof::Unavailable,
+            );
+        }
+        (
+            _,
+            crate::proof_watch::Answer::Opened {
+                first,
+                others,
+                outside,
+            },
+        ) => {
+            let others = match others {
+                0 => String::new(),
+                others => format!(" and {others} more"),
+            };
+            Some((
+                format!("the check opened {first}{others}, outside its measured inputs"),
+                if outside && outcome.is_ok() {
+                    Proof::Outside
+                } else {
+                    Proof::Failed
+                },
+            ))
+        }
+        (Ok(()), crate::proof_watch::Answer::Unknown(reason)) => Some((
+            format!("what the check opened cannot be told: {reason}"),
+            Proof::Failed,
+        )),
+        (Ok(()), crate::proof_watch::Answer::Unstarted) => Some((
+            "the proving run announced no command".to_owned(),
+            Proof::Failed,
+        )),
+        _ => None,
+    };
+    if let Some((reason, proof)) = answer {
+        return unproven(reason, proof);
+    }
     if let Err(error) = outcome {
         return unproven(
             format!(

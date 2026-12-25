@@ -474,7 +474,9 @@ pub(crate) struct ProvingCopy {
     /// Files with their real content.
     pub files: u64,
     /// Files outside the read-set, present with placeholder content.
-    pub placeholders: u64,
+    pub left_out: Vec<String>,
+    /// The objects of the copy's repository that hold the placeholder content.
+    pub objects: Vec<PathBuf>,
 }
 
 impl ProvingCopy {
@@ -496,7 +498,10 @@ impl Prepared {
         };
         let chosen: BTreeSet<usize> = selected.iter().copied().collect();
         let directory = tempfile::Builder::new().prefix("ccid-proof-").tempdir()?;
-        let (mut files, mut placeholders) = (0u64, 0u64);
+        let mut files = 0u64;
+        let mut left_out = Vec::new();
+        // Older than the index: git reads a file again whose time is the index's own.
+        let before = SystemTime::now() - std::time::Duration::from_secs(10);
         // Entries the copy leaves out or cannot hold as a file, still named by its index.
         let mut absent: Vec<&TreeEntry> = Vec::new();
         for (index, entry) in self.tree_entries.iter().enumerate() {
@@ -520,8 +525,12 @@ impl Prepared {
                 files += 1;
             } else {
                 fs::write(&destination, crate::narrowing::PLACEHOLDER)?;
+                fs::File::options()
+                    .append(true)
+                    .open(&destination)?
+                    .set_modified(before)?;
                 fs::set_permissions(&destination, meta.permissions())?;
-                placeholders += 1;
+                left_out.push(entry.path.clone());
             }
         }
         let repository = |arguments: &[&str]| -> Result<String> {
@@ -577,11 +586,20 @@ impl Prepared {
         }
         repository(&["commit", "--quiet", "--allow-empty", "-m", "proving copy"])?;
         let commit = repository(&["rev-parse", "HEAD"])?;
+        let kept: BTreeSet<&str> = left_out.iter().map(String::as_str).collect();
+        let objects: BTreeSet<PathBuf> = repository(&["ls-files", "--stage", "-z"])?
+            .split('\0')
+            .filter_map(|entry| entry.split_once('\t'))
+            .filter(|(_, path)| kept.contains(path))
+            .filter_map(|(head, _)| head.split_whitespace().nth(1)?.split_at_checked(2))
+            .map(|(fan, name)| directory.path().join(".git/objects").join(fan).join(name))
+            .collect();
         Ok(ProvingCopy {
             directory,
             commit,
             files,
-            placeholders,
+            left_out,
+            objects: objects.into_iter().collect(),
         })
     }
 }

@@ -26,8 +26,9 @@
 //! only a *claim*, and the run that stores a verdict under it proves the claim on that run: the
 //! check executes in a copy of the tree that holds the read-set and nothing else (every file
 //! outside it is present but replaced by [`PLACEHOLDER`] bytes, so the tree has the same shape and
-//! a read of one is a read of garbage, never a read of a missing file). A pass proves the read-set
-//! suffices for the tree being judged; a failure means the measurement is stale, and the check
+//! a read of one is a read of garbage, never a read of a missing file), and those files are watched
+//! (`proof_watch`). A pass in which none of them was opened proves the read-set suffices for the
+//! tree being judged; a failure or an opening means the measurement is stale, and the check
 //! runs again on the whole tree, whose verdict is stored under the whole-tree key with a
 //! `remeasure` flag. The key names its proof ([`PROOF`]), so only a verdict recorded by that proof
 //! can ever answer a narrowed lookup. A stale read-set measures itself again, once, through the
@@ -60,7 +61,7 @@ pub use ccidl::Measured;
 /// How the run that stores a narrowed verdict proves its read-set suffices (see the module
 /// documentation). It is part of every narrowed key, so a verdict recorded by any other method,
 /// or by none, can never answer a narrowed lookup.
-pub(crate) const PROOF: &str = "stripped-copy-1";
+pub(crate) const PROOF: &str = "watched-copy-1";
 
 /// The content of every file outside the read-set in the proving copy: not valid UTF-8, not valid
 /// in any file format, and never empty, so a check that reads one fails instead of passing on

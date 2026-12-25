@@ -2049,10 +2049,10 @@ fn the_proving_copy_keeps_the_read_set_and_fills_every_other_file_with_placehold
     assert!(git_text(dir, &["status", "--porcelain"]).is_empty());
     let (files, of) = entry.read_set_size().unwrap();
     assert_eq!(
-        copy.files + copy.placeholders,
+        copy.files + copy.left_out.len() as u64,
         entry.tree_entries.len() as u64
     );
-    assert!(copy.files >= files && copy.placeholders >= 3);
+    assert!(copy.files >= files && copy.left_out.len() >= 3);
     assert!(files < of);
 }
 
@@ -2152,6 +2152,17 @@ fn a_proven_run_that_moved_a_file_outside_the_read_set_stores_nothing() {
 #[cfg(unix)]
 const RECEIPT_LINE: &str = r#"[ -z "$CCID_RECEIPT" ] || printf '{"event":"check-success","check":"verify","skips":{"known":true,"skipped":[%s]}}\n' "$(cat "$(dirname "$(command -v ccid)")/skipped" 2>/dev/null)" >> "$CCID_RECEIPT""#;
 
+/// What a proving run says to its watcher (`proof_watch`): where it runs, and that it has ended.
+#[cfg(unix)]
+const ANNOUNCE: &str = r#"w=$CCID_PROOF_WATCH; unset CCID_PROOF_WATCH
+  if [ -n "$w" ]; then
+    printf '%s' "$PWD" >"$w/part" && mv "$w/part" "$w/ready"
+    while [ ! -e "$w/armed" ]; do sleep 0.01; done
+    [ ! -s "$w/armed" ] || exit 1
+  fi"#;
+#[cfg(unix)]
+const END: &str = r#"[ -z "$w" ] || : >"$w/ended""#;
+
 /// A `ccid` on PATH for the executor's nested call: it names this build's revision and runs the
 /// check's script, from the working directory the executor chose (the checkout or a proving copy).
 #[cfg(unix)]
@@ -2160,7 +2171,7 @@ fn stub_ccid(directory: &Path) {
     ccidl::testkit::write_program(
         &path,
         format!(
-            "#!/bin/sh\ncase \"$1\" in\n  source-revision) printf '%s' '{SOURCE_REVISION}' ;;\n  check) sh .ci/check.sh || exit $?; {RECEIPT_LINE} ;;\n  *) exit 2 ;;\nesac\n"
+            "#!/bin/sh\ncase \"$1\" in\n  source-revision) printf '%s' '{SOURCE_REVISION}' ;;\n  check) {ANNOUNCE}; sh .ci/check.sh || exit $?; {RECEIPT_LINE}; {END} ;;\n  *) exit 2 ;;\nesac\n"
         ),
     );
 }

@@ -42,6 +42,8 @@ mod job_runtime;
 mod measure_inputs;
 mod native_compile_cache;
 mod pipeline;
+#[cfg(target_os = "linux")]
+mod proof_watch;
 mod prose_cli;
 mod quality_cli;
 mod quick;

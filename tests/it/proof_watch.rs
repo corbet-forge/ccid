@@ -1,0 +1,362 @@
+//! A proving run that opened a file outside the read-set has proven nothing, whatever it answered
+//! (`docs/verdicts.md`). The real program runs here, without an executor and without a tracer: the
+//! measurement comes from a stand-in that names one file.
+use crate::Command;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+fn git(repo: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args([
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .current_dir(repo)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+/// A repository whose check reads `src/a.txt` and is measured so.
+struct Measured {
+    temp: tempfile::TempDir,
+    path: std::ffi::OsString,
+}
+
+/// Runs what it is asked to trace and says that it read `src/a.txt`.
+const TRACER: &str = r#"#!/bin/sh
+while [ "$1" != -- ]; do [ "$1" != -o ] || prefix=$2; shift; done
+shift; "$@" || exit $?
+{
+  printf 'execve("/bin/sh", ["sh"], ["CCID_TARGET_LOCK_HELD=/nonexistent/stage"]) = 0\n'
+  printf 'openat(AT_FDCWD<%s>, "src/a.txt", O_RDONLY) = 3<%s/src/a.txt>\n' "$PWD" "$PWD"
+} >"$prefix.1"
+"#;
+
+impl Measured {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        for (name, text) in [("tracer", TRACER), ("moon", "#!/bin/sh\nexit 1\n")] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(bin.join(name), text).unwrap();
+            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths(
+            [
+                Path::new(env!("CARGO_BIN_EXE_ccid"))
+                    .parent()
+                    .unwrap()
+                    .to_owned(),
+                bin.clone(),
+            ]
+            .into_iter()
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let fixture = Self { temp, path };
+        let repo = fixture.repo();
+        for (file, content) in [
+            (".gitignore", ".ccid/\n.moon/\n"),
+            (".ci/check.sh", "cat src/a.txt >/dev/null\n"),
+            ("src/a.txt", "a\n"),
+            ("docs/guide.md", "guide\n"),
+            ("docs/deep/page.md", "page\n"),
+        ] {
+            let file = repo.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, content).unwrap();
+        }
+        let manifest = "schema = 1\nproject = 'watched'\n[checks.probe]\nkind = 'commands'\n\
+                        commands = [['sh', '.ci/check.sh']]\ncache_tools = [['git', '--version']]\n";
+        fs::write(repo.join(".ci/ccid.toml"), manifest).unwrap();
+        git(&repo, &["init", "-q"]);
+        fixture.commit("fixture");
+        let output = fixture
+            .ccid(&["measure-inputs", "--check", "probe", "--no-verify"])
+            .arg("--strace")
+            .arg(bin.join("tracer"))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let line: serde_json::Value = text
+            .lines()
+            .rev()
+            .find(|line| line.contains("\"measured\""))
+            .and_then(|line| serde_json::from_str(line).ok())
+            .unwrap_or_else(|| panic!("not measured: {output:?}"));
+        assert_eq!(
+            line["cache_inputs"],
+            serde_json::json!([".ci/**", "src/**"]),
+            "{text}"
+        );
+        // Only a released ccid's measurement narrows.
+        let lines = line["manifest"]
+            .as_str()
+            .unwrap()
+            .replace("\"unversioned\"", &format!("{:?}", "a".repeat(40)));
+        fs::write(repo.join(".ci/ccid.toml"), format!("{manifest}{lines}\n")).unwrap();
+        fixture.commit("measured");
+        fixture
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.temp.path().join("repo")
+    }
+
+    fn commit(&self, message: &str) {
+        git(&self.repo(), &["add", "-A"]);
+        git(&self.repo(), &["commit", "-q", "-m", message]);
+    }
+
+    /// The check from now on: it reads `src/a.txt` as measured, and then does `more`.
+    fn edit(&self, more: &str) {
+        fs::write(
+            self.repo().join(".ci/check.sh"),
+            format!("cat src/a.txt >/dev/null\n{more}\n"),
+        )
+        .unwrap();
+        self.commit("the check is edited");
+    }
+
+    fn ccid(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ccid"));
+        command
+            .args(args)
+            .current_dir(self.repo())
+            .env("PATH", &self.path)
+            .env("TMPDIR", self.temp.path())
+            .env("CARGO_TARGET_DIR", self.temp.path().join("target"))
+            .env(
+                "CI_REPOSITORY_URL",
+                "https://example.invalid/checks/watched",
+            )
+            .env("CI_WORKSPACE", self.repo())
+            .env("CI_JOBS", "1")
+            .env("CI_MIN_AVAILABLE_MB", "1");
+        for name in [
+            "CCID_TARGET_LOCK_HELD",
+            "CCID_RESULT_CACHE",
+            "CCID_CHANNEL_FILE",
+            "CI_COMMIT_SHA",
+        ] {
+            command.env_remove(name);
+        }
+        command
+    }
+
+    fn cached(&self) -> Command {
+        let store = self.temp.path().join("store");
+        fs::create_dir_all(&store).unwrap();
+        let mut command = self.ccid(&["cached", "--check", "probe"]);
+        command.env("CCID_RESULT_CACHE", store);
+        command
+    }
+
+    /// One cached run: whether it passed, and what it said.
+    fn run(&self) -> (bool, String) {
+        said(&mut self.cached())
+    }
+}
+
+fn said(command: &mut std::process::Command) -> (bool, String) {
+    let output = command.output().unwrap();
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.success(), text)
+}
+
+/// A check that refuses a content passes on a placeholder. Its proof would skip the commit that holds it.
+#[test]
+fn a_check_that_refuses_a_content_is_not_proven_by_a_copy_without_it() {
+    let fixture = Measured::new();
+    let (passed, text) = fixture.run();
+    assert!(passed && text.contains("verdict-proof"), "{text}");
+    fixture.edit("! grep -q refused docs/guide.md");
+    let (passed, text) = fixture.run();
+    assert!(passed, "{text}");
+    fs::write(fixture.repo().join("docs/guide.md"), "refused\n").unwrap();
+    fixture.commit("a refused content");
+    let (passed, text) = fixture.run();
+    assert!(!passed, "the refused content was skipped: {text}");
+}
+
+/// Every way to the content of a file outside the read-set is seen, and said in one line that names the
+/// check and the file.
+#[test]
+fn a_file_outside_the_read_set_is_seen_whatever_way_it_is_opened() {
+    let checkout = "docs/guide.md (in the checkout)";
+    let object = "an object of git's";
+    for (way, more, opened) in [
+        ("its name", "cat docs/guide.md", "docs/guide.md"),
+        (
+            "a hard link",
+            "ln docs/guide.md x; cat x; rm x",
+            "docs/guide.md",
+        ),
+        (
+            "a link",
+            "ln -s docs/guide.md x; cat x; rm x",
+            "docs/guide.md",
+        ),
+        (
+            "another place",
+            "mv docs/guide.md x; cat x; mv x docs/guide.md",
+            "docs/guide.md",
+        ),
+        (
+            "a descriptor",
+            "exec 3<docs/guide.md; cat /proc/self/fd/3",
+            "docs/guide.md",
+        ),
+        ("a copy of the tree", "cp -r docs x; rm -r x", "docs/"),
+        ("an archive", "tar cf - docs | cat", "docs/"),
+        ("a search", "grep -r refused . || true", "docs/"),
+        ("git's objects", "git show HEAD:docs/guide.md", object),
+        ("git's archive", "git archive HEAD | cat", object),
+        ("an absolute path", "cat @REPO@/docs/guide.md", checkout),
+        (
+            "the folder it runs in",
+            "cat \"$PWD/docs/guide.md\"",
+            "docs/guide.md",
+        ),
+        (
+            "a process in the background",
+            "(cat docs/guide.md >/dev/null &) ; sleep 0.3",
+            "docs/guide.md",
+        ),
+    ] {
+        let fixture = Measured::new();
+        let more = more.replace("@REPO@", fixture.repo().to_str().unwrap());
+        fixture.edit(&format!("{{ {more}; }} >/dev/null"));
+        let (passed, text) = fixture.run();
+        assert!(passed, "{way}: {text}");
+        let said: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("outside its measured inputs"))
+            .collect();
+        assert_eq!(said.len(), 1, "{way}: {text}");
+        for part in [
+            "\"probe\"",
+            "\"remeasure\":true",
+            &format!("opened {opened}"),
+        ] {
+            assert!(said[0].contains(part), "{way}: {part}: {}", said[0]);
+        }
+        // The pass counts for the whole tree only.
+        fs::write(fixture.repo().join("docs/guide.md"), "another\n").unwrap();
+        fixture.commit("another content");
+        let (_, text) = fixture.run();
+        assert!(!text.contains("\"verdict\":\"hit\""), "{way}: {text}");
+    }
+}
+
+/// Looking at files is no opening: names, sizes, git's index. The run proves the read-set, and a changed
+/// content outside it is skipped.
+#[test]
+fn a_check_that_only_looks_at_the_other_files_is_proven() {
+    let fixture = Measured::new();
+    fixture.edit(
+        "{ ls -lR .; find . -newer src/a.txt; test -s docs/guide.md; git ls-files; \
+         git status --porcelain; } >/dev/null",
+    );
+    let (passed, text) = fixture.run();
+    assert!(passed && !text.contains("\"remeasure\":true"), "{text}");
+    fs::write(fixture.repo().join("docs/guide.md"), "another\n").unwrap();
+    fixture.commit("another content");
+    let (passed, text) = fixture.run();
+    assert!(passed && text.contains("\"verdict\":\"hit\""), "{text}");
+}
+
+/// A process that outlives the check may open a file after the last look, so its run proves nothing.
+#[test]
+fn a_process_that_outlives_the_check_leaves_no_proof() {
+    let fixture = Measured::new();
+    fixture.edit("setsid sleep 8 >/dev/null 2>&1 </dev/null &\nsleep 0.2");
+    let (passed, text) = fixture.run();
+    assert!(passed, "{text}");
+    assert!(
+        text.contains("a process of the check still runs: sleep"),
+        "{text}"
+    );
+    assert!(text.contains("\"remeasure\":true"), "{text}");
+}
+
+/// The same in namespaces of its own, where the tracer loses a process and a mount gives a file another place.
+#[test]
+#[ignore = "needs user namespaces"]
+fn a_file_is_seen_when_another_namespace_opens_it() {
+    for (way, more) in [
+        (
+            "process ids",
+            "unshare -r --pid --fork env -i PATH=\"$PATH\" cat docs/guide.md",
+        ),
+        (
+            "a bind mount",
+            "unshare -rm sh -c 'mkdir -p ../m && mount --bind docs ../m && cat ../m/guide.md'",
+        ),
+        (
+            "an overlay",
+            "unshare -rm sh -c 'mkdir -p ../m ../u ../w && mount -t overlay overlay \
+             -o lowerdir=docs,upperdir=../u,workdir=../w,userxattr ../m && cat ../m/guide.md'",
+        ),
+    ] {
+        let fixture = Measured::new();
+        fixture.edit(&format!("{more} >/dev/null"));
+        let (passed, text) = fixture.run();
+        assert!(passed, "{way}: {text}");
+        assert!(
+            text.contains("the check opened docs/guide.md"),
+            "{way}: {text}"
+        );
+    }
+}
+
+/// The system's limit of watches is reached half way: no proof is tried, and the read-set is not to blame.
+#[test]
+#[ignore = "needs strace"]
+fn a_run_beyond_the_limit_of_watches_is_no_proof() {
+    let fixture = Measured::new();
+    let plain = fixture.cached();
+    let mut limited = Command::new("strace");
+    limited.args([
+        "-f",
+        "-qq",
+        "-o",
+        "/dev/null",
+        "-e",
+        "trace=inotify_add_watch",
+        "-e",
+        "inject=inotify_add_watch:error=ENOSPC:when=3+",
+    ]);
+    limited.arg(plain.get_program()).args(plain.get_args());
+    limited.current_dir(fixture.repo());
+    for (name, value) in plain.get_envs() {
+        match value {
+            Some(value) => limited.env(name, value),
+            None => limited.env_remove(name),
+        };
+    }
+    let (passed, text) = said(&mut limited);
+    assert!(passed, "{text}");
+    assert!(
+        text.contains("limit of inotify watches is reached"),
+        "{text}"
+    );
+    assert!(!text.contains("\"remeasure\":true"), "{text}");
+    // One run of the check, and none in the copy.
+    assert_eq!(text.matches("\"check-success\"").count(), 1, "{text}");
+}
