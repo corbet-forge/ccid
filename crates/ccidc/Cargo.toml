@@ -1,6 +1,6 @@
 [package]
 name = "ccidc"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 license-file = "../../LICENSE.md"
 description = "ccid c: policy checks"

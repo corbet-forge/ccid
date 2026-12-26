@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.5 — 2026-12-26
+
 - A job in a reused checkout fetches a submodule from the address `.gitmodules` names now, at every level of nesting. It kept the address it was first set up with, so a renamed repository was "not found".
 - `ccid lock-refresh` moves the locks of fuzz targets too. A fuzz lock that cannot be resolved is named under `failed` and ends the command non-zero, after the other locks are written. The float and the verdict key still read no fuzz lock. See `docs/lock-refresh.md`.
 - `ccid check --quick` runs what of the declared checks needs no build (formatting, advisories, first-party, content pins, portable paths), all of it, and ends with the status of the first failed command. It is no pass of a check. See `docs/quick.md`.
