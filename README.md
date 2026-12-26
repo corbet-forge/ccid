@@ -108,7 +108,8 @@ never built a second time. `--plan` prints the verdict and the bypass reason
 without running; `ccid job-run --local --source <dir> --sha <commit>` is the
 land gate's producer entry point and the one definition of CI's job. The full
 interface — key, record, acceptance rules, store layout — is
-[docs/verdicts.md](docs/verdicts.md).
+[docs/verdicts.md](docs/verdicts.md). Before you narrow a check of a crate whose
+macros read files, read about [the one case it does not see](docs/verdicts.md#macros-that-read-files).
 
 Commit and branch identity are absent by default. A check that stamps Git metadata
 must declare `cache_commit = true`, which requires an exact `CI_COMMIT_SHA` and

@@ -66,6 +66,10 @@ directory is taken for cut off too: that costs one fresh build. Linux only. Not 
 moments after a job ended, before the system has written that job's products
 out; the mark is already gone then.
 
+A run that proves a read-set builds from placeholders. It leaves a mark in `.ccid/unproven/`, and when it proved
+nothing the next holder of the directory first removes every file that changed since the mark, and reports
+`target-unproven` (see `docs/verdicts.md`). `.ccid/toolchains/` names the toolchains with which a run has passed there.
+
 Each invocation owns temporary verification/command directories beneath inherited
 `TMPDIR` (or the platform temporary directory), plus the marked stable source
 directory under its target. It removes only its own contents on handled exit.

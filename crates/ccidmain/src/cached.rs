@@ -789,6 +789,17 @@ pub(crate) fn prove_runnable(
         // Every narrowed check that runs is recorded: under the narrowed key when its read-set
         // was proven, under the whole-tree key otherwise.
         proofs.executed.insert(name.clone(), false);
+        if let Some(reason) = no_proving_run(root, &declared[name], environment) {
+            event(json!({
+                "event": "verdict-narrowing",
+                "check": name,
+                "scope": "tree",
+                "remeasure": false,
+                "reason": reason,
+            }));
+            proofs.remaining.push(name.clone());
+            continue;
+        }
         match state {
             State::Open => match prove(&entry) {
                 Proof::Proven => {
@@ -895,6 +906,31 @@ pub(crate) fn prove_runnable(
         }
     }
     proofs
+}
+
+/// Why `check` is neither measured nor proven. Both runs go without a compile cache, and a compiler wrapper that
+/// the check declares cannot be taken away: it can be a lint, and its value is in the key. The rest is in Cargo's
+/// configuration.
+#[cfg(unix)]
+fn no_proving_run(
+    root: &Path,
+    check: &crate::Check,
+    environment: &Environment,
+) -> Option<&'static str> {
+    let set = |name: &str| environment.contains_key(std::ffi::OsStr::new(name));
+    let declared = |name: &str| check.cache_env.iter().any(|kept| kept == name);
+    if crate::read_set::COMPILE_CACHES
+        .iter()
+        .any(|name| set(name) && declared(name))
+    {
+        return Some("the check declares a compiler wrapper");
+    }
+    crate::cargo_config::obstacle(root, environment)
+}
+
+#[cfg(not(unix))]
+fn no_proving_run(_: &Path, _: &crate::Check, _: &Environment) -> Option<&'static str> {
+    None
 }
 
 /// Record what the proofs and the traced runs meant, now that the whole-tree runs passed. `recorded`
@@ -1043,6 +1079,9 @@ fn prove_narrowed(
         })
     });
     let answer = match (&outcome, answer) {
+        (_, crate::proof_watch::Answer::EmptyFolder) => {
+            return unproven("the build folder is empty".to_owned(), Proof::Unavailable);
+        }
         (_, crate::proof_watch::Answer::Refused(reason)) => {
             return unproven(
                 format!("no proof was tried, because the check cannot be watched: {reason}"),

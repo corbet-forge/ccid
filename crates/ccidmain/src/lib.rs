@@ -26,6 +26,8 @@ pub mod advisories;
 mod cached;
 mod cached_outputs;
 mod cached_verdict;
+#[cfg(unix)]
+mod cargo_config;
 pub(crate) mod ccmpcheck;
 mod checks;
 pub mod contributed;
@@ -743,6 +745,10 @@ fn run_checks_inner(
             .all(|name| manifest.checks[name].kind == "cargo");
     // A floated run builds the resolved locks in the stable staged copy, never in the checkout.
     let floated = float.as_ref().map(|handover| &handover.resolution);
+    let toolchain = cache::toolchain(&root, &environment);
+    if let Some(folder) = &proving {
+        proof_watch::build_in(folder, &target, toolchain.as_deref())?;
+    }
     let stable_source = if stable_cargo {
         Some(cache::StableSource::prepare_cached(&root, &target)?)
     } else if stable_archive {
@@ -1005,6 +1011,9 @@ fn run_checks_inner(
                 copy_output(&source, &destination)?;
             }
         }
+    }
+    if let Some(toolchain) = &toolchain {
+        cache::remember_toolchain(&target, toolchain)?;
     }
     lock.succeeded();
     Ok(())

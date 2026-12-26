@@ -1355,95 +1355,214 @@ fn two_floats_of_the_same_world_give_the_same_bytes() {
     );
 }
 
+/// A repository whose floated check builds a program, runs it and reads `src/a.txt`, and is measured so. The
+/// program can use a macro that reads `docs/guide.md` and does not tell the compiler. A stand-in for the compile
+/// cache notes every call.
+#[cfg(target_os = "linux")]
+struct Staged {
+    world: World,
+}
+
+#[cfg(target_os = "linux")]
+impl Staged {
+    fn new() -> Self {
+        let world = World::new(&["forge.example"]);
+        let root = world.temp.path();
+        crate::write_program(&root.join("tracer"), crate::proof_watch::TRACER);
+        crate::write_program(
+            &root.join("cache"),
+            "#!/bin/sh\necho \"$*\" >>\"$0.log\"\nexec \"$@\"\n",
+        );
+        fs::create_dir(root.join("store")).unwrap();
+        let staged = Self { world };
+        let manifest = staged.world.consumer.join("Cargo.toml");
+        let text = fs::read_to_string(&manifest).unwrap();
+        staged.write(
+            "Cargo.toml",
+            &format!("{text}silent = {{ path = \"silent\" }}\n"),
+        );
+        staged.write(
+            "silent/Cargo.toml",
+            "[package]\nname = \"silent\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [lib]\nproc-macro = true\npath = \"../src/silent.rs\"\n",
+        );
+        staged.write(
+            "src/silent.rs",
+            "#[proc_macro]\npub fn refused(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n\
+             let root = std::env::var(\"CARGO_MANIFEST_DIR\").unwrap();\n\
+             let guide = std::fs::read(root + \"/docs/guide.md\").unwrap();\n\
+             guide.starts_with(b\"refused\").to_string().parse().unwrap()\n}\n",
+        );
+        staged.write("src/main.rs", "fn main() {}\n");
+        staged.write("docs/guide.md", "guide\n");
+        staged.write("src/a.txt", "a\n");
+        staged.write(".ci/show.sh", "cat src/a.txt >/dev/null\n");
+        let locked = Command::new(real_cargo())
+            .args(["metadata", "--quiet", "--format-version", "1"])
+            .current_dir(&staged.world.consumer)
+            .envs(staged.world.environment())
+            .output()
+            .unwrap();
+        assert!(locked.status.success(), "{}", self::text(&locked));
+        let manifest =
+            "schema = 1\nproject = 'float-fixture'\n\n[checks.show]\nkind = 'commands'\n\
+                        commands = [['cargo', 'run', '--quiet'], ['sh', '.ci/show.sh']]\n\
+                        cache_tools = [['git', '--version']]\n";
+        staged.write(".ci/ccid.toml", manifest);
+        staged.commit("to be measured");
+        let measured = staged.world.run(&[
+            "measure-inputs",
+            "--check",
+            "show",
+            "--no-verify",
+            "--strace",
+            staged.path("tracer").to_str().unwrap(),
+        ]);
+        let line = String::from_utf8_lossy(&measured.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|line| line["manifest"].is_string())
+            .unwrap_or_else(|| panic!("{}", self::text(&measured)));
+        // Only a released ccid's measurement narrows.
+        let lines = line["manifest"]
+            .as_str()
+            .unwrap()
+            .replace("\"unversioned\"", &format!("{:?}", "a".repeat(40)));
+        staged.write(".ci/ccid.toml", &format!("{manifest}{lines}\n"));
+        staged.commit("measured");
+        // The lock names another commit than the branch does: the run is staged.
+        staged.world.publish("dep", "2");
+        staged.empty_folder();
+        staged
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.world.temp.path().join(name)
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let path = self.world.consumer.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn commit(&self, message: &str) {
+        commit_all(&self.world.consumer, message);
+    }
+
+    /// As on a machine that has not built this repository.
+    fn empty_folder(&self) {
+        fs::remove_dir_all(self.path("target")).unwrap();
+        fs::create_dir(self.path("target")).unwrap();
+    }
+
+    fn run(&self) -> Output {
+        self.world
+            .ccid(&["cached", "--repo", ".", "--check", "show"])
+            .env("CCID_RESULT_CACHE", self.path("store"))
+            .env("RUSTC_WRAPPER", self.path("cache"))
+            .env("CI_REPOSITORY_URL", "https://forge.example/org/consumer")
+            .env("CI_MIN_AVAILABLE_MB", "1")
+            .output()
+            .unwrap()
+    }
+
+    /// How often the compile cache was called since the last question.
+    fn cache_calls(&self) -> usize {
+        let log = self.path("cache.log");
+        let calls = fs::read_to_string(&log).unwrap_or_default().lines().count();
+        let _ = fs::remove_file(log);
+        calls
+    }
+}
+
+/// The scope of the one pass a run recorded.
+#[cfg(target_os = "linux")]
+fn recorded(output: &Output) -> String {
+    let records = events(output, "verdict-record");
+    assert_eq!(records.len(), 1, "{}", text(output));
+    records[0]["scope"].as_str().unwrap().to_owned()
+}
+
+/// Why a run did not narrow.
+#[cfg(target_os = "linux")]
+fn unproven(output: &Output) -> Vec<String> {
+    events(output, "verdict-narrowing")
+        .iter()
+        .filter_map(|event| Some(event["reason"].as_str()?.to_owned()))
+        .collect()
+}
+
 /// A run with floated dependencies works in a staged copy. The read-set of its check is proven there: ccid's own
 /// steps after the check are not the check's, and a file outside the list is watched there too.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_check_in_the_staged_copy_is_proven_and_watched() {
-    let world = World::new(&["forge.example"]);
-    let repo = &world.consumer;
-    let tracer = world.temp.path().join("tracer");
-    crate::write_program(&tracer, crate::proof_watch::TRACER);
-    let write = |path: &str, text: &str| {
-        let path = repo.join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    };
-    write("docs/guide.md", "guide\n");
-    write("src/a.txt", "a\n");
-    write(".ci/show.sh", "cat src/a.txt >/dev/null\n");
-    let manifest = "schema = 1\nproject = 'float-fixture'\n\n[checks.show]\nkind = 'commands'\n\
-                    commands = [['sh', '.ci/show.sh']]\ncache_tools = [['git', '--version']]\n";
-    write(".ci/ccid.toml", manifest);
-    commit_all(repo, "to be measured");
-    let measured = world.run(&[
-        "measure-inputs",
-        "--check",
-        "show",
-        "--no-verify",
-        "--strace",
-        tracer.to_str().unwrap(),
-    ]);
-    let line = String::from_utf8_lossy(&measured.stdout)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|line| line["manifest"].is_string())
-        .unwrap_or_else(|| panic!("{}", text(&measured)));
-    // Only a released ccid's measurement narrows.
-    let lines = line["manifest"]
-        .as_str()
-        .unwrap()
-        .replace("\"unversioned\"", &format!("{:?}", "a".repeat(40)));
-    write(".ci/ccid.toml", &format!("{manifest}{lines}\n"));
-    commit_all(repo, "measured");
-    // The lock names another commit than the branch does: the run is staged.
-    world.publish("dep", "2");
-
-    let store = world.temp.path().join("store");
-    fs::create_dir(&store).unwrap();
-    let run = || {
-        world
-            .ccid(&["cached", "--repo", ".", "--check", "show"])
-            .env("CCID_RESULT_CACHE", &store)
-            .env("CI_REPOSITORY_URL", "https://forge.example/org/consumer")
-            .env("CI_MIN_AVAILABLE_MB", "1")
-            .output()
-            .unwrap()
-    };
-    let recorded = |output: &Output, scope: &str| {
-        let records = events(output, "verdict-record");
-        assert_eq!(records.len(), 1, "{}", text(output));
-        assert_eq!(records[0]["scope"], scope, "{}", text(output));
-    };
+    let staged = Staged::new();
     let reused = |output: &Output| {
         events(output, "source-freshness")[0]["reused_inputs"]
             .as_u64()
             .unwrap()
     };
-    let first = run();
-    assert!(
-        !events(&first, "stable-source").is_empty(),
-        "{}",
-        text(&first)
-    );
-    recorded(&first, "read-set");
-    assert_eq!(reused(&first), 0);
+    // The proving run gets no compile cache, so an empty folder is filled by an ordinary run, which has it.
+    let first = staged.run();
+    assert_eq!(recorded(&first), "tree");
+    assert_eq!(unproven(&first), ["the build folder is empty"]);
+    assert!(staged.cache_calls() > 0);
 
-    write("src/a.txt", "another\n");
-    commit_all(repo, "a file of the read-set");
-    let second = run();
-    recorded(&second, "read-set");
-    // The proving run before left the times of its files behind: nothing is built again for this one.
-    assert!(reused(&second) > 0, "{}", text(&second));
+    staged.write("src/main.rs", "fn main() {} // edited\n");
+    staged.commit("a file of the read-set, to be compiled");
+    let second = staged.run();
+    assert!(!events(&second, "stable-source").is_empty());
+    assert_eq!(recorded(&second), "read-set", "{}", text(&second));
+    assert_eq!(staged.cache_calls(), 0);
 
-    write(
+    staged.write("src/a.txt", "a third\n");
+    staged.commit("a file of the read-set again");
+    let third = staged.run();
+    assert_eq!(recorded(&third), "read-set");
+    // The proving run before left the times of its files behind, and what it built: nothing is built again.
+    assert!(reused(&third) > 0, "{}", text(&third));
+    assert!(events(&third, "target-unproven").is_empty());
+
+    staged.write(
         ".ci/show.sh",
         "cat src/a.txt >/dev/null\n! grep -q refused docs/guide.md\n",
     );
-    commit_all(repo, "it reads a file outside the list");
-    recorded(&run(), "tree");
-    write("docs/guide.md", "refused\n");
-    commit_all(repo, "a refused content");
-    let refused = run();
+    staged.commit("it reads a file outside the list");
+    assert_eq!(recorded(&staged.run()), "tree");
+    staged.write("docs/guide.md", "refused\n");
+    staged.commit("a refused content");
+    let refused = staged.run();
     assert!(!refused.status.success(), "{}", text(&refused));
+}
+
+/// The compiler makes a program of the placeholder, and Cargo cannot know that it is one. The run on the whole
+/// tree works in the same folder and must not get it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_run_after_a_failed_proof_gets_nothing_that_was_built_for_it() {
+    let staged = Staged::new();
+    assert_eq!(recorded(&staged.run()), "tree");
+    staged.write("src/a.txt", "another\n");
+    staged.commit("a file of the read-set");
+    assert_eq!(recorded(&staged.run()), "read-set");
+
+    staged.write(
+        "src/main.rs",
+        "fn main() {\n    assert!(!silent::refused!());\n}\n",
+    );
+    staged.write("docs/guide.md", "refused\n");
+    staged.commit("the program refuses what the guide says");
+    let warm = staged.run();
+    assert!(!warm.status.success(), "{}", text(&warm));
+    assert!(
+        unproven(&warm)[0].starts_with("the check opened docs/guide.md"),
+        "{}",
+        text(&warm)
+    );
+    staged.empty_folder();
+    let empty = staged.run();
+    assert!(!empty.status.success(), "{}", text(&empty));
+    assert_eq!(unproven(&empty), ["the build folder is empty"]);
 }

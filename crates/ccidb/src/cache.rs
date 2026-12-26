@@ -196,9 +196,179 @@ impl TargetLock {
 /// creates itself, which one that ccid locked first is not.
 const CARGO_FILES: [&str; 2] = [".rustc_info.json", "CACHEDIR.TAG"];
 
-/// Take over a locked target directory: set aside what a cut-off build of an earlier boot left, then mark
-/// this boot.
+/// Below `.ccid`: one mark for each proving run whose build may hold something made from a placeholder.
+const UNPROVEN: &str = "unproven";
+
+/// Below `.ccid`: one file for each toolchain that has built here, named by the digest of its `rustc -vV`.
+const TOOLCHAINS: &str = "toolchains";
+
+/// Say that what is built in the held `target` from now on is not to be used, until the returned file is
+/// removed. A proving run compiles placeholders, and Cargo would take the result as finished where a macro
+/// read one without telling the compiler. The mark stays when the run is killed.
+pub fn mark_unproven(target: &Path) -> Result<PathBuf> {
+    let folder = target.join(".ccid").join(UNPROVEN);
+    at(fs::create_dir_all(&folder), "create", &folder)?;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH);
+    let nanos = stamp.map_or(0, |time| time.as_nanos());
+    let mark = folder.join(format!("{}-{nanos}", std::process::id()));
+    at(fs::write(&mark, ""), "write", &mark)?;
+    Ok(mark)
+}
+
+/// Remove what proving runs built that did not take their mark back ([`mark_unproven`]): every file that
+/// changed since the oldest mark. The time is that of the inode, which no program can set back. Where a link
+/// leads out of the directory everything is set aside: what was built behind it is not ours to remove, and a
+/// single link that is gone, in what a build script made, is not made again.
+#[cfg(unix)]
+fn remove_unproven(target: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let changed = |path: &Path| -> Result<(i64, i64)> {
+        let metadata = at(fs::symlink_metadata(path), "inspect", path)?;
+        Ok((metadata.ctime(), metadata.ctime_nsec()))
+    };
+    fn remove(
+        folder: &Path,
+        since: (i64, i64),
+        changed: &dyn Fn(&Path) -> Result<(i64, i64)>,
+        leads_out: &dyn Fn(&Path) -> bool,
+    ) -> Result<u64> {
+        let mut removed = 0;
+        for entry in at(fs::read_dir(folder), "read", folder)? {
+            let entry = at(entry, "read", folder)?;
+            let path = entry.path();
+            if entry.file_name() == ".ccid" {
+                continue;
+            }
+            let kind = at(entry.file_type(), "inspect", &path)?;
+            if kind.is_symlink() && leads_out(&path) {
+                return Err(failure(format!("{} is a link out of it", path.display())));
+            }
+            if kind.is_dir() {
+                let within = remove(&path, since, changed, leads_out)?;
+                removed += within;
+                // The compiler's incremental state of a unit is one whole.
+                if within > 0 && folder.ends_with("incremental") {
+                    at(remove_owned_tree(&path), "remove", &path)?;
+                }
+            } else if changed(&path)? >= since {
+                at(fs::remove_file(&path), "remove", &path)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+    let folder = target.join(".ccid").join(UNPROVEN);
+    let mut marks = Vec::new();
+    match fs::read_dir(&folder) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => {
+            for entry in at(entries, "read", &folder)? {
+                let mark = at(entry, "read", &folder)?.path();
+                marks.push((changed(&mark)?, mark));
+            }
+        }
+    }
+    let Some(since) = marks.iter().map(|(time, _)| *time).min() else {
+        return Ok(());
+    };
+    // A link to one unchanged file outside, a library of the system, is no such way.
+    let leads_out = |link: &Path| {
+        let Ok(end) = link.canonicalize() else {
+            return true;
+        };
+        !end.starts_with(target)
+            && (end.is_dir() || changed(&end).map_or(true, |time| time >= since))
+    };
+    let typescript = target.join(".ccid/typescript");
+    let removed = remove(target, since, &changed, &leads_out).and_then(|products| {
+        Ok(products
+            + if typescript.exists() {
+                remove(&typescript, since, &changed, &leads_out)?
+            } else {
+                0
+            })
+    });
+    let removed = match removed {
+        Ok(removed) => removed.to_string(),
+        // Half removed is not removed: nothing that is here may be used.
+        Err(error) => {
+            set_aside(target, &target.join(".ccid/cut-off"))?;
+            format!("all: {error}")
+        }
+    };
+    event(serde_json::json!({
+        "event": "target-unproven",
+        "target_directory": target,
+        "removed": removed,
+        "reason": "a proving run that proved nothing had built here",
+    }));
+    for (_, mark) in marks {
+        at(fs::remove_file(&mark), "remove", &mark)?;
+    }
+    Ok(())
+}
+
+/// Where the files' own times cannot be read no proving run was made.
+#[cfg(not(unix))]
+fn remove_unproven(_target: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// The toolchain a check at `root` builds with, as `rustc -vV` says it. `None`: git tracks no `Cargo.toml`
+/// there, so nothing is built in the target directory.
+pub fn toolchain(root: &Path, environment: &Environment) -> Option<String> {
+    let tracked = git(root, &["ls-files", "--", ":(glob)**/Cargo.toml"]);
+    if tracked.is_ok_and(|names| names.trim().is_empty()) {
+        return None;
+    }
+    let output = Command::new("rustc")
+        .arg("-vV")
+        .current_dir(root)
+        .env_clear()
+        .envs(environment)
+        .output();
+    Some(output.map_or_else(
+        |_| String::new(),
+        |output| String::from_utf8_lossy(&output.stdout).into_owned(),
+    ))
+}
+
+fn toolchain_file(target: &Path, toolchain: &str) -> PathBuf {
+    let digest = format!("{:x}", Sha256::digest(toolchain.as_bytes()));
+    target.join(".ccid").join(TOOLCHAINS).join(digest)
+}
+
+/// Whether something was built in `target`: a folder for a profile or a platform is there. The files Cargo
+/// keeps beside them come with a mere `cargo metadata`.
+fn holds_a_build(target: &Path) -> bool {
+    fs::read_dir(target).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_name() != ".ccid" && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        })
+    })
+}
+
+/// Whether the held `target` holds a build and this toolchain has passed there ([`remember_toolchain`]).
+pub fn built_with(target: &Path, toolchain: &str) -> bool {
+    toolchain_file(target, toolchain).is_file() && holds_a_build(target)
+}
+
+/// A run in the held `target` has passed. It counts when something was built there: a check that compiles
+/// nothing, or in a folder of its own, leaves this one empty.
+pub fn remember_toolchain(target: &Path, toolchain: &str) -> Result<()> {
+    let file = toolchain_file(target, toolchain);
+    if file.is_file() || !holds_a_build(target) {
+        return Ok(());
+    }
+    let folder = target.join(".ccid").join(TOOLCHAINS);
+    at(fs::create_dir_all(&folder), "create", &folder)?;
+    at(fs::write(&file, toolchain), "write", &file)
+}
+
+/// Take over a locked target directory: remove what an unproven run built, set aside what a cut-off build of
+/// an earlier boot left, then mark this boot.
 fn take_target(target: &Path, lock: File) -> Result<TargetLock> {
+    remove_unproven(target)?;
     let metadata = target.join(".ccid");
     let aside = metadata.join("cut-off");
     let mark = metadata.join("boot");
@@ -244,8 +414,9 @@ fn set_aside(target: &Path, aside: &Path) -> Result<()> {
             products.push((entry.path(), aside.join(entry.file_name())));
         }
     }
-    // The TypeScript build state and the record of what was built from which sources are products too.
-    for name in ["typescript", "source-state.json"] {
+    // The TypeScript build state and the records of what was built, from which sources and with which toolchain,
+    // are products too.
+    for name in ["typescript", "source-state.json", TOOLCHAINS] {
         let from = target.join(".ccid").join(name);
         if from.exists() {
             products.push((from, aside.join(format!("ccid-{name}"))));
@@ -2548,6 +2719,125 @@ mod tests {
         let (_, held) = lock_target(&target, deadline).unwrap();
         held.succeeded();
         assert!(!aside.exists());
+    }
+
+    /// Cargo's files alone are no build: `cargo metadata` leaves them too.
+    #[test]
+    fn a_target_is_warm_for_the_toolchain_that_built_there() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let target = temp.path();
+        let warm = |toolchain: &str| {
+            remember_toolchain(target, "rustc 1").unwrap();
+            built_with(target, toolchain)
+        };
+        fs::create_dir(target.join(".ccid")).unwrap();
+        fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+        assert!(!warm("rustc 1"));
+        fs::create_dir(target.join("debug")).unwrap();
+        assert!(warm("rustc 1") && !warm("rustc 2"));
+        fs::remove_dir(target.join("debug")).unwrap();
+        assert!(!built_with(target, "rustc 1"));
+        fs::create_dir(target.join("debug")).unwrap();
+        set_aside(target, &target.join(".ccid/cut-off")).unwrap();
+        fs::create_dir(target.join("debug")).unwrap();
+        assert!(!built_with(target, "rustc 1"));
+    }
+
+    /// What a proving run built is gone for whoever holds the target next, whatever time the files claim.
+    #[cfg(unix)]
+    #[test]
+    fn what_an_unproven_run_built_is_removed_before_the_next_use() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let (target, held) = lock_target(&temp.path().join("target"), deadline()).unwrap();
+        let write = |name: &str| {
+            let path = target.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, name).unwrap();
+            let old = UNIX_EPOCH + Duration::from_secs(1);
+            File::open(&path).unwrap().set_modified(old).unwrap();
+        };
+        let there = |name: &str| target.join(name).exists();
+        write("debug/deps/before");
+        write("debug/deps/rewritten");
+        write("debug/incremental/unit/before");
+        write("debug/incremental/other/before");
+        write(".ccid/typescript/before");
+        thread::sleep(Duration::from_millis(50));
+        let mark = mark_unproven(&target).unwrap();
+        write("debug/deps/rewritten");
+        write("debug/deps/new");
+        write("debug/incremental/unit/new");
+        write(".ccid/typescript/new");
+        drop(held);
+
+        let (_, held) = lock_target(&target, deadline()).unwrap();
+        assert!(!mark.exists() && !there("debug/deps/rewritten") && !there("debug/deps/new"));
+        assert!(!there("debug/incremental/unit") && !there(".ccid/typescript/new"));
+        assert!(there("debug/deps/before") && there(".ccid/typescript/before"));
+        assert!(there("debug/incremental/other/before"));
+
+        let mark = mark_unproven(&target).unwrap();
+        write("debug/deps/new");
+        fs::remove_file(mark).unwrap();
+        drop(held);
+        drop(lock_target(&target, deadline()).unwrap());
+        assert!(there("debug/deps/new"), "a proven run keeps what it built");
+    }
+
+    /// Cargo builds through a linked profile folder, and what is behind it is not in the target directory.
+    #[cfg(unix)]
+    #[test]
+    fn an_unproven_build_behind_a_link_is_not_used() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::TempDir::new().unwrap();
+        let elsewhere = temp.path().join("elsewhere");
+        let library = temp.path().join("library");
+        fs::create_dir_all(elsewhere.join("debug")).unwrap();
+        fs::write(&library, "").unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        // Whether the products are still in their place when the next run takes the directory.
+        let kept = |name: &str, link: &dyn Fn(&Path)| {
+            let (target, held) =
+                lock_target(&temp.path().join("targets").join(name), deadline()).unwrap();
+            fs::create_dir(target.join("release")).unwrap();
+            let mark = mark_unproven(&target).unwrap();
+            link(&target);
+            drop(held);
+            drop(lock_target(&target, deadline()).unwrap());
+            assert!(!mark.exists());
+            assert!(
+                elsewhere.join("debug").exists(),
+                "nothing outside is removed"
+            );
+            target.join("release").exists()
+        };
+        assert!(kept("plain", &|_| ()));
+        assert!(kept("inside", &|target| symlink(
+            target.join("release"),
+            target.join("debug")
+        )
+        .unwrap()));
+        assert!(kept("library", &|target| symlink(
+            &library,
+            target.join("release/lib")
+        )
+        .unwrap()));
+        assert!(!kept("folder", &|target| symlink(
+            &elsewhere,
+            target.join("debug")
+        )
+        .unwrap()));
+        assert!(!kept("dangling", &|target| symlink(
+            "nothing",
+            target.join("release/lib")
+        )
+        .unwrap()));
+        assert!(!kept("file", &|target| {
+            fs::write(&library, "built").unwrap();
+            symlink(&library, target.join("release/lib")).unwrap();
+        }));
     }
 
     /// `<dir>/.tmpX/k/<digest>/content`, every directory 0o555, as the retained store leaves its entries.

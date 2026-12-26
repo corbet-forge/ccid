@@ -39,6 +39,11 @@ const ENDED: &str = "ended";
 /// The watched files, relative to the folder of the run, each with a zero byte after it.
 const LEFT_OUT: &str = "left-out";
 
+/// The build folder is empty: nothing was started.
+const EMPTY: &str = "empty";
+/// The mark on what this run builds (`cache::mark_unproven`), which goes when no watched file was opened.
+const BUILT: &str = "built";
+
 /// Files outside the read-set, as the watch needs them.
 pub(crate) struct Watched<'a> {
     /// Relative paths: the same file in every root.
@@ -68,6 +73,8 @@ pub(crate) enum Answer {
     Refused(String),
     /// The run ended before its first command.
     Unstarted,
+    /// It would have built everything without the compile cache, so no command was started.
+    EmptyFolder,
 }
 
 /// Write `text` as `name`, whole or not at all.
@@ -95,6 +102,20 @@ pub(crate) fn left_out(folder: &Path) -> Vec<PathBuf> {
         .split_terminator('\0')
         .map(PathBuf::from)
         .collect()
+}
+
+/// Prepare the build folder `target`, which this run holds. One in which this toolchain has not built yet is
+/// refused: the run gets no compile cache and would build everything there.
+pub(crate) fn build_in(folder: &Path, target: &Path, toolchain: Option<&str>) -> Result<()> {
+    if toolchain.is_some_and(|toolchain| !crate::cache::built_with(target, toolchain)) {
+        put(folder, EMPTY, "")?;
+        return Err(failure("The build folder is empty: no proving run"));
+    }
+    let mark = crate::cache::mark_unproven(target)?;
+    let mark = mark
+        .to_str()
+        .ok_or_else(|| failure("The build folder's path is not UTF-8"))?;
+    put(folder, BUILT, mark)
 }
 
 /// Say that the first command is about to run in `root`, and wait until the watch stands.
@@ -264,9 +285,14 @@ mod linux {
                     Some(text) => Answer::Unknown(text),
                     None => Answer::Unknown("the proving run did not say how it ended".into()),
                 },
+                Ok(Err(_)) if get(folder, EMPTY).is_some() => Answer::EmptyFolder,
                 Ok(Err(answer)) => answer,
                 Err(_) => Answer::Refused("the watch failed".into()),
             };
+            // Nothing of a placeholder is in what was built. A mark that stays costs a second build.
+            if let (Answer::Untouched, Some(mark)) = (&answer, get(folder, BUILT)) {
+                let _ = fs::remove_file(mark);
+            }
             (outcome, answer)
         })
     }

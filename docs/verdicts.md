@@ -148,10 +148,30 @@ opening of one means the run has proven nothing.
   its first command and waits until all of them stand. They are read when every process of the run has ended. What a
   staged run records after the check, so that the next one builds only what changed, opens no watched file; such a file
   gets a new time in the next run, so what was built from it is built again.
-* **No compile cache runs in it**, as in the traced run (`RUSTC_WRAPPER` and its like are removed). One may hash every
-  file of the repository for its own key, and that cannot be told from the check's reading. With a warm target directory
-  this costs nothing that could be measured; with an empty one the dependencies are compiled: 35 instead of 14 to 18
-  seconds for 96 crates, 72 to 75 instead of 23 to 30 for 368. A run on the whole tree keeps the cache.
+* **No compile cache runs in it**, as in the traced run (`RUSTC_WRAPPER` is removed). A cache would keep what was
+  compiled from a placeholder and give it to the next run, and one that hashes every file of the repository for its own
+  key cannot be told from a check that reads them. A run on the whole tree keeps the cache.
+* **A compiler wrapper that cannot be taken away** means no proving run and no traced run: one that the check names in
+  its `cache_env`, while it is set (it can be a lint, and its value is in the key), or a `rustc-wrapper` or
+  `rustc-workspace-wrapper` in Cargo's configuration: in its home, in a folder of the repository or above it, above the
+  temporary or the target directory, or in a file one of these includes. A `build-dir` there has the same effect: what
+  is built in it could not be removed after a failed proof. So has a file that is named and cannot be read. The check
+  runs on the whole tree, and `verdict-narrowing` says `the check declares a compiler wrapper`, or `Cargo's
+  configuration` and what it names. A wrapper that a script of the check sets itself is not seen.
+* **The build folder has to be warm.** Without the cache an empty one costs a full build: seven times the processor
+  time of a run with the cache, for 368 crates. So where git tracks a `Cargo.toml`, a proving run is made only in a
+  target directory that holds a build and in which a run with the same `rustc -vV` has passed. That is asked of the
+  repository's own target directory for every check, also for one that builds elsewhere. Otherwise the check runs on
+  the whole tree, with the cache, and fills the folder; `verdict-narrowing` says `the build folder is empty`, and the
+  read-set is not marked stale. A traced run is made in an empty folder too, once for each stale read-set.
+* **What it built is not used when it proved nothing.** The run leaves a mark in the target directory
+  (`.ccid/unproven/`), which goes only when no watched file was opened. Whoever takes the directory next finds the mark
+  and first removes every file that changed since then (`target-unproven`); after a killed run too. Where a link leads
+  out of the directory, everything is set aside instead.
+* **Not covered: a build folder that the check chooses itself and keeps** (`--target-dir` in its command). When a macro
+  in it read a placeholder silently ([below](#macros-that-read-files)), the run on the whole tree that follows can use
+  that build: a commit that should fail passes, and its pass is stored. Give such a check no `cache_inputs`, or let it
+  build below the target directory, or make the folder afresh in every run. Nor is a clock covered that is set back while the proving run builds.
 * **What is not known is no proof:** an event the system lost, a process that outlives the check, a run that did not
   say how it ended. The check runs on the whole tree and the read-set counts as stale, as after an opening. Where no
   watch can be set (no inotify: macOS, Windows; or the limit `fs.inotify.max_user_watches` is reached half way) no
@@ -169,6 +189,28 @@ opening of one means the run has proven nothing.
 Not seen: a size. A check that only stats a file outside its read-set gets the placeholder's size and is not told apart.
 Neither is git asked about the checkout by an absolute path written into the script, nor a process that already ran
 before the check, reads for it (a daemon, a container service) and opens the file only after the run or has read it before.
+
+#### Macros that read files
+
+A procedural macro, often one of another repository, can read a file and not tell the compiler. Neither Cargo nor a
+compile cache then knows the file, and both reuse what was compiled from its old content. That is so without ccid too.
+
+* **When it happens.** Only the content of such a file changes, and the crate that uses the macro does not.
+  * In a warm target directory Cargo does not build the crate again. The check passes, also where the file is in the
+    read-set, and also in a proving run.
+  * In an empty one the run on the whole tree has the compile cache, which can answer with the old build.
+  * If the crate was already built when the check was measured, nobody opened the file, so it is missing in the
+    read-set and the verdict is reused without a run.
+
+  When the crate is built again in a proving run, the macro opens the file. If it is not in the read-set, the run proves
+  nothing, as it should.
+* **How to find out.** Look for macros that read files in `Cargo.toml`: templates (`askama`), queries (`sqlx`), embedded
+  folders (`rust-embed`, `include_dir`), application settings (`tauri`) and the like. Some do report what they read, for
+  example by an `include_bytes!` in the code they make. To see it, change only the file and build again: Cargo compiles
+  the crate if the file was reported. Measure such a check with an empty `CARGO_TARGET_DIR`, so that the macro runs.
+* **The way out.** Name the file in the crate beside the macro, `const _: &[u8] = include_bytes!("../queries/all.sql");`.
+  The compiler reports it then, Cargo and the cache watch it, and it is in the read-set. A **new** file in a folder that
+  a macro lists stays open: no line names it yet, and no `cache_inputs` helps there.
 
 #### Re-measuring a stale read-set
 

@@ -2259,6 +2259,10 @@ struct ProofRun {
 #[cfg(unix)]
 impl ProofRun {
     fn new(name: &str) -> Self {
+        Self::declaring(name, &[])
+    }
+
+    fn declaring(name: &str, cache_env: &[&str]) -> Self {
         let fixture = narrow_fixture(name);
         let root = fixture.path();
         let scratch = tempfile::tempdir().unwrap();
@@ -2294,6 +2298,7 @@ impl ProofRun {
         let mut declared = check();
         declared.commands = vec![vec!["sh".into(), ".ci/check.sh".into()]];
         declared.cache_inputs = Some(vec!["src/**".into(), "Cargo.toml".into(), ".ci/**".into()]);
+        declared.cache_env = cache_env.iter().map(|&name| name.into()).collect();
         let globs = declared.cache_inputs.clone().unwrap();
         let mut provenance = measured_provenance(root, &declared, &globs, false).unwrap();
         provenance.tool = "a".repeat(40);
@@ -2302,6 +2307,7 @@ impl ProofRun {
             format!(
                 "schema = 1\nproject = 'proof-run'\n[checks.verify]\nkind = 'commands'\n\
                  commands = [['sh', '.ci/check.sh']]\ncache_tools = [['sh', '--version']]\n\
+                 cache_env = {cache_env:?}\n\
                  cache_inputs = ['src/**', 'Cargo.toml', '.ci/**']\n\
                  cache_inputs_measured = {{ tool = '{}', commands = '{}', inputs = '{}', layout = '{}', date = '{}' }}\n",
                 provenance.tool, provenance.commands, provenance.inputs, provenance.layout, provenance.date,
@@ -2520,6 +2526,62 @@ fn a_variable_that_is_not_declared_makes_no_run_green_that_leaves_a_verdict() {
     edit(needs_it);
     assert!(proof_run(run.root(), &run.env).is_err(), "traced run");
     assert_eq!(run.traced(), 1);
+}
+
+/// A compiler wrapper that the check declares can be a lint, and its value is in the key. The proving run and
+/// the traced run go without one, so while it is set neither is made: both would be green where the check is red.
+#[cfg(unix)]
+#[test]
+fn a_check_that_declares_a_compiler_wrapper_runs_on_the_whole_tree_while_it_is_set() {
+    let mut run = ProofRun::declaring("declared-wrapper", &["RUSTC_WRAPPER"]);
+    run.tracer("ok", &["src/lib.rs", "docs/guide.md"]);
+    let edit = |run: &ProofRun, more: &str| {
+        fs::write(run.root().join(".ci/check.sh"), script(more)).unwrap();
+        commit_all(run.root(), "the check is edited");
+        proof_run(run.root(), &run.env)
+    };
+    let proven = |run: &ProofRun| {
+        read_record(&run.directory(), &run.narrowed().key)
+            .unwrap()
+            .is_some()
+    };
+    run.env.insert("RUSTC_WRAPPER".into(), "/a/lint".into());
+    let refuses = "[ -z \"$RUSTC_WRAPPER\" ]";
+    assert!(edit(&run, refuses).is_err(), "proving run");
+    edit(&run, "true").unwrap();
+    assert!(!proven(&run));
+
+    run.env.remove(OsStr::new("RUSTC_WRAPPER"));
+    edit(&run, "true # not set").unwrap();
+    assert!(proven(&run));
+    edit(&run, "grep -q '^# guide' docs/guide.md").unwrap();
+    run.env.insert("RUSTC_WRAPPER".into(), "/a/lint".into());
+    assert!(edit(&run, refuses).is_err(), "traced run");
+    assert_eq!(run.traced(), 0);
+}
+
+/// Taking `RUSTC_WRAPPER` out of the environment does not switch off a cache that Cargo's configuration names.
+#[cfg(unix)]
+#[test]
+fn a_compiler_wrapper_in_cargos_configuration_is_no_proving_run() {
+    let mut run = ProofRun::new("configured-wrapper");
+    let home = run.scratch.path().join("cargo-home");
+    fs::create_dir(&home).unwrap();
+    run.env.insert("CARGO_HOME".into(), home.clone().into());
+    let configured = "[build]\nrustc-wrapper = \"cache\"\n";
+    let proven = |run: &ProofRun| {
+        proof_run(run.root(), &run.env).unwrap();
+        read_record(&run.directory(), &run.narrowed().key)
+            .unwrap()
+            .is_some()
+    };
+    fs::write(home.join("more.toml"), configured).unwrap();
+    fs::write(home.join("config.toml"), "include = [\"more.toml\"]\n").unwrap();
+    assert!(!proven(&run));
+    fs::write(home.join("more.toml"), "[net]\nretry = 3\n").unwrap();
+    fs::write(run.root().join("src/lib.rs"), "// edited\n").unwrap();
+    commit_all(run.root(), "edited");
+    assert!(proven(&run));
 }
 
 #[cfg(unix)]
