@@ -168,10 +168,12 @@ opening of one means the run has proven nothing.
   (`.ccid/unproven/`), which goes only when no watched file was opened. Whoever takes the directory next finds the mark
   and first removes every file that changed since then (`target-unproven`); after a killed run too. Where a link leads
   out of the directory, everything is set aside instead.
-* **Not covered: a build folder that the check chooses itself and keeps** (`--target-dir` in its command). When a macro
-  in it read a placeholder silently ([below](#macros-that-read-files)), the run on the whole tree that follows can use
-  that build: a commit that should fail passes, and its pass is stored. Give such a check no `cache_inputs`, or let it
-  build below the target directory, or make the folder afresh in every run. Nor is a clock covered that is set back while the proving run builds.
+* **Not covered: a folder outside the target directory in which a check keeps what it built** (`--target-dir` in its
+  command, an output folder of `make`). The run on the whole tree that follows can use what the proving run built there
+  from a placeholder: with `make`, or any tool that compares the times of files, in an ordinary check; with Cargo where
+  a macro read the file silently ([below](#macros-that-read-files)). A commit that should fail passes, and its pass is
+  stored. Give such a check no `cache_inputs`, or let it build below the target directory, or make the folder afresh in
+  every run. Nor is a clock covered that is set back while the proving run builds.
 * **What is not known is no proof:** an event the system lost, a process that outlives the check, a run that did not
   say how it ended. The check runs on the whole tree and the read-set counts as stale, as after an opening. Where no
   watch can be set (no inotify: macOS, Windows; or the limit `fs.inotify.max_user_watches` is reached half way) no
@@ -198,7 +200,8 @@ compile cache then knows the file, and both reuse what was compiled from its old
 * **When it happens.** Only the content of such a file changes, and the crate that uses the macro does not.
   * In a warm target directory Cargo does not build the crate again. The check passes, also where the file is in the
     read-set, and also in a proving run.
-  * In an empty one the run on the whole tree has the compile cache, which can answer with the old build.
+  * The run on the whole tree has the compile cache, which can answer with the old build, in an empty directory and in a
+    warm one.
   * If the crate was already built when the check was measured, nobody opened the file, so it is missing in the
     read-set and the verdict is reused without a run.
 
