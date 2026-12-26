@@ -2568,6 +2568,8 @@ fn a_compiler_wrapper_in_cargos_configuration_is_no_proving_run() {
     let home = run.scratch.path().join("cargo-home");
     fs::create_dir(&home).unwrap();
     run.env.insert("CARGO_HOME".into(), home.clone().into());
+    // On a runner it would come before CARGO_HOME.
+    run.env.remove(OsStr::new("CCID_CARGO_HOME"));
     let configured = "[build]\nrustc-wrapper = \"cache\"\n";
     let proven = |run: &ProofRun| {
         proof_run(run.root(), &run.env).unwrap();
